@@ -43,9 +43,12 @@ def test_matcher_and_criterion_with_empty_and_nonempty_targets():
         },
     ]
 
-    outputs = model(images, return_trajectory=True)
+    outputs = model(images, return_trajectory=True, targets=targets, use_cdn=True, num_dn_groups=2)
+    assert outputs["dn_outputs"] is not None
     losses = criterion(outputs, targets)
+    assert "loss_dn" in losses
     assert torch.isfinite(losses["loss_total"])
+    assert torch.isfinite(losses["loss_dn"])
     assert losses["loss_total"].item() > 0.0
 
     # Distillation loss

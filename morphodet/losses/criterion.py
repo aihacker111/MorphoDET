@@ -1,10 +1,11 @@
-"""End-to-end SetCriterion for MorphoDet.
+"""End-to-end SetCriterion for MorphoDet (v0.2: IoU-Aware Varifocal Loss + CDN).
 
 Combines:
-1. Sigmoid Focal Loss (classification, 1-to-1 matched NMS-free agents)
+1. IoU-Aware Varifocal Classification Loss (VFL) aligning confidence with box IoU
 2. L1 + Generalized IoU Loss (bounding box localization)
 3. Vitality / Apoptosis Map Loss (supervises the Top-K Apoptosis Gate on stride-16 grid)
 4. Auxiliary step supervision across intermediate Hunter Agent iterations
+5. Contrastive Denoising (CDN) positive + hard-negative supervision for 5-10x faster convergence
 """
 
 from __future__ import annotations
@@ -15,26 +16,28 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from morphodet.losses.box_ops import box_cxcywh_to_xyxy, generalized_box_iou
+from morphodet.losses.box_ops import box_cxcywh_to_xyxy, box_iou, generalized_box_iou
 from morphodet.losses.matcher import HungarianMatcher
 
 
-def sigmoid_focal_loss(
+def varifocal_loss(
     inputs: torch.Tensor,
-    targets: torch.Tensor,
+    target_score: torch.Tensor,
+    pos_mask: torch.Tensor,
     num_boxes: float,
-    alpha: float = 0.25,
+    alpha: float = 0.75,
     gamma: float = 2.0,
 ) -> torch.Tensor:
-    """Standard RetinaNet / DETR Sigmoid Focal Loss normalized by ``num_boxes``."""
+    """IoU-aware Varifocal Loss (RT-DETR / DEIM style) normalized by ``num_boxes``.
+
+    - Positives (``pos_mask == 1``): weighted by continuous quality ``target_score`` (no focal down-weighting).
+    - Negatives (``pos_mask == 0``): weighted by ``alpha * p^gamma`` to suppress false positives cleanly.
+    """
     prob = inputs.sigmoid()
-    ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
-    p_t = prob * targets + (1.0 - prob) * (1.0 - targets)
-    loss = ce_loss * ((1.0 - p_t) ** gamma)
-    if alpha >= 0.0:
-        alpha_t = alpha * targets + (1.0 - alpha) * (1.0 - targets)
-        loss = alpha_t * loss
-    return loss.sum() / max(num_boxes, 1.0)
+    pos_f = pos_mask.to(inputs.dtype)
+    weight = alpha * (prob**gamma) * (1.0 - pos_f) + target_score * pos_f
+    bce = F.binary_cross_entropy_with_logits(inputs, target_score, reduction="none")
+    return (bce * weight).sum() / max(num_boxes, 1.0)
 
 
 def build_vitality_target(
@@ -49,17 +52,16 @@ def build_vitality_target(
 
     ys = (torch.arange(grid_h, device=device, dtype=torch.float32) + 0.5) / float(grid_h)
     xs = (torch.arange(grid_w, device=device, dtype=torch.float32) + 0.5) / float(grid_w)
-    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")  # [H, W]
+    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
 
     for b, tgt in enumerate(targets):
-        boxes = tgt["boxes"]  # [M, 4] cxcywh
+        boxes = tgt["boxes"]
         if boxes.numel() == 0:
             continue
-        xyxy = box_cxcywh_to_xyxy(boxes)  # [M, 4]
+        xyxy = box_cxcywh_to_xyxy(boxes)
         for m in range(xyxy.shape[0]):
             x1, y1, x2, y2 = xyxy[m]
             cx, cy, bw, bh = boxes[m]
-            # Mark cells inside the GT box + smooth center Gaussian so tiny objects are never missed
             inside = (grid_x >= x1) & (grid_x <= x2) & (grid_y >= y1) & (grid_y <= y2)
             sigma_x = torch.clamp(bw * 0.5, min=1.0 / grid_w)
             sigma_y = torch.clamp(bh * 0.5, min=1.0 / grid_h)
@@ -73,7 +75,7 @@ def build_vitality_target(
 
 
 class MorphoDetCriterion(nn.Module):
-    """Multi-task training criterion for MorphoDet."""
+    """Multi-task training criterion for MorphoDet (VFL + L1 + GIoU + Vitality + CDN)."""
 
     def __init__(
         self,
@@ -83,6 +85,7 @@ class MorphoDetCriterion(nn.Module):
         weight_giou: float = 2.0,
         weight_vitality: float = 2.0,
         weight_aux: float = 0.5,
+        weight_dn: float = 1.0,
         matcher: Optional[HungarianMatcher] = None,
     ) -> None:
         super().__init__()
@@ -92,6 +95,7 @@ class MorphoDetCriterion(nn.Module):
         self.weight_giou = weight_giou
         self.weight_vitality = weight_vitality
         self.weight_aux = weight_aux
+        self.weight_dn = weight_dn
         self.matcher = matcher if matcher is not None else HungarianMatcher()
 
     def _compute_detection_losses(
@@ -105,8 +109,8 @@ class MorphoDetCriterion(nn.Module):
         device = pred_logits.device
         b, n, c = pred_logits.shape
 
-        # Classification target one-hot matrix [B, N, C]
-        target_classes_onehot = torch.zeros((b, n, c), dtype=pred_logits.dtype, device=device)
+        target_scores = torch.zeros((b, n, c), dtype=pred_logits.dtype, device=device)
+        pos_mask = torch.zeros((b, n, c), dtype=torch.bool, device=device)
         src_boxes_list = []
         tgt_boxes_list = []
 
@@ -115,12 +119,21 @@ class MorphoDetCriterion(nn.Module):
                 continue
             src_idx = src_idx.to(device)
             tgt_idx = tgt_idx.to(device)
-            tgt_labels = targets[bi]["labels"][tgt_idx]
-            target_classes_onehot[bi, src_idx, tgt_labels] = 1.0
-            src_boxes_list.append(pred_boxes[bi, src_idx])
-            tgt_boxes_list.append(targets[bi]["boxes"][tgt_idx])
+            s_boxes = pred_boxes[bi, src_idx]
+            t_boxes = targets[bi]["boxes"][tgt_idx]
+            t_labels = targets[bi]["labels"][tgt_idx]
 
-        loss_cls = sigmoid_focal_loss(pred_logits, target_classes_onehot, num_boxes=num_boxes)
+            # Continuous IoU quality target in [0.25, 1.0] so early epochs still get clean positive gradient
+            with torch.no_grad():
+                ious = torch.diag(box_iou(box_cxcywh_to_xyxy(s_boxes), box_cxcywh_to_xyxy(t_boxes))[0])
+                quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)).to(pred_logits.dtype)
+
+            target_scores[bi, src_idx, t_labels] = quality
+            pos_mask[bi, src_idx, t_labels] = True
+            src_boxes_list.append(s_boxes)
+            tgt_boxes_list.append(t_boxes)
+
+        loss_cls = varifocal_loss(pred_logits, target_scores, pos_mask, num_boxes=num_boxes)
 
         if src_boxes_list:
             src_boxes = torch.cat(src_boxes_list, dim=0)
@@ -137,22 +150,69 @@ class MorphoDetCriterion(nn.Module):
 
         return {"loss_cls": loss_cls, "loss_l1": loss_l1, "loss_giou": loss_giou}
 
+    def _compute_dn_step_loss(
+        self,
+        dn_logits: torch.Tensor,
+        dn_boxes: torch.Tensor,
+        dn_target_boxes: torch.Tensor,
+        dn_target_labels: torch.Tensor,
+        dn_pos_mask: torch.Tensor,
+        dn_valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute Varifocal + L1 + GIoU loss on Contrastive Denoising agents."""
+        valid_logits = dn_logits[dn_valid_mask]  # [V, C]
+        if valid_logits.numel() == 0:
+            return dn_logits.sum() * 0.0
+
+        pos_in_valid = dn_pos_mask[dn_valid_mask]  # [V]
+        num_pos = max(float(pos_in_valid.sum().item()), 1.0)
+
+        target_scores = torch.zeros_like(valid_logits)
+        pos_mask_cls = torch.zeros_like(valid_logits, dtype=torch.bool)
+
+        pos_pred_boxes = dn_boxes[dn_pos_mask]
+        pos_tgt_boxes = dn_target_boxes[dn_pos_mask]
+        pos_labels = dn_target_labels[dn_pos_mask]
+
+        if pos_pred_boxes.numel() > 0:
+            with torch.no_grad():
+                ious = torch.diag(
+                    box_iou(box_cxcywh_to_xyxy(pos_pred_boxes), box_cxcywh_to_xyxy(pos_tgt_boxes))[0]
+                )
+                quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)).to(valid_logits.dtype)
+            pos_rows = torch.where(pos_in_valid)[0]
+            target_scores[pos_rows, pos_labels] = quality
+            pos_mask_cls[pos_rows, pos_labels] = True
+
+            loss_l1 = F.l1_loss(pos_pred_boxes, pos_tgt_boxes, reduction="sum") / num_pos
+            giou = torch.diag(
+                generalized_box_iou(
+                    box_cxcywh_to_xyxy(pos_pred_boxes), box_cxcywh_to_xyxy(pos_tgt_boxes)
+                )
+            )
+            loss_giou = (1.0 - giou).sum() / num_pos
+        else:
+            loss_l1 = valid_logits.sum() * 0.0
+            loss_giou = valid_logits.sum() * 0.0
+
+        loss_cls = varifocal_loss(valid_logits, target_scores, pos_mask_cls, num_boxes=num_pos)
+        return self.weight_cls * loss_cls + self.weight_l1 * loss_l1 + self.weight_giou * loss_giou
+
     def forward(
         self,
         outputs: Dict[str, Any],
         targets: List[Dict[str, torch.Tensor]],
     ) -> Dict[str, torch.Tensor]:
         """Compute total loss and per-component breakdown."""
-        num_boxes = float(sum(len(t["labels"]) for t in targets))
-        num_boxes = max(num_boxes, 1.0)
+        num_boxes = max(float(sum(len(t["labels"]) for t in targets)), 1.0)
 
         # Primary Hunter Agent step losses
         main_losses = self._compute_detection_losses(
             outputs["pred_logits"], outputs["pred_boxes"], targets, num_boxes
         )
 
-        # Vitality / Apoptosis supervision loss (BCE + soft focal modulation)
-        vitality_logits = outputs["vitality_logits"]  # [B, 1, H_c, W_c]
+        # Vitality / Apoptosis supervision loss
+        vitality_logits = outputs["vitality_logits"]
         _, _, gh, gw = vitality_logits.shape
         vitality_target = build_vitality_target(targets, gh, gw, device=vitality_logits.device)
         loss_vitality = F.binary_cross_entropy_with_logits(vitality_logits, vitality_target)
@@ -177,15 +237,41 @@ class MorphoDetCriterion(nn.Module):
                 aux_l = self._compute_detection_losses(
                     aux_out["pred_logits"], aux_out["pred_boxes"], targets, num_boxes
                 )
-                aux_step = (
+                aux_total = aux_total + (
                     self.weight_cls * aux_l["loss_cls"]
                     + self.weight_l1 * aux_l["loss_l1"]
                     + self.weight_giou * aux_l["loss_giou"]
                 )
-                aux_total = aux_total + aux_step
             aux_total = aux_total / len(aux_outputs)
             losses["loss_aux"] = aux_total
             total = total + self.weight_aux * aux_total
+
+        # Contrastive Denoising (CDN) loss (training-only)
+        dn_outputs = outputs.get("dn_outputs")
+        if dn_outputs is not None and self.weight_dn > 0.0:
+            dn_loss = self._compute_dn_step_loss(
+                dn_outputs["pred_logits"],
+                dn_outputs["pred_boxes"],
+                dn_outputs["dn_target_boxes"],
+                dn_outputs["dn_target_labels"],
+                dn_outputs["dn_pos_mask"],
+                dn_outputs["dn_valid_mask"],
+            )
+            dn_aux = dn_outputs.get("aux_outputs", [])
+            if dn_aux and self.weight_aux > 0.0:
+                dn_aux_sum = torch.tensor(0.0, device=vitality_logits.device)
+                for aux_step in dn_aux:
+                    dn_aux_sum = dn_aux_sum + self._compute_dn_step_loss(
+                        aux_step["pred_logits"],
+                        aux_step["pred_boxes"],
+                        dn_outputs["dn_target_boxes"],
+                        dn_outputs["dn_target_labels"],
+                        dn_outputs["dn_pos_mask"],
+                        dn_outputs["dn_valid_mask"],
+                    )
+                dn_loss = dn_loss + self.weight_aux * (dn_aux_sum / len(dn_aux))
+            losses["loss_dn"] = dn_loss
+            total = total + self.weight_dn * dn_loss
 
         losses["loss_total"] = total
         return losses

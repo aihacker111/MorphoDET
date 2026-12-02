@@ -1,20 +1,22 @@
-"""Stage 4: Competitive Hunter Agents (NMS-Free Detection Head).
+"""Stage 4: Competitive Hunter Agents (v0.2: Local-Peak Repulsion + CDN + Lateral Inhibition).
 
 Replaces heavy multi-scale dense FPN detection heads + NMS with a small population
 of N autonomous "Hunter Agents":
-1. Spawning: Agents spawn directly on the highest-vitality cells of the foveated
-   canvas, inheriting both local cellular memory and spatial coordinates.
+1. Biological Local-Peak Spawning: Applies soft 3x3 local-max repulsion before Top-N
+   selection so agents spread across distinct objects instead of clumping on a single peak.
 2. Active Foraging: Each agent continuously samples P local points around its
    current bounding box on the foveated canvas via bilinear ``grid_sample``.
 3. Lateral Inhibition: Agents exchange pairwise geometric/IoU signals through a
-   lightweight geometry-biased self-attention layer, allowing the strongest agent
-   on an object to suppress overlapping duplicates natively (no NMS needed).
+   lightweight geometry-biased self-attention layer, suppressing duplicates natively.
+4. Contrastive Denoising (CDN, training-only, 0 inference params): Injects perturbed
+   positive & hard-negative GT boxes through the exact same weight-shared foraging &
+   readout layers with strict block-diagonal attention isolation (zero GT leakage).
 """
 
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -52,7 +54,7 @@ class LateralInhibitionLayer(nn.Module):
 
     def _compute_geo_features(self, boxes: torch.Tensor) -> torch.Tensor:
         """Compute pairwise ``[dx, dy, log(wi/wj), log(hi/hj), IoU]`` for ``[B, N, 4]`` boxes."""
-        b, n, _ = boxes.shape
+        b = boxes.shape[0]
         cx, cy, w, h = boxes.unbind(-1)
         w_safe = w.clamp(min=1e-4)
         h_safe = h.clamp(min=1e-4)
@@ -62,7 +64,6 @@ class LateralInhibitionLayer(nn.Module):
         dw = torch.log(w_safe.unsqueeze(2) / w_safe.unsqueeze(1))
         dh = torch.log(h_safe.unsqueeze(2) / h_safe.unsqueeze(1))
 
-        # Vectorized pairwise IoU per batch item
         xyxy = box_cxcywh_to_xyxy(boxes)  # [B, N, 4]
         ious = []
         for bi in range(b):
@@ -70,10 +71,19 @@ class LateralInhibitionLayer(nn.Module):
             ious.append(iou_mat)
         iou_tensor = torch.stack(ious, dim=0)  # [B, N, N]
 
-        geo = torch.stack([dx.clamp(-4, 4), dy.clamp(-4, 4), dw.clamp(-4, 4), dh.clamp(-4, 4), iou_tensor], dim=-1)
-        return geo.detach()  # Geometry acts as structural spatial prior
+        geo = torch.stack(
+            [dx.clamp(-4, 4), dy.clamp(-4, 4), dw.clamp(-4, 4), dh.clamp(-4, 4), iou_tensor],
+            dim=-1,
+        )
+        return geo.detach()
 
-    def forward(self, z: torch.Tensor, boxes: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        z: torch.Tensor,
+        boxes: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Run lateral inhibition with optional boolean mask (True = blocked) for CDN isolation."""
         b, n, c = z.shape
         x = self.norm(z)
         qkv = self.qkv(x).view(b, n, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
@@ -82,9 +92,13 @@ class LateralInhibitionLayer(nn.Module):
         attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # [B, H, N, N]
         geo = self._compute_geo_features(boxes)  # [B, N, N, 5]
         bias = self.geo_bias(geo).permute(0, 3, 1, 2)  # [B, H, N, N]
-        attn = F.softmax(attn + bias, dim=-1)
+        logits = attn + bias
+        if attn_mask is not None:
+            # attn_mask: [N, N] bool where True indicates disallowed attention
+            logits = logits.masked_fill(attn_mask.unsqueeze(0).unsqueeze(0), -1e9)
+        attn_probs = F.softmax(logits, dim=-1)
 
-        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, n, c)
+        out = torch.matmul(attn_probs, v).transpose(1, 2).contiguous().view(b, n, c)
         return z + self.proj(out)
 
 
@@ -103,11 +117,9 @@ class ActiveForagingStep(nn.Module):
         self.forage_points = forage_points
         self.lateral_inhibition = lateral_inhibition
 
-        # Predict P local sampling offsets (dx, dy) and attention weights per agent
         self.offset_head = nn.Linear(channels, forage_points * 2)
         self.weight_head = nn.Linear(channels, forage_points)
 
-        # Initialize foraging points evenly on a circle around the agent box
         nn.init.zeros_(self.offset_head.weight)
         angles = torch.linspace(0, 2 * math.pi, forage_points + 1)[:-1]
         init_offsets = torch.stack([torch.cos(angles) * 0.35, torch.sin(angles) * 0.35], dim=-1)
@@ -116,7 +128,6 @@ class ActiveForagingStep(nn.Module):
         nn.init.zeros_(self.weight_head.weight)
         nn.init.zeros_(self.weight_head.bias)
 
-        # Fuse visual evidence into agent memory
         self.evidence_norm = nn.LayerNorm(channels)
         self.evidence_gate = nn.Linear(channels * 2, channels)
         self.evidence_proj = nn.Linear(channels, channels)
@@ -126,7 +137,6 @@ class ActiveForagingStep(nn.Module):
         else:
             self.inhibition = None
 
-        # Lightweight agent FFN
         self.ffn_norm = nn.LayerNorm(channels)
         self.ffn = nn.Sequential(
             nn.Linear(channels, channels * 2),
@@ -139,25 +149,17 @@ class ActiveForagingStep(nn.Module):
         z: torch.Tensor,
         boxes: torch.Tensor,
         foveated_canvas: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Forage on the foveated canvas and compete via lateral inhibition.
-
-        Args:
-            z: Agent states ``[B, N, C]``.
-            boxes: Current agent boxes ``[B, N, 4]`` in normalized ``(cx, cy, w, h)``.
-            foveated_canvas: Stride-8 foveated feature map ``[B, C, H_f, W_f]``.
-        """
         b, n, c = z.shape
         p = self.forage_points
 
-        # 1. Compute continuous sampling coordinates in [-1, 1] for grid_sample
-        offsets = torch.tanh(self.offset_head(z)).view(b, n, p, 2)  # [-1, 1] relative to box
-        centers = boxes[..., :2].unsqueeze(2)  # [B, N, 1, 2]
-        sizes = boxes[..., 2:].unsqueeze(2).clamp(min=0.02)  # [B, N, 1, 2]
+        offsets = torch.tanh(self.offset_head(z)).view(b, n, p, 2)
+        centers = boxes[..., :2].unsqueeze(2)
+        sizes = boxes[..., 2:].unsqueeze(2).clamp(min=0.02)
         sample_xy = (centers + 0.5 * offsets * sizes).clamp(0.0, 1.0)
-        grid = sample_xy * 2.0 - 1.0  # Convert [0, 1] -> [-1, 1]
+        grid = sample_xy * 2.0 - 1.0
 
-        # Sample foveated canvas: [B, C, N, P] -> [B, N, P, C]
         sampled = F.grid_sample(
             foveated_canvas,
             grid,
@@ -167,26 +169,22 @@ class ActiveForagingStep(nn.Module):
         )
         sampled = sampled.permute(0, 2, 3, 1)  # [B, N, P, C]
 
-        # Attention-weighted pooling across P forage points
-        weights = F.softmax(self.weight_head(z), dim=-1).unsqueeze(-1)  # [B, N, P, 1]
-        evidence = (sampled * weights).sum(dim=2)  # [B, N, C]
+        weights = F.softmax(self.weight_head(z), dim=-1).unsqueeze(-1)
+        evidence = (sampled * weights).sum(dim=2)
         evidence = self.evidence_norm(evidence)
 
-        # Gated residual memory integration
         gate = torch.sigmoid(self.evidence_gate(torch.cat([z, evidence], dim=-1)))
         z = z + gate * self.evidence_proj(evidence)
 
-        # 2. Lateral Inhibition (NMS-free competition)
         if self.inhibition is not None:
-            z = self.inhibition(z, boxes)
+            z = self.inhibition(z, boxes, attn_mask=attn_mask)
 
-        # 3. Internal reasoning FFN
         z = z + self.ffn(self.ffn_norm(z))
         return z
 
 
 class CompetitiveHunterAgents(nn.Module):
-    """Stage 4: Spawning, Iterative Active Foraging, and NMS-free Box/Class Readout."""
+    """Stage 4: Local-Peak Spawning, Active Foraging, CDN Training, and NMS-free Readout."""
 
     def __init__(
         self,
@@ -197,14 +195,15 @@ class CompetitiveHunterAgents(nn.Module):
         forage_points: int = 4,
         lateral_inhibition: bool = True,
         num_heads: int = 4,
+        repulsion_strength: float = 1.5,
     ) -> None:
         super().__init__()
         self.channels = channels
         self.num_classes = num_classes
         self.num_agents = num_agents
         self.agent_steps = agent_steps
+        self.repulsion_strength = repulsion_strength
 
-        # Spawn scoring head on the foveated canvas
         self.spawn_score = nn.Conv2d(channels, 1, kernel_size=1)
         self.coord_embed = nn.Sequential(
             nn.Linear(2, channels // 2),
@@ -213,9 +212,8 @@ class CompetitiveHunterAgents(nn.Module):
         )
         self.init_wh_head = nn.Linear(channels, 2)
         nn.init.zeros_(self.init_wh_head.weight)
-        nn.init.constant_(self.init_wh_head.bias, -1.7)  # sigmoid(-1.7) ~= 0.15 initial box size
+        nn.init.constant_(self.init_wh_head.bias, -1.7)
 
-        # Weight-shared iterative foraging & competition rule
         self.forage_step = ActiveForagingStep(
             channels=channels,
             forage_points=forage_points,
@@ -223,7 +221,6 @@ class CompetitiveHunterAgents(nn.Module):
             num_heads=num_heads,
         )
 
-        # Shared readout heads (also weight-shared across steps for ultra-low params)
         self.readout_norm = nn.LayerNorm(channels)
         self.cls_head = nn.Linear(channels, num_classes)
         self.box_delta_head = nn.Sequential(
@@ -232,7 +229,6 @@ class CompetitiveHunterAgents(nn.Module):
             nn.Linear(channels, 4),
         )
 
-        # Focal-loss friendly prior initialization for class head
         prior_prob = 0.01
         bias_val = -math.log((1.0 - prior_prob) / prior_prob)
         nn.init.constant_(self.cls_head.bias, bias_val)
@@ -244,23 +240,30 @@ class CompetitiveHunterAgents(nn.Module):
         foveated_canvas: torch.Tensor,
         vitality_logits: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Spawn N agents on the top-N highest-saliency foveated cells."""
+        """Spawn N spatially diverse agents using biological 3x3 local-peak repulsion."""
         b, c, hf, wf = foveated_canvas.shape
         device = foveated_canvas.device
         dtype = foveated_canvas.dtype
         total_cells = hf * wf
         n = min(self.num_agents, total_cells)
 
-        # Combine fine spawn score with upsampled coarse vitality prior
-        coarse_prior = F.interpolate(vitality_logits, size=(hf, wf), mode="bilinear", align_corners=False)
-        spawn_logits = (self.spawn_score(foveated_canvas) + 0.5 * coarse_prior).view(b, total_cells)
-        _, top_idx = torch.topk(spawn_logits, k=n, dim=1, sorted=True)  # [B, N]
+        coarse_prior = F.interpolate(
+            vitality_logits, size=(hf, wf), mode="bilinear", align_corners=False
+        )
+        raw_logits = self.spawn_score(foveated_canvas) + 0.5 * coarse_prior  # [B, 1, H_f, W_f]
 
-        # Gather cellular memory
+        # Biological local-peak repulsion: suppresses non-peak neighbors so agents spread across objects
+        if self.repulsion_strength > 0.0:
+            local_max = F.max_pool2d(raw_logits, kernel_size=3, stride=1, padding=1)
+            spawn_map = raw_logits - self.repulsion_strength * F.relu(local_max - raw_logits)
+        else:
+            spawn_map = raw_logits
+
+        _, top_idx = torch.topk(spawn_map.view(b, total_cells), k=n, dim=1, sorted=True)  # [B, N]
+
         flat_feat = foveated_canvas.view(b, c, total_cells).transpose(1, 2)  # [B, HW, C]
         z = torch.gather(flat_feat, dim=1, index=top_idx.unsqueeze(-1).expand(-1, -1, c))
 
-        # Normalized 2D coordinates (cx, cy) in (0, 1)
         ys = ((top_idx // wf).to(dtype) + 0.5) / float(hf)
         xs = ((top_idx % wf).to(dtype) + 0.5) / float(wf)
         coords = torch.stack([xs, ys], dim=-1).to(device)  # [B, N, 2]
@@ -270,33 +273,176 @@ class CompetitiveHunterAgents(nn.Module):
         boxes = torch.cat([coords, init_wh], dim=-1)  # [B, N, 4]
         return z, boxes
 
+    def _prepare_cdn_agents(
+        self,
+        foveated_canvas: torch.Tensor,
+        targets: List[Dict[str, torch.Tensor]],
+        num_dn_groups: int = 3,
+        box_noise_scale: float = 0.4,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any]]]:
+        """Build training-only Contrastive Denoising (positive + hard-negative) agents (0 extra params)."""
+        b, c, _, _ = foveated_canvas.shape
+        device = foveated_canvas.device
+        dtype = foveated_canvas.dtype
+
+        max_gt = max((int(t["boxes"].shape[0]) for t in targets), default=0)
+        if max_gt == 0:
+            return None
+
+        # Each group has max_gt positives + max_gt hard negatives
+        single_pad = max_gt * 2
+        total_dn = single_pad * num_dn_groups
+
+        dn_boxes = torch.full((b, total_dn, 4), 0.5, device=device, dtype=dtype)
+        dn_boxes[..., 2:] = 0.15
+        dn_target_boxes = torch.zeros((b, total_dn, 4), device=device, dtype=dtype)
+        dn_target_labels = torch.full((b, total_dn), -1, device=device, dtype=torch.int64)
+        dn_pos_mask = torch.zeros((b, total_dn), device=device, dtype=torch.bool)
+        dn_valid_mask = torch.zeros((b, total_dn), device=device, dtype=torch.bool)
+
+        for bi, tgt in enumerate(targets):
+            gt_boxes = tgt["boxes"].to(device=device, dtype=dtype)  # [M, 4]
+            gt_labels = tgt["labels"].to(device=device, dtype=torch.int64)  # [M]
+            m = gt_boxes.shape[0]
+            if m == 0:
+                continue
+
+            for g_idx in range(num_dn_groups):
+                base = g_idx * single_pad
+                # Positive denoising agents: small perturbation around GT box
+                pos_shift = (torch.rand((m, 2), device=device, dtype=dtype) * 2.0 - 1.0) * (
+                    0.5 * box_noise_scale
+                )
+                pos_scale = 1.0 + (torch.rand((m, 2), device=device, dtype=dtype) * 2.0 - 1.0) * (
+                    0.5 * box_noise_scale
+                )
+                pos_cxcy = (gt_boxes[:, :2] + pos_shift * gt_boxes[:, 2:]).clamp(0.01, 0.99)
+                pos_wh = (gt_boxes[:, 2:] * pos_scale).clamp(0.02, 0.98)
+                dn_boxes[bi, base : base + m] = torch.cat([pos_cxcy, pos_wh], dim=-1)
+                dn_target_boxes[bi, base : base + m] = gt_boxes
+                dn_target_labels[bi, base : base + m] = gt_labels
+                dn_pos_mask[bi, base : base + m] = True
+                dn_valid_mask[bi, base : base + m] = True
+
+                # Negative denoising agents: large shift away from GT -> must predict background
+                neg_sign = torch.randint(0, 2, (m, 2), device=device, dtype=dtype) * 2.0 - 1.0
+                neg_mag = torch.empty((m, 2), device=device, dtype=dtype).uniform_(
+                    box_noise_scale, box_noise_scale * 2.0
+                )
+                neg_cxcy = (gt_boxes[:, :2] + neg_sign * neg_mag * gt_boxes[:, 2:]).clamp(0.01, 0.99)
+                neg_wh = (gt_boxes[:, 2:] * torch.empty((m, 2), device=device, dtype=dtype).uniform_(0.6, 1.4)).clamp(0.02, 0.98)
+                neg_start = base + max_gt
+                dn_boxes[bi, neg_start : neg_start + m] = torch.cat([neg_cxcy, neg_wh], dim=-1)
+                dn_valid_mask[bi, neg_start : neg_start + m] = True
+
+        # Initialize DN agent states identically to real spawned agents (sample foveated canvas + coord_embed)
+        dn_centers = dn_boxes[..., :2]  # [B, total_dn, 2]
+        sample_grid = (dn_centers * 2.0 - 1.0).unsqueeze(2)  # [B, total_dn, 1, 2]
+        sampled = F.grid_sample(
+            foveated_canvas, sample_grid, mode="bilinear", padding_mode="border", align_corners=False
+        )
+        z_dn = sampled.squeeze(-1).transpose(1, 2) + self.coord_embed(dn_centers)  # [B, total_dn, C]
+
+        # Build strict isolation mask [total_dn + N, total_dn + N] (True = blocked)
+        # - Matching agents [total_dn:] cannot attend to DN agents [:total_dn]
+        # - DN group i cannot attend to DN group j != i or to matching agents
+        n_match = min(self.num_agents, foveated_canvas.shape[2] * foveated_canvas.shape[3])
+        total_len = total_dn + n_match
+        attn_mask = torch.zeros((total_len, total_len), device=device, dtype=torch.bool)
+        # Matching agents cannot see DN agents
+        attn_mask[total_dn:, :total_dn] = True
+        # DN agents cannot see matching agents
+        attn_mask[:total_dn, total_dn:] = True
+        # Isolate DN groups from each other
+        for g_idx in range(num_dn_groups):
+            s = g_idx * single_pad
+            e = (g_idx + 1) * single_pad
+            attn_mask[s:e, :s] = True
+            attn_mask[s:e, e:total_dn] = True
+
+        dn_meta = {
+            "total_dn": total_dn,
+            "dn_target_boxes": dn_target_boxes,
+            "dn_target_labels": dn_target_labels,
+            "dn_pos_mask": dn_pos_mask,
+            "dn_valid_mask": dn_valid_mask,
+        }
+        return z_dn, dn_boxes, attn_mask, dn_meta
+
     def forward(
         self,
         foveated_canvas: torch.Tensor,
         vitality_logits: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, List[Dict[str, torch.Tensor]]]:
-        """Run iterative active foraging and competitive box refinement.
+        targets: Optional[List[Dict[str, torch.Tensor]]] = None,
+        use_cdn: bool = True,
+        num_dn_groups: int = 3,
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        List[Dict[str, torch.Tensor]],
+        Optional[Dict[str, Any]],
+    ]:
+        """Run iterative active foraging, competitive refinement, and optional CDN training.
 
         Returns:
-            Tuple ``(pred_logits, pred_boxes, aux_outputs)`` where:
-            - ``pred_logits``: ``[B, N, num_classes]``
-            - ``pred_boxes``: ``[B, N, 4]`` in normalized ``(cx, cy, w, h)``
-            - ``aux_outputs``: list of intermediate step dicts for deep supervision
+            ``(pred_logits, pred_boxes, aux_outputs, dn_outputs)``
         """
-        z, boxes = self._spawn_agents(foveated_canvas, vitality_logits)
+        z_match, boxes_match = self._spawn_agents(foveated_canvas, vitality_logits)
+
+        dn_pack = None
+        if self.training and use_cdn and targets is not None:
+            dn_pack = self._prepare_cdn_agents(
+                foveated_canvas, targets, num_dn_groups=num_dn_groups
+            )
+
+        if dn_pack is not None:
+            z_dn, boxes_dn, attn_mask, dn_meta = dn_pack
+            total_dn = dn_meta["total_dn"]
+            z = torch.cat([z_dn, z_match], dim=1)
+            pred_boxes = torch.cat([boxes_dn, boxes_match], dim=1)
+        else:
+            attn_mask = None
+            total_dn = 0
+            dn_meta = None
+            z = z_match
+            pred_boxes = boxes_match
 
         aux_outputs: List[Dict[str, torch.Tensor]] = []
+        dn_aux_outputs: List[Dict[str, torch.Tensor]] = []
         pred_logits = self.cls_head(self.readout_norm(z))
-        pred_boxes = boxes
 
         for step in range(self.agent_steps):
-            z = self.forage_step(z, pred_boxes.detach(), foveated_canvas)
+            z = self.forage_step(z, pred_boxes.detach(), foveated_canvas, attn_mask=attn_mask)
             z_norm = self.readout_norm(z)
             delta = self.box_delta_head(z_norm)
             pred_boxes = torch.sigmoid(inverse_sigmoid(pred_boxes.detach()) + delta)
             pred_logits = self.cls_head(z_norm)
 
             if step < self.agent_steps - 1:
-                aux_outputs.append({"pred_logits": pred_logits, "pred_boxes": pred_boxes})
+                aux_outputs.append(
+                    {
+                        "pred_logits": pred_logits[:, total_dn:],
+                        "pred_boxes": pred_boxes[:, total_dn:],
+                    }
+                )
+                if dn_meta is not None:
+                    dn_aux_outputs.append(
+                        {
+                            "pred_logits": pred_logits[:, :total_dn],
+                            "pred_boxes": pred_boxes[:, :total_dn],
+                        }
+                    )
 
-        return pred_logits, pred_boxes, aux_outputs
+        match_logits = pred_logits[:, total_dn:]
+        match_boxes = pred_boxes[:, total_dn:]
+
+        dn_outputs: Optional[Dict[str, Any]] = None
+        if dn_meta is not None:
+            dn_outputs = {
+                "pred_logits": pred_logits[:, :total_dn],
+                "pred_boxes": pred_boxes[:, :total_dn],
+                "aux_outputs": dn_aux_outputs,
+                **dn_meta,
+            }
+
+        return match_logits, match_boxes, aux_outputs, dn_outputs

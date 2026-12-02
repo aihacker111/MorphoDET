@@ -82,6 +82,9 @@ class MorphoDet(nn.Module):
         self,
         images: torch.Tensor,
         return_trajectory: bool = False,
+        targets: Optional[List[Dict[str, torch.Tensor]]] = None,
+        use_cdn: bool = True,
+        num_dn_groups: int = 3,
     ) -> Dict[str, Any]:
         """Run full morphogenetic forward pass.
 
@@ -89,6 +92,11 @@ class MorphoDet(nn.Module):
             images: Normalized RGB batch ``[B, 3, H, W]`` (``H, W`` divisible by 32).
             return_trajectory: If True, returns intermediate coarse/foveated features
                 for Frozen Teacher Feature Trajectory Distillation or visualization.
+            targets: Optional ground-truth target list; when provided during training
+                with ``use_cdn=True``, enables Contrastive Denoising (CDN) agents
+                (0 extra parameters at inference).
+            use_cdn: Enable Contrastive Denoising when ``self.training`` and ``targets`` given.
+            num_dn_groups: Number of positive+negative denoising groups during training.
 
         Returns:
             Dictionary with keys:
@@ -98,6 +106,7 @@ class MorphoDet(nn.Module):
             - ``top_indices``: ``[B, K]`` surviving macro-tile indices
             - ``top_scores``: ``[B, K]`` survival scores
             - ``aux_outputs``: intermediate agent step predictions
+            - ``dn_outputs``: optional CDN training outputs (None at inference)
             - (optional) ``coarse_features``, ``foveated_features``, ``trajectory``
         """
         g = self.genome
@@ -130,10 +139,13 @@ class MorphoDet(nn.Module):
             apoptosis_out=apoptosis_out,
         )
 
-        # Stage 4: Competitive Hunter Agents (Active Foraging + Lateral Inhibition)
-        pred_logits, pred_boxes, aux_outputs = self.agents(
+        # Stage 4: Competitive Hunter Agents (Active Foraging + Lateral Inhibition + optional CDN)
+        pred_logits, pred_boxes, aux_outputs, dn_outputs = self.agents(
             foveated_canvas=foveated_canvas,
             vitality_logits=apoptosis_out.vitality_logits,
+            targets=targets,
+            use_cdn=use_cdn,
+            num_dn_groups=num_dn_groups,
         )
 
         outputs: Dict[str, Any] = {
@@ -144,6 +156,7 @@ class MorphoDet(nn.Module):
             "top_scores": apoptosis_out.top_scores,
             "tile_grid_hw": apoptosis_out.tile_grid_hw,
             "aux_outputs": aux_outputs,
+            "dn_outputs": dn_outputs,
         }
         if return_trajectory:
             outputs["coarse_features"] = coarse_state
@@ -156,23 +169,36 @@ class MorphoDet(nn.Module):
         self,
         images: torch.Tensor,
         score_threshold: float = 0.25,
+        top_k: int = 100,
     ) -> List[Dict[str, torch.Tensor]]:
-        """NMS-free edge inference returning filtered detections per image."""
+        """NMS-free edge inference returning COCO-style Top-K ranked detections per image."""
         was_training = self.training
         self.eval()
         out = self.forward(images, return_trajectory=False)
         probs = torch.sigmoid(out["pred_logits"])  # [B, N, C]
-        scores, labels = probs.max(dim=-1)         # [B, N]
         boxes = out["pred_boxes"]                  # [B, N, 4]
+        b, n, c = probs.shape
 
         results: List[Dict[str, torch.Tensor]] = []
-        for i in range(images.shape[0]):
-            keep = scores[i] >= score_threshold
+        k = min(top_k, n * c)
+        for i in range(b):
+            flat_scores = probs[i].reshape(-1)
+            top_scores, top_idx = torch.topk(flat_scores, k=k, sorted=True)
+            agent_idx = top_idx // c
+            labels = top_idx % c
+            sel_boxes = boxes[i][agent_idx]
+
+            if score_threshold > 0.0:
+                keep = top_scores >= score_threshold
+                sel_boxes = sel_boxes[keep]
+                top_scores = top_scores[keep]
+                labels = labels[keep]
+
             results.append(
                 {
-                    "boxes": boxes[i][keep],
-                    "scores": scores[i][keep],
-                    "labels": labels[i][keep],
+                    "boxes": sel_boxes,
+                    "scores": top_scores,
+                    "labels": labels,
                 }
             )
         if was_training:

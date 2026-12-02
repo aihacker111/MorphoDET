@@ -82,3 +82,28 @@ def test_gflops_estimation_accounts_for_sparsity():
     f_sparse = estimate_gflops(MorphoDet(g_sparse, num_classes=80), img_size=320)
     f_dense = estimate_gflops(MorphoDet(g_dense, num_classes=80), img_size=320)
     assert f_sparse < f_dense
+
+
+def test_cdn_attention_isolation_zero_gt_leakage():
+    """Verify matching predictions are 100% invariant to CDN GT targets (no leakage)."""
+    torch.manual_seed(0)
+    genome = MorphoGenome(channels=48, fine_stem_channels=16, num_agents=24, agent_steps=2)
+    model = MorphoDet(genome=genome, num_classes=5)
+    model.train()
+
+    x = torch.randn(1, 3, 128, 128)
+    targets = [
+        {
+            "boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2], [0.25, 0.75, 0.15, 0.15]]),
+            "labels": torch.tensor([1, 2], dtype=torch.int64),
+        }
+    ]
+
+    with torch.no_grad():
+        out_no_cdn = model(x, targets=None, use_cdn=False)
+        out_with_cdn = model(x, targets=targets, use_cdn=True, num_dn_groups=3)
+
+    assert out_no_cdn["dn_outputs"] is None
+    assert out_with_cdn["dn_outputs"] is not None
+    assert torch.allclose(out_no_cdn["pred_logits"], out_with_cdn["pred_logits"], atol=1e-5)
+    assert torch.allclose(out_no_cdn["pred_boxes"], out_with_cdn["pred_boxes"], atol=1e-5)

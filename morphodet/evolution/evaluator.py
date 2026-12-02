@@ -112,7 +112,7 @@ class FastLifeEvaluator:
             targets = [{k: v.to(self.device) for k, v in t.items()} for t in targets]
 
             optimizer.zero_grad(set_to_none=True)
-            outputs = model(images, return_trajectory=(distiller is not None))
+            outputs = model(images, return_trajectory=(distiller is not None), targets=targets)
             losses = criterion(outputs, targets)
             loss = losses["loss_total"]
             if distiller is not None:
@@ -137,7 +137,7 @@ class FastLifeEvaluator:
                 losses = criterion(outputs, targets_dev)
                 val_losses.append(float(losses["loss_total"].item()))
 
-                preds = model.predict(images, score_threshold=0.05)
+                preds = model.predict(images, score_threshold=0.0, top_k=100)
                 all_preds.extend(preds)
                 all_targets.extend(targets_dev)
 
