@@ -22,6 +22,7 @@ from morphodet.losses import FrozenTeacherDistiller, MorphoDetCriterion, Synthet
 from morphodet.models.detector import MorphoDet
 from morphodet.utils.config import load_config
 from morphodet.utils.metrics import compute_simple_map50, count_parameters
+from morphodet.utils.visualization import save_morphology_debug_plot
 
 
 def select_device(requested: str) -> torch.device:
@@ -67,8 +68,8 @@ def main() -> None:
     else:
         if not (args.train_images and args.train_ann and args.val_images and args.val_ann):
             raise ValueError("--train-images, --train-ann, --val-images, and --val-ann are required for coco")
-        train_ds = COCOFormatDataset(args.train_images, args.train_ann, img_size=img_size)
-        val_ds = COCOFormatDataset(args.val_images, args.val_ann, img_size=img_size)
+        train_ds = COCOFormatDataset(args.train_images, args.train_ann, img_size=img_size, augment=True)
+        val_ds = COCOFormatDataset(args.val_images, args.val_ann, img_size=img_size, augment=False)
         num_classes = train_ds.num_classes
 
     train_loader = DataLoader(
@@ -151,18 +152,25 @@ def main() -> None:
         model.eval()
         val_preds = []
         val_targets = []
+        val_loss_sum = 0.0
         with torch.no_grad():
             for images, targets in val_loader:
                 images = images.to(device)
-                preds = model.predict(images, score_threshold=0.10)
+                targets_dev = [{k: v.to(device) for k, v in t.items()} for t in targets]
+                out = model(images, return_trajectory=False)
+                val_loss_sum += float(criterion(out, targets_dev)["loss_total"].item())
+                preds = model.predict(images, score_threshold=0.05)
                 val_preds.extend(preds)
                 val_targets.extend(targets)
 
+        val_loss = val_loss_sum / max(len(val_loader), 1)
         map50 = compute_simple_map50(val_preds, val_targets)
         dt = time.perf_counter() - t0
         print(
             f"Epoch {epoch:03d}/{args.epochs:03d} ({dt:.1f}s) | "
-            f"loss={train_loss:.4f} | vitality={train_vit:.4f} | val_mAP50={map50:.4f}"
+            f"train_loss={train_loss:.4f} (vit={train_vit:.4f}) | "
+            f"val_loss={val_loss:.4f} | val_mAP50={map50:.4f}",
+            flush=True,
         )
 
         if map50 >= best_map:
@@ -175,6 +183,24 @@ def main() -> None:
                 "val_map50": map50,
             }
             torch.save(ckpt, save_dir / "best_morphodet.pt")
+
+    # Save morphology debug plot on a validation sample
+    try:
+        model.eval()
+        sample_img, sample_tgt = val_ds[0]
+        with torch.no_grad():
+            sample_out = model(sample_img.unsqueeze(0).to(device), return_trajectory=False)
+        plot_path = save_dir / "morphology_debug.png"
+        save_morphology_debug_plot(
+            sample_img,
+            sample_out,
+            save_path=plot_path,
+            score_threshold=0.15,
+            gt_boxes=sample_tgt["boxes"],
+        )
+        print(f"Saved morphology visualization to {plot_path}")
+    except Exception as exc:
+        print(f"Skipped visualization: {exc}")
 
     print(f"\nTraining complete. Best val mAP@50 = {best_map:.4f}. Saved to {save_dir / 'best_morphodet.pt'}")
 

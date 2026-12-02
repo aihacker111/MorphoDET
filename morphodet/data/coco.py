@@ -33,10 +33,12 @@ class COCOFormatDataset(Dataset):
         images_dir: str | Path,
         annotation_json: str | Path,
         img_size: int = 640,
+        augment: bool = False,
     ) -> None:
         super().__init__()
         self.images_dir = Path(images_dir)
         self.img_size = img_size
+        self.augment = augment
 
         with Path(annotation_json).open("r", encoding="utf-8") as f:
             coco = json.load(f)
@@ -87,8 +89,16 @@ class COCOFormatDataset(Dataset):
             ])
             labels.append(self.cat_id_to_idx[ann["category_id"]])
 
+        boxes_t = torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4)
+        labels_t = torch.tensor(labels, dtype=torch.int64)
+
+        if self.augment and torch.rand(1).item() < 0.5:
+            img_tensor = torch.flip(img_tensor, dims=[2])
+            if boxes_t.numel() > 0:
+                boxes_t[:, 0] = 1.0 - boxes_t[:, 0]
+
         target = {
-            "boxes": torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4),
-            "labels": torch.tensor(labels, dtype=torch.int64),
+            "boxes": boxes_t,
+            "labels": labels_t,
         }
         return img_tensor, target
