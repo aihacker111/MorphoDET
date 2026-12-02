@@ -34,7 +34,7 @@ def test_morphodet_tiny_forward_shapes_and_budget():
     assert out["top_indices"].shape == (2, 80)  # 20% of 20x20 = 400 macro-tiles
     assert out["foveated_features"].shape == (2, 96, 80, 80)
     assert len(out["trajectory"]) == 2
-    assert len(out["aux_outputs"]) == 1
+    assert len(out["aux_outputs"]) == 2  # initial spawn enc_output + intermediate agent step
 
     # Boxes must stay strictly in [0, 1]
     assert out["pred_boxes"].min().item() >= 0.0
@@ -56,6 +56,8 @@ def test_end_to_end_gradient_flow_through_ste_apoptosis():
     assert model.morpho_cell.mixing.in_proj.weight.grad is not None
     assert model.apoptosis.vitality_head[-1].weight.grad is not None
     assert model.apoptosis.vitality_head[-1].weight.grad.abs().sum().item() > 0.0
+    assert model.agents.init_wh_head[-1].weight.grad is not None
+    assert model.agents.init_wh_head[-1].weight.grad.abs().sum().item() > 0.0
     assert model.agents.cls_head.weight.grad is not None
 
 

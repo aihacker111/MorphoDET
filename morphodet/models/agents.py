@@ -210,9 +210,13 @@ class CompetitiveHunterAgents(nn.Module):
             nn.SiLU(inplace=True),
             nn.Linear(channels // 2, channels),
         )
-        self.init_wh_head = nn.Linear(channels, 2)
-        nn.init.zeros_(self.init_wh_head.weight)
-        nn.init.constant_(self.init_wh_head.bias, -1.7)
+        self.init_wh_head = nn.Sequential(
+            nn.Linear(channels, channels // 2),
+            nn.SiLU(inplace=True),
+            nn.Linear(channels // 2, 2),
+        )
+        nn.init.zeros_(self.init_wh_head[-1].weight)
+        nn.init.constant_(self.init_wh_head[-1].bias, -1.0)  # sigmoid(-1.0) ~= 0.27 initial box scale
 
         self.forage_step = ActiveForagingStep(
             channels=channels,
@@ -409,13 +413,18 @@ class CompetitiveHunterAgents(nn.Module):
 
         aux_outputs: List[Dict[str, torch.Tensor]] = []
         dn_aux_outputs: List[Dict[str, torch.Tensor]] = []
-        pred_logits = self.cls_head(self.readout_norm(z))
 
+        # Direct encoder/spawn supervision (RT-DETR/DEIM style) so init_wh_head & MorphoCell learn scale immediately
+        init_logits = self.cls_head(self.readout_norm(z_match))
+        aux_outputs.append({"pred_logits": init_logits, "pred_boxes": boxes_match})
+
+        pred_logits = init_logits
         for step in range(self.agent_steps):
+            # Look-Forward-Twice (DINO/DEIM): keep box gradient flowing from final readout back to init_wh_head
             z = self.forage_step(z, pred_boxes.detach(), foveated_canvas, attn_mask=attn_mask)
             z_norm = self.readout_norm(z)
             delta = self.box_delta_head(z_norm)
-            pred_boxes = torch.sigmoid(inverse_sigmoid(pred_boxes.detach()) + delta)
+            pred_boxes = torch.sigmoid(inverse_sigmoid(pred_boxes) + delta)
             pred_logits = self.cls_head(z_norm)
 
             if step < self.agent_steps - 1:

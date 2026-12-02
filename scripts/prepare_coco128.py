@@ -139,6 +139,18 @@ def main() -> None:
     (ann_dir / "instances_val.json").write_text(json.dumps(val_json), encoding="utf-8")
     (ann_dir / "instances_all.json").write_text(json.dumps(all_json), encoding="utf-8")
 
+    # Also emit class-agnostic 1-class ("object") annotations for fast from-scratch localization PoC
+    def to_single_class(coco_dict: Dict) -> Dict:
+        return {
+            "images": coco_dict["images"],
+            "categories": [{"id": 0, "name": "object"}],
+            "annotations": [{**ann, "category_id": 0} for ann in coco_dict["annotations"]],
+        }
+
+    (ann_dir / "instances_object_train.json").write_text(json.dumps(to_single_class(train_json)), encoding="utf-8")
+    (ann_dir / "instances_object_val.json").write_text(json.dumps(to_single_class(val_json)), encoding="utf-8")
+    (ann_dir / "instances_object_all.json").write_text(json.dumps(to_single_class(all_json)), encoding="utf-8")
+
     print(
         f"Prepared COCO128 successfully at {coco128_dir}:\n"
         f"  Train: {len(train_json['images'])} images, {len(train_json['annotations'])} boxes\n"
