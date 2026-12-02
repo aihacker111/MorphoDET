@@ -109,3 +109,16 @@ def test_cdn_attention_isolation_zero_gt_leakage():
     assert out_with_cdn["dn_outputs"] is not None
     assert torch.allclose(out_no_cdn["pred_logits"], out_with_cdn["pred_logits"], atol=1e-5)
     assert torch.allclose(out_no_cdn["pred_boxes"], out_with_cdn["pred_boxes"], atol=1e-5)
+
+
+def test_wta_lateral_inhibition_preserves_winner_and_suppresses_duplicates():
+    """Verify WTA leaves the strongest box untouched while suppressing overlapping duplicates."""
+    from morphodet.models.agents import WTALateralInhibition
+
+    wta = WTALateralInhibition(init_iou_thresh=0.45, init_temp=0.15, init_strength=5.0)
+    boxes = torch.tensor([[[0.5, 0.5, 0.3, 0.6], [0.51, 0.5, 0.3, 0.6], [0.15, 0.5, 0.2, 0.5]]])
+    logits = torch.tensor([[[1.0], [0.6], [0.8]]])  # Box 0 wins over overlapping Box 1; Box 2 is separate
+    out = wta(logits, boxes)
+    assert torch.isclose(out[0, 0, 0], logits[0, 0, 0], atol=1e-6)  # Winner untouched
+    assert torch.isclose(out[0, 2, 0], logits[0, 2, 0], atol=1e-6)  # Non-overlapping untouched
+    assert out[0, 1, 0].item() < logits[0, 1, 0].item() - 2.0      # Duplicate strongly suppressed

@@ -102,6 +102,81 @@ class LateralInhibitionLayer(nn.Module):
         return z + self.proj(out)
 
 
+class WTALateralInhibition(nn.Module):
+    """Differentiable Class-Aware Winner-Take-All (WTA) Biological Lateral Inhibition.
+
+    Only 3 learnable scalar parameters (``raw_thresh``, ``raw_temp``, ``raw_strength``).
+    For every pair of overlapping agents ``(i, j)``:
+    - The strongest agent on an object (``s_i >= s_j``) receives **zero** suppression.
+    - Weaker overlapping agents (``IoU_{ij} > tau_iou`` and ``s_j > s_i``) receive smooth
+      class-aware inhibition subtracted directly from their logits.
+    - Respects ``attn_mask`` so CDN denoising agents and matching agents never interfere.
+    """
+
+    def __init__(
+        self,
+        init_iou_thresh: float = 0.45,
+        init_temp: float = 0.15,
+        init_strength: float = 4.5,
+    ) -> None:
+        super().__init__()
+        # Bounded learnable threshold in (0.25, 0.75)
+        p_t = max(1e-3, min(1.0 - 1e-3, (init_iou_thresh - 0.25) / 0.50))
+        self.raw_thresh = nn.Parameter(torch.tensor(math.log(p_t / (1.0 - p_t))))
+        # Positive temperature in (0.05, 0.55)
+        p_temp = max(1e-3, min(1.0 - 1e-3, (init_temp - 0.05) / 0.50))
+        self.raw_temp = nn.Parameter(torch.tensor(math.log(p_temp / (1.0 - p_temp))))
+        # Positive inhibition strength via softplus
+        self.raw_strength = nn.Parameter(torch.tensor(math.log(math.expm1(init_strength))))
+
+    @property
+    def iou_thresh(self) -> torch.Tensor:
+        return 0.25 + 0.50 * torch.sigmoid(self.raw_thresh)
+
+    @property
+    def temp(self) -> torch.Tensor:
+        return 0.05 + 0.50 * torch.sigmoid(self.raw_temp)
+
+    @property
+    def strength(self) -> torch.Tensor:
+        return F.softplus(self.raw_strength)
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        boxes: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Apply differentiable Winner-Take-All inhibition to ``[B, N, C]`` logits."""
+        b, n, _ = logits.shape
+        tau = self.iou_thresh
+        temp = self.temp
+        lam = self.strength
+        xyxy = box_cxcywh_to_xyxy(boxes.detach())  # [B, N, 4]
+
+        eye = torch.eye(n, device=logits.device, dtype=torch.bool)
+        out_list: List[torch.Tensor] = []
+
+        for bi in range(b):
+            iou_mat, _ = box_iou(xyxy[bi], xyxy[bi])  # [N, N]
+            iou_mat = iou_mat.masked_fill(eye, 0.0)
+            if attn_mask is not None:
+                iou_mat = iou_mat.masked_fill(attn_mask, 0.0)
+
+            # Normalized overlap excess in [0, 1]
+            overlap = F.relu(iou_mat - tau) / (1.0 - tau + 1e-6)  # [N, N]
+
+            # Class-aware dominance: entry (i, j, c) > 0 ONLY when neighbor j strictly beats i
+            s = logits[bi]  # [N, C]
+            diff = s.unsqueeze(0) - s.unsqueeze(1)  # [N, N, C] = s[j, c] - s[i, c]
+            dominance = F.relu(torch.tanh(diff / temp))
+
+            inhib = (overlap.unsqueeze(-1) * dominance).max(dim=1).values  # [N, C]
+            out_list.append(s - lam * inhib)
+
+        return torch.stack(out_list, dim=0)
+
+
 class ActiveForagingStep(nn.Module):
     """Single active foraging + lateral inhibition + refinement step (weight-shared across steps)."""
 
@@ -227,6 +302,7 @@ class CompetitiveHunterAgents(nn.Module):
 
         self.readout_norm = nn.LayerNorm(channels)
         self.cls_head = nn.Linear(channels, num_classes)
+        self.wta_inhibition = WTALateralInhibition() if lateral_inhibition else None
         self.box_delta_head = nn.Sequential(
             nn.Linear(channels, channels),
             nn.SiLU(inplace=True),
@@ -426,6 +502,8 @@ class CompetitiveHunterAgents(nn.Module):
             delta = self.box_delta_head(z_norm)
             pred_boxes = torch.sigmoid(inverse_sigmoid(pred_boxes) + delta)
             pred_logits = self.cls_head(z_norm)
+            if self.wta_inhibition is not None:
+                pred_logits = self.wta_inhibition(pred_logits, pred_boxes, attn_mask=attn_mask)
 
             if step < self.agent_steps - 1:
                 aux_outputs.append(
