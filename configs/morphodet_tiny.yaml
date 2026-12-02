@@ -1,0 +1,38 @@
+# MorphoDet-Tiny: Standard COCO 80-class Edge Configuration (~280K-350K params)
+model:
+  name: morphodet_tiny
+  num_classes: 80
+  img_size: 640
+  genome:
+    channels: 96
+    fine_stem_channels: 32
+    coarse_steps: 2
+    fine_steps: 3
+    keep_ratio: 0.20          # Top-K = 80 / 400 macro-tiles (80% background apoptosis)
+    num_agents: 100
+    agent_steps: 2
+    perception_ops:
+      - local_3x3
+      - dilated_3x3
+    mixing_op: swiglu
+    expand_ratio: 2.0
+    use_step_film: true
+    forage_points: 4
+    lateral_inhibition: true
+    num_heads: 4
+
+training:
+  epochs: 120
+  batch_size: 16
+  lr: 1.5e-3
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+  warmup_epochs: 3
+  loss_weights:
+    cls: 2.0
+    l1: 5.0
+    giou: 2.0
+    vitality: 2.0
+    aux: 0.5
+    distill_feature: 1.0
+    distill_vitality: 0.5

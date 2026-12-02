@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "morphodet"
+version = "0.1.0"
+description = "MorphoDet: Ultra-Tiny Sparse Morphogenetic & Evolutionary Object Detection for Edge AI"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+    { name = "MorphoDet Research" },
+]
+keywords = [
+    "computer-vision",
+    "object-detection",
+    "artificial-life",
+    "neural-cellular-automata",
+    "evolutionary-ai",
+    "map-elites",
+    "edge-ai",
+    "tinyml",
+]
+dependencies = [
+    "torch>=2.1.0",
+    "numpy>=1.24.0",
+    "pyyaml>=6.0",
+    "scipy>=1.10.0",
+]
+
+[project.optional-dependencies]
+vision = [
+    "torchvision>=0.16.0",
+    "Pillow>=10.0.0",
+    "matplotlib>=3.7.0",
+]
+export = [
+    "onnx>=1.15.0",
+    "onnxruntime>=1.17.0",
+]
+dev = [
+    "pytest>=7.4.0",
+    "ruff>=0.4.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["morphodet*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

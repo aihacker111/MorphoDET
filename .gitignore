@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Checkpoints, datasets, logs, exports
+/checkpoints/
+/outputs/
+/runs/
+/data/
+/datasets/
+*.pth
+*.pt
+*.onnx
+*.engine
+*.mlpackage
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

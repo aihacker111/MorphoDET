@@ -1,0 +1,84 @@
+"""Unit tests for MorphoDet forward pass, STE gradient flow, weight sharing, and param budgets."""
+
+import random
+
+import pytest
+import torch
+
+from morphodet.genome import MorphoGenome
+from morphodet.models.detector import MorphoDet
+from morphodet.utils.metrics import count_parameters, estimate_gflops
+
+
+def test_morphodet_tiny_forward_shapes_and_budget():
+    genome = MorphoGenome(
+        channels=96,
+        fine_stem_channels=32,
+        coarse_steps=2,
+        fine_steps=3,
+        keep_ratio=0.20,
+        num_agents=100,
+        agent_steps=2,
+    )
+    model = MorphoDet(genome=genome, num_classes=80)
+    total_params, trainable_params = count_parameters(model)
+    assert total_params == trainable_params
+    assert total_params < 450_000, f"Expected ultra-tiny budget (<450K), got {total_params}"
+
+    x = torch.randn(2, 3, 640, 640)
+    out = model(x, return_trajectory=True)
+
+    assert out["pred_logits"].shape == (2, 100, 80)
+    assert out["pred_boxes"].shape == (2, 100, 4)
+    assert out["vitality_logits"].shape == (2, 1, 40, 40)
+    assert out["top_indices"].shape == (2, 80)  # 20% of 20x20 = 400 macro-tiles
+    assert out["foveated_features"].shape == (2, 96, 80, 80)
+    assert len(out["trajectory"]) == 2
+    assert len(out["aux_outputs"]) == 1
+
+    # Boxes must stay strictly in [0, 1]
+    assert out["pred_boxes"].min().item() >= 0.0
+    assert out["pred_boxes"].max().item() <= 1.0
+
+
+def test_end_to_end_gradient_flow_through_ste_apoptosis():
+    genome = MorphoGenome(channels=48, fine_stem_channels=16, coarse_steps=2, fine_steps=2, num_agents=32)
+    model = MorphoDet(genome=genome, num_classes=10)
+    x = torch.randn(2, 3, 128, 128)
+    out = model(x)
+
+    # Pure detection loss (no explicit vitality supervision) must still backprop into vitality_head via STE!
+    loss = out["pred_logits"].sum() + out["pred_boxes"].sum()
+    loss.backward()
+
+    # Check gradients reach Stage 0 (Retina), Stage 1/3 (MorphoCell), Stage 2 (VitalityHead via STE), Stage 4 (Agents)
+    assert model.retina.entry[0].weight.grad is not None
+    assert model.morpho_cell.mixing.in_proj.weight.grad is not None
+    assert model.apoptosis.vitality_head[-1].weight.grad is not None
+    assert model.apoptosis.vitality_head[-1].weight.grad.abs().sum().item() > 0.0
+    assert model.agents.cls_head.weight.grad is not None
+
+
+def test_random_evolved_genomes_build_and_run():
+    rng = random.Random(7)
+    x = torch.randn(1, 3, 128, 128)
+    for _ in range(10):
+        g = MorphoGenome.random(rng)
+        model = MorphoDet(genome=g, num_classes=20)
+        out = model(x)
+        assert out["pred_logits"].shape == (1, g.num_agents, 20)
+        assert out["pred_boxes"].shape == (1, g.num_agents, 4)
+
+
+def test_invalid_resolution_raises():
+    model = MorphoDet(genome=MorphoGenome(channels=48, num_agents=16), num_classes=5)
+    with pytest.raises(ValueError):
+        model(torch.randn(1, 3, 100, 100))
+
+
+def test_gflops_estimation_accounts_for_sparsity():
+    g_sparse = MorphoGenome(channels=64, keep_ratio=0.15, coarse_steps=2, fine_steps=3, num_agents=64)
+    g_dense = MorphoGenome(channels=64, keep_ratio=0.80, coarse_steps=2, fine_steps=3, num_agents=64)
+    f_sparse = estimate_gflops(MorphoDet(g_sparse, num_classes=80), img_size=320)
+    f_dense = estimate_gflops(MorphoDet(g_dense, num_classes=80), img_size=320)
+    assert f_sparse < f_dense
