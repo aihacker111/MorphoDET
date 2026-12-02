@@ -168,8 +168,8 @@ cd MorphoDet
 # Core dependencies (PyTorch, NumPy, PyYAML, SciPy)
 pip install -r requirements.txt
 
-# Recommended for COCO2017 image loading, plotting, ONNX export, and tests
-pip install Pillow matplotlib onnx onnxruntime pytest
+# Recommended for COCO2017 image loading, official pycocotools eval, DINOv3 teachers, ONNX, and tests
+pip install Pillow matplotlib pycocotools timm transformers onnx onnxruntime pytest
 # Or editable install with extras:
 pip install -e ".[vision,export,dev]"
 ```

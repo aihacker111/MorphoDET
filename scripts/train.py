@@ -36,9 +36,10 @@ from morphodet.losses import (
 )
 from morphodet.losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from morphodet.models.detector import MorphoDet
+from morphodet.utils.coco_eval import COCOEvaluator
 from morphodet.utils.config import load_config
 from morphodet.utils.ema import ModelEMA
-from morphodet.utils.metrics import compute_simple_map50, count_parameters
+from morphodet.utils.metrics import count_parameters
 from morphodet.utils.visualization import save_morphology_debug_plot
 
 
@@ -171,6 +172,8 @@ def main() -> None:
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
 
     # Dataset construction
+    val_ann_path: Optional[str] = None
+    idx_to_cat_id = None
     if args.dataset == "synthetic":
         num_classes = 5
         train_ds = SyntheticDetectionDataset(num_samples=128, img_size=img_size, num_classes=num_classes, seed=42)
@@ -197,6 +200,14 @@ def main() -> None:
         )
         val_ds = COCOFormatDataset(val_images, val_ann, img_size=img_size, augment=False)
         num_classes = train_ds.num_classes
+        val_ann_path = val_ann
+        idx_to_cat_id = val_ds.idx_to_cat_id
+
+    coco_evaluator = COCOEvaluator(
+        annotation_json=val_ann_path,
+        idx_to_cat_id=idx_to_cat_id,
+        default_img_size=img_size,
+    )
 
     num_workers = args.num_workers if device.type == "cuda" else 0
     pin_memory = device.type == "cuda"
@@ -374,17 +385,19 @@ def main() -> None:
         train_vit = running_vit / num_batches
         train_o2m = running_o2m / num_batches
 
-        # Periodic validation
+        # Periodic validation with full 12-metric COCO Evaluator
         should_eval = (epoch % max(1, args.eval_interval) == 0) or (epoch == epochs)
         eval_model = ema.ema if ema is not None else model
+        coco_stats = {}
+        coco_table = ""
+        ap_5095 = -1.0
         map50 = -1.0
         recall50 = 0.0
         val_loss = 0.0
 
         if should_eval:
             eval_model.eval()
-            val_preds = []
-            val_targets = []
+            coco_evaluator.reset()
             val_loss_sum = 0.0
             matched_50 = 0
             total_gt = 0
@@ -396,8 +409,7 @@ def main() -> None:
                         out = eval_model(images, return_trajectory=False)
                         val_loss_sum += float(criterion(out, targets_dev)["loss_total"].item())
                     preds = eval_model.predict(images, score_threshold=0.001, top_k=100)
-                    val_preds.extend(preds)
-                    val_targets.extend(targets)
+                    coco_evaluator.update(preds, targets)
 
                     for bi, tgt in enumerate(targets_dev):
                         if tgt["boxes"].numel() > 0:
@@ -409,7 +421,9 @@ def main() -> None:
                             total_gt += int(tgt["boxes"].shape[0])
 
             val_loss = val_loss_sum / max(len(val_loader), 1)
-            map50 = compute_simple_map50(val_preds, val_targets)
+            coco_stats, coco_table = coco_evaluator.summarize()
+            ap_5095 = max(0.0, float(coco_stats.get("AP", 0.0)))
+            map50 = max(0.0, float(coco_stats.get("AP50", 0.0)))
             recall50 = matched_50 / max(total_gt, 1)
 
         dt = time.perf_counter() - t0
@@ -419,15 +433,19 @@ def main() -> None:
             print(
                 f"{prefix}Epoch {epoch:03d}/{epochs:03d} [{stage:8s}] {ep_bar} ({dt:.1f}s) | "
                 f"loss={train_loss:.3f} (vit={train_vit:.3f}, o2m={train_o2m:.3f}) | "
-                f"val_loss={val_loss:.3f} | R@50={recall50:.3f} | val_mAP50={map50:.4f}",
+                f"val_loss={val_loss:.3f} | AP={ap_5095:.4f} | AP50={map50:.4f} | R@50={recall50:.3f}",
                 flush=True,
             )
+            print(coco_table, flush=True)
         else:
             print(
                 f"{prefix}Epoch {epoch:03d}/{epochs:03d} [{stage:8s}] {ep_bar} ({dt:.1f}s) | "
                 f"loss={train_loss:.3f} (vit={train_vit:.3f}, o2m={train_o2m:.3f})",
                 flush=True,
             )
+
+        # Track best checkpoint by primary COCO AP@[0.50:0.95] (fallback to AP50 if AP ties at 0)
+        primary_score = ap_5095 if ap_5095 > 0.0 else map50 * 0.01
 
         # Save last checkpoint (resumable)
         last_ckpt = {
@@ -438,19 +456,23 @@ def main() -> None:
             "ema_state_dict": eval_model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
-            "val_map50": max(best_map, map50),
+            "val_ap": ap_5095,
+            "val_map50": max(best_map, primary_score),
+            "coco_stats": coco_stats,
         }
         torch.save(last_ckpt, save_dir / "last_morphodet.pt")
 
-        if should_eval and map50 >= best_map:
-            best_map = map50
+        if should_eval and primary_score >= best_map:
+            best_map = primary_score
             best_ckpt = {
                 "epoch": epoch,
                 "genome": genome.to_dict(),
                 "num_classes": num_classes,
                 "model_state_dict": eval_model.state_dict(),
+                "val_ap": ap_5095,
                 "val_map50": map50,
                 "val_recall50": recall50,
+                "coco_stats": coco_stats,
             }
             torch.save(best_ckpt, save_dir / "best_morphodet.pt")
 

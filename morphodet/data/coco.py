@@ -116,7 +116,9 @@ class COCOFormatDataset(Dataset):
         return self._load_raw(r_idx)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        info = self.images[idx]
         img, boxes_xyxy, labels = self._load_raw(idx)
+        orig_h, orig_w = img.shape[0], img.shape[1]
         use_multi = self.augmenter.stage == "dense" and len(self.images) >= 4
         img_tensor, boxes_t, labels_t = self.augmenter(
             img,
@@ -127,6 +129,7 @@ class COCOFormatDataset(Dataset):
         target = {
             "boxes": boxes_t,
             "labels": labels_t,
-            "image_id": torch.tensor(self.images[idx]["id"], dtype=torch.int64),
+            "image_id": torch.tensor(info["id"], dtype=torch.int64),
+            "orig_size": torch.tensor([orig_h, orig_w], dtype=torch.int64),
         }
         return img_tensor, target

@@ -1,5 +1,6 @@
 """Utility modules for configuration, profiling, metrics, and visualization."""
 
+from morphodet.utils.coco_eval import COCOEvaluator, format_coco_table
 from morphodet.utils.config import load_config
 from morphodet.utils.ema import ModelEMA
 from morphodet.utils.metrics import (
@@ -12,6 +13,8 @@ from morphodet.utils.metrics import (
 )
 
 __all__ = [
+    "COCOEvaluator",
+    "format_coco_table",
     "load_config",
     "ModelEMA",
     "ModelProfile",
