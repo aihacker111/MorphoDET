@@ -1,4 +1,4 @@
-# MorphoDet-Tiny: Standard COCO 80-class Edge Configuration (~280K-350K params)
+# MorphoDet-Tiny v1.0: Full COCO2017 80-Class Edge Configuration (~228K params / 0.22 MB INT8)
 model:
   name: morphodet_tiny
   num_classes: 80
@@ -17,22 +17,31 @@ model:
     mixing_op: swiglu
     expand_ratio: 2.0
     use_step_film: true
+    use_hormonal_context: true
     forage_points: 4
     lateral_inhibition: true
     num_heads: 4
 
 training:
   epochs: 120
-  batch_size: 16
-  lr: 1.5e-3
+  batch_size: 32
+  lr: 2.0e-3
+  min_lr: 2.0e-5
   weight_decay: 1.0e-4
   grad_clip: 1.0
-  warmup_epochs: 3
+  warmup_epochs: 4
+  close_mosaic_epochs: 12     # DEIM 3-stage schedule: clean fine-tuning in final 12 epochs
+  aug_preset: strong          # Mosaic4 + MixUp + RandomZoomOut + RandomIoUCrop + Photometric + Flip
+  ema_decay: 0.999
   loss_weights:
     cls: 2.0
     l1: 5.0
     giou: 2.0
     vitality: 2.0
     aux: 0.5
+    dn: 1.0
+    o2m: 1.0
+    lsd: 0.25
+    eq: 0.05
     distill_feature: 1.0
     distill_vitality: 0.5

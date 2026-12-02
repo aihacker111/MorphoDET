@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
-"""Train MorphoDet v1.0 (Hormonal + CTM Sync + D-FINE FDR/GO-LSD + DEIM MAL + WTA + O2M + EMA)."""
+"""Train MorphoDet v1.0 on COCO2017, custom COCO datasets, or Synthetic PoC.
+
+Features:
+- Full DEIM 3-stage augmentation schedule (Warmup -> Dense Mosaic/MixUp/ZoomOut/IoUCrop -> Clean Finetune)
+- Linear LR warmup + Cosine Annealing
+- Automatic Mixed Precision (AMP fp16/bf16) on CUDA
+- Contrastive Denoising (CDN), Dense O2M Aux Head, D-FINE GO-LSD, DEQ Equilibrium, Model EMA
+- Resume from checkpoint + periodic last/best checkpoint saving
+- Optional official pycocotools COCO mAP@[0.5:0.95] evaluation with built-in fallback
+"""
 
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
@@ -42,32 +52,79 @@ def select_device(requested: str) -> torch.device:
     return torch.device("cpu")
 
 
-def render_progress_bar(current: int, total: int, width: int = 24) -> str:
+def render_progress_bar(current: int, total: int, width: int = 22) -> str:
     ratio = min(1.0, max(0.0, current / max(total, 1)))
     filled = int(round(ratio * width))
     return "[" + "█" * filled + "░" * (width - filled) + f"] {current:02d}/{total:02d}"
 
 
+def build_lr_lambda(warmup_steps: int, total_steps: int, min_lr_ratio: float = 0.01):
+    def _lr_scale(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = min(1.0, max(0.0, progress))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    return _lr_scale
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train a MorphoDet organism.")
-    parser.add_argument("--config", type=str, default=str(ROOT / "configs" / "morphodet_nano.yaml"))
+    parser = argparse.ArgumentParser(description="Train a MorphoDet v1.0 organism.")
+    parser.add_argument("--config", type=str, default=str(ROOT / "configs" / "morphodet_tiny.yaml"))
     parser.add_argument("--genome-json", type=str, default="", help="Optional evolved genome JSON file")
-    parser.add_argument("--dataset", type=str, choices=["synthetic", "coco"], default="synthetic")
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        choices=["coco2017", "coco", "synthetic"],
+        default="synthetic",
+        help="Dataset mode: coco2017 (auto-paths) | coco (explicit paths) | synthetic (PoC)",
+    )
+    parser.add_argument(
+        "--coco-root",
+        type=str,
+        default=str(ROOT / "data" / "coco2017"),
+        help="Root folder for --dataset coco2017",
+    )
     parser.add_argument("--train-images", type=str, default="", help="COCO train images directory")
     parser.add_argument("--train-ann", type=str, default="", help="COCO train annotation JSON")
     parser.add_argument("--val-images", type=str, default="", help="COCO val images directory")
     parser.add_argument("--val-ann", type=str, default="", help="COCO val annotation JSON")
-    parser.add_argument("--epochs", type=int, default=5)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--lr", type=float, default=3e-3)
-    parser.add_argument("--img-size", type=int, default=0, help="Override config img_size if > 0")
+
+    # Training hyperparameters (<= 0 falls back to YAML config)
+    parser.add_argument("--epochs", type=int, default=0, help="Total training epochs (0 = use config)")
+    parser.add_argument("--batch-size", type=int, default=0, help="Batch size (0 = use config)")
+    parser.add_argument("--lr", type=float, default=0.0, help="Peak learning rate (0 = use config)")
+    parser.add_argument("--img-size", type=int, default=0, help="Input resolution divisible by 32 (0 = use config)")
+    parser.add_argument("--warmup-epochs", type=int, default=-1, help="Warmup epochs (-1 = use config)")
+    parser.add_argument(
+        "--close-mosaic-epochs",
+        type=int,
+        default=-1,
+        help="Disable heavy augmentations in final N epochs (-1 = use config)",
+    )
+    parser.add_argument(
+        "--aug-preset",
+        type=str,
+        default="",
+        choices=["", "strong", "medium", "light", "none"],
+        help="Augmentation preset override (empty = use config)",
+    )
+    parser.add_argument("--num-workers", type=int, default=4, help="DataLoader worker processes")
+    parser.add_argument("--amp", action="store_true", help="Enable Automatic Mixed Precision on CUDA")
+    parser.add_argument("--amp-dtype", type=str, choices=["fp16", "bf16"], default="bf16")
+    parser.add_argument("--resume", type=str, default="", help="Resume training from checkpoint .pt")
+
+    # MorphoDet v1.0 training-only boosters
     parser.add_argument("--no-cdn", action="store_true", help="Disable Contrastive Denoising training")
     parser.add_argument("--dn-groups", type=int, default=2, help="Number of CDN positive+negative groups")
     parser.add_argument("--no-o2m", action="store_true", help="Disable training-only Dense O2M Aux Head")
-    parser.add_argument("--o2m-weight", type=float, default=1.0, help="Loss weight for Dense O2M Aux Head")
+    parser.add_argument("--o2m-weight", type=float, default=0.0, help="Dense O2M loss weight (0 = use config)")
     parser.add_argument("--no-ema", action="store_true", help="Disable Model EMA")
-    parser.add_argument("--ema-decay", type=float, default=0.99, help="Target EMA decay rate")
+    parser.add_argument("--ema-decay", type=float, default=0.0, help="Target EMA decay (0 = use config)")
     parser.add_argument("--distill", action="store_true", help="Enable Frozen Teacher Distillation")
+    parser.add_argument("--eval-interval", type=int, default=1, help="Run validation every N epochs")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--save-dir", type=str, default=str(ROOT / "outputs" / "train"))
     args = parser.parse_args()
@@ -77,28 +134,76 @@ def main() -> None:
     train_cfg = cfg.get("training", {})
     lw = train_cfg.get("loss_weights", {})
 
-    img_size = args.img_size if args.img_size > 0 else int(model_cfg.get("img_size", 320))
+    epochs = args.epochs if args.epochs > 0 else int(train_cfg.get("epochs", 120))
+    batch_size = args.batch_size if args.batch_size > 0 else int(train_cfg.get("batch_size", 16))
+    lr = args.lr if args.lr > 0.0 else float(train_cfg.get("lr", 2e-3))
+    min_lr = float(train_cfg.get("min_lr", lr * 0.01))
+    weight_decay = float(train_cfg.get("weight_decay", 1e-4))
+    grad_clip = float(train_cfg.get("grad_clip", 1.0))
+    img_size = args.img_size if args.img_size > 0 else int(model_cfg.get("img_size", 640))
+    warmup_epochs = args.warmup_epochs if args.warmup_epochs >= 0 else int(train_cfg.get("warmup_epochs", 4))
+    close_mosaic_epochs = (
+        args.close_mosaic_epochs
+        if args.close_mosaic_epochs >= 0
+        else int(train_cfg.get("close_mosaic_epochs", 12))
+    )
+    aug_preset = args.aug_preset if args.aug_preset else str(train_cfg.get("aug_preset", "strong"))
+    o2m_weight = args.o2m_weight if args.o2m_weight > 0.0 else float(lw.get("o2m", 1.0))
+    ema_decay = args.ema_decay if args.ema_decay > 0.0 else float(train_cfg.get("ema_decay", 0.998))
+
     device = select_device(args.device)
     use_cdn = not args.no_cdn
     use_o2m = not args.no_o2m
     use_ema = not args.no_ema
+    use_amp = args.amp and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
 
+    # Dataset construction
     if args.dataset == "synthetic":
         num_classes = 5
         train_ds = SyntheticDetectionDataset(num_samples=128, img_size=img_size, num_classes=num_classes, seed=42)
         val_ds = SyntheticDetectionDataset(num_samples=32, img_size=img_size, num_classes=num_classes, seed=777)
     else:
-        if not (args.train_images and args.train_ann and args.val_images and args.val_ann):
-            raise ValueError("--train-images, --train-ann, --val-images, and --val-ann are required for coco")
-        train_ds = COCOFormatDataset(args.train_images, args.train_ann, img_size=img_size, augment=True)
-        val_ds = COCOFormatDataset(args.val_images, args.val_ann, img_size=img_size, augment=False)
+        if args.dataset == "coco2017":
+            coco_root = Path(args.coco_root)
+            train_images = str(coco_root / "train2017")
+            train_ann = str(coco_root / "annotations" / "instances_train2017.json")
+            val_images = str(coco_root / "val2017")
+            val_ann = str(coco_root / "annotations" / "instances_val2017.json")
+        else:
+            train_images, train_ann = args.train_images, args.train_ann
+            val_images, val_ann = args.val_images, args.val_ann
+            if not (train_images and train_ann and val_images and val_ann):
+                raise ValueError("--train-images, --train-ann, --val-images, and --val-ann are required for coco")
+
+        train_ds = COCOFormatDataset(
+            train_images,
+            train_ann,
+            img_size=img_size,
+            augment=(aug_preset != "none"),
+            aug_preset=aug_preset,
+        )
+        val_ds = COCOFormatDataset(val_images, val_ann, img_size=img_size, augment=False)
         num_classes = train_ds.num_classes
 
+    num_workers = args.num_workers if device.type == "cuda" else 0
+    pin_memory = device.type == "cuda"
     train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, shuffle=True, collate_fn=detection_collate_fn
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        collate_fn=detection_collate_fn,
+        drop_last=(len(train_ds) > batch_size),
     )
     val_loader = DataLoader(
-        val_ds, batch_size=args.batch_size, shuffle=False, collate_fn=detection_collate_fn
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        collate_fn=detection_collate_fn,
     )
 
     if args.genome_json:
@@ -110,8 +215,9 @@ def main() -> None:
     total_params, _ = count_parameters(model)
     print(
         f"Training MorphoDet v1.0 (id={genome.genome_id()}) | params={total_params:,d} "
-        f"| img={img_size} | classes={num_classes} | CDN={'ON' if use_cdn else 'OFF'} "
-        f"| O2M={'ON' if use_o2m else 'OFF'} | EMA={'ON' if use_ema else 'OFF'} | device={device}",
+        f"| img={img_size} | classes={num_classes} | aug={aug_preset} (warmup={warmup_epochs}, close={close_mosaic_epochs}) "
+        f"| CDN={'ON' if use_cdn else 'OFF'} | O2M={'ON' if use_o2m else 'OFF'} | EMA={'ON' if use_ema else 'OFF'} "
+        f"| AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} | device={device}",
         flush=True,
     )
 
@@ -123,17 +229,15 @@ def main() -> None:
         weight_vitality=float(lw.get("vitality", 2.0)),
         weight_aux=float(lw.get("aux", 0.5)),
         weight_dn=float(lw.get("dn", 1.0)),
+        weight_lsd=float(lw.get("lsd", 0.25)),
+        weight_eq=float(lw.get("eq", 0.05)),
     )
 
     params_to_opt = list(model.parameters())
 
-    # Training-only Dense One-to-Many Auxiliary Head (0 params / 0 FLOPs at inference)
     o2m_head: Optional[DenseO2MAuxHead] = None
     if use_o2m:
-        o2m_head = DenseO2MAuxHead(
-            in_channels=genome.channels,
-            num_classes=num_classes,
-        ).to(device)
+        o2m_head = DenseO2MAuxHead(in_channels=genome.channels, num_classes=num_classes).to(device)
         params_to_opt += list(o2m_head.parameters())
 
     distiller: Optional[FrozenTeacherDistiller] = None
@@ -148,18 +252,50 @@ def main() -> None:
         params_to_opt += list(distiller.adapter.parameters())
         print("Frozen Teacher Distillation: ENABLED", flush=True)
 
-    optimizer = torch.optim.AdamW(params_to_opt, lr=args.lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(args.epochs, 1))
-    ema = ModelEMA(model, decay=args.ema_decay, tau=max(50.0, len(train_loader) * 4.0)) if use_ema else None
+    optimizer = torch.optim.AdamW(params_to_opt, lr=lr, weight_decay=weight_decay)
+    num_batches = max(len(train_loader), 1)
+    total_steps = epochs * num_batches
+    warmup_steps = min(warmup_epochs * num_batches, max(0, total_steps // 4))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=build_lr_lambda(warmup_steps, total_steps, min_lr_ratio=min_lr / max(lr, 1e-8)),
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+    ema = ModelEMA(model, decay=ema_decay, tau=max(50.0, num_batches * 4.0)) if use_ema else None
+
+    start_epoch = 1
+    best_map = -1.0
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        if "optimizer_state_dict" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if "scheduler_state_dict" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        if ema is not None and "ema_state_dict" in ckpt:
+            ema.ema.load_state_dict(ckpt["ema_state_dict"])
+        start_epoch = int(ckpt.get("epoch", 0)) + 1
+        best_map = float(ckpt.get("val_map50", -1.0))
+        print(f"Resumed from {args.resume} at epoch {start_epoch} (best_map={best_map:.4f})", flush=True)
 
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
-    best_map = -1.0
     is_tty = sys.stdout.isatty()
-    num_batches = len(train_loader)
     need_traj = (o2m_head is not None) or (distiller is not None)
 
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, epochs + 1):
+        # DEIM 3-Stage Augmentation Schedule: Warmup -> Dense O2O -> Clean Fine-Tune
+        if isinstance(train_ds, COCOFormatDataset) and aug_preset != "none":
+            if warmup_epochs > 0 and epoch <= warmup_epochs and epochs > warmup_epochs + 2:
+                stage = "warmup"
+            elif close_mosaic_epochs > 0 and epoch > epochs - close_mosaic_epochs:
+                stage = "finetune"
+            else:
+                stage = "dense"
+            train_ds.set_aug_stage(stage)
+        else:
+            stage = "none"
+
         t0 = time.perf_counter()
         model.train()
         if o2m_head is not None:
@@ -169,31 +305,35 @@ def main() -> None:
         running_o2m = 0.0
 
         for step, (images, targets) in enumerate(train_loader, start=1):
-            images = images.to(device)
-            targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
+            images = images.to(device, non_blocking=pin_memory)
+            targets = [{k: v.to(device, non_blocking=pin_memory) for k, v in t.items()} for t in targets]
 
             optimizer.zero_grad(set_to_none=True)
-            outputs = model(
-                images,
-                return_trajectory=need_traj,
-                targets=targets if use_cdn else None,
-                use_cdn=use_cdn,
-                num_dn_groups=args.dn_groups,
-            )
-            losses = criterion(outputs, targets)
-            loss = losses["loss_total"]
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                outputs = model(
+                    images,
+                    return_trajectory=need_traj,
+                    targets=targets if use_cdn else None,
+                    use_cdn=use_cdn,
+                    num_dn_groups=args.dn_groups,
+                )
+                losses = criterion(outputs, targets)
+                loss = losses["loss_total"]
 
-            if o2m_head is not None:
-                o2m_losses = o2m_head(outputs["foveated_features"], targets)
-                loss = loss + args.o2m_weight * o2m_losses["loss_o2m"]
-                running_o2m += float(o2m_losses["loss_o2m"].item())
+                if o2m_head is not None:
+                    o2m_losses = o2m_head(outputs["foveated_features"], targets)
+                    loss = loss + o2m_weight * o2m_losses["loss_o2m"]
+                    running_o2m += float(o2m_losses["loss_o2m"].item())
 
-            if distiller is not None:
-                loss = loss + distiller(images, outputs)["loss_distill"]
+                if distiller is not None:
+                    loss = loss + distiller(images, outputs)["loss_distill"]
 
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(params_to_opt, max_norm=1.0)
-            optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(params_to_opt, max_norm=grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
+            scheduler.step()
             if ema is not None:
                 ema.update(model)
 
@@ -202,62 +342,89 @@ def main() -> None:
 
             if is_tty:
                 bar = render_progress_bar(step, num_batches, width=20)
+                cur_lr = optimizer.param_groups[0]["lr"]
                 print(
-                    f"\rEpoch {epoch:03d}/{args.epochs:03d} {bar} "
-                    f"loss={running_loss/step:.3f} vit={running_vit/step:.3f} o2m={running_o2m/step:.3f}",
+                    f"\rEpoch {epoch:03d}/{epochs:03d} [{stage:8s}] {bar} "
+                    f"lr={cur_lr:.2e} loss={running_loss/step:.3f} vit={running_vit/step:.3f} o2m={running_o2m/step:.3f}",
                     end="",
                     flush=True,
                 )
 
-        scheduler.step()
-        train_loss = running_loss / max(num_batches, 1)
-        train_vit = running_vit / max(num_batches, 1)
-        train_o2m = running_o2m / max(num_batches, 1)
+        train_loss = running_loss / num_batches
+        train_vit = running_vit / num_batches
+        train_o2m = running_o2m / num_batches
 
-        # Validation using EMA weights when enabled (standard COCO Top-100, conf=0.001)
+        # Periodic validation
+        should_eval = (epoch % max(1, args.eval_interval) == 0) or (epoch == epochs)
         eval_model = ema.ema if ema is not None else model
-        eval_model.eval()
-        val_preds = []
-        val_targets = []
-        val_loss_sum = 0.0
-        matched_50 = 0
-        total_gt = 0
-        with torch.no_grad():
-            for images, targets in val_loader:
-                images = images.to(device)
-                targets_dev = [{k: v.to(device) for k, v in t.items()} for t in targets]
-                out = eval_model(images, return_trajectory=False)
-                val_loss_sum += float(criterion(out, targets_dev)["loss_total"].item())
-                preds = eval_model.predict(images, score_threshold=0.001, top_k=100)
-                val_preds.extend(preds)
-                val_targets.extend(targets)
+        map50 = -1.0
+        recall50 = 0.0
+        val_loss = 0.0
 
-                for bi, tgt in enumerate(targets_dev):
-                    if tgt["boxes"].numel() > 0:
-                        ious, _ = box_iou(
-                            box_cxcywh_to_xyxy(tgt["boxes"]),
-                            box_cxcywh_to_xyxy(out["pred_boxes"][bi]),
-                        )
-                        matched_50 += int((ious.max(dim=1)[0] >= 0.5).sum().item())
-                        total_gt += int(tgt["boxes"].shape[0])
+        if should_eval:
+            eval_model.eval()
+            val_preds = []
+            val_targets = []
+            val_loss_sum = 0.0
+            matched_50 = 0
+            total_gt = 0
+            with torch.no_grad():
+                for images, targets in val_loader:
+                    images = images.to(device, non_blocking=pin_memory)
+                    targets_dev = [{k: v.to(device, non_blocking=pin_memory) for k, v in t.items()} for t in targets]
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                        out = eval_model(images, return_trajectory=False)
+                        val_loss_sum += float(criterion(out, targets_dev)["loss_total"].item())
+                    preds = eval_model.predict(images, score_threshold=0.001, top_k=100)
+                    val_preds.extend(preds)
+                    val_targets.extend(targets)
 
-        val_loss = val_loss_sum / max(len(val_loader), 1)
-        map50 = compute_simple_map50(val_preds, val_targets)
-        recall50 = matched_50 / max(total_gt, 1)
+                    for bi, tgt in enumerate(targets_dev):
+                        if tgt["boxes"].numel() > 0:
+                            ious, _ = box_iou(
+                                box_cxcywh_to_xyxy(tgt["boxes"]),
+                                box_cxcywh_to_xyxy(out["pred_boxes"][bi]),
+                            )
+                            matched_50 += int((ious.max(dim=1)[0] >= 0.5).sum().item())
+                            total_gt += int(tgt["boxes"].shape[0])
+
+            val_loss = val_loss_sum / max(len(val_loader), 1)
+            map50 = compute_simple_map50(val_preds, val_targets)
+            recall50 = matched_50 / max(total_gt, 1)
+
         dt = time.perf_counter() - t0
-
-        ep_bar = render_progress_bar(epoch, args.epochs, width=20)
+        ep_bar = render_progress_bar(epoch, epochs, width=20)
         prefix = "\r" if is_tty else ""
-        print(
-            f"{prefix}Epoch {epoch:03d}/{args.epochs:03d} {ep_bar} ({dt:.1f}s) | "
-            f"loss={train_loss:.3f} (vit={train_vit:.3f}, o2m={train_o2m:.3f}) | "
-            f"val_loss={val_loss:.3f} | R@50={recall50:.3f} | val_mAP50={map50:.4f}",
-            flush=True,
-        )
+        if should_eval:
+            print(
+                f"{prefix}Epoch {epoch:03d}/{epochs:03d} [{stage:8s}] {ep_bar} ({dt:.1f}s) | "
+                f"loss={train_loss:.3f} (vit={train_vit:.3f}, o2m={train_o2m:.3f}) | "
+                f"val_loss={val_loss:.3f} | R@50={recall50:.3f} | val_mAP50={map50:.4f}",
+                flush=True,
+            )
+        else:
+            print(
+                f"{prefix}Epoch {epoch:03d}/{epochs:03d} [{stage:8s}] {ep_bar} ({dt:.1f}s) | "
+                f"loss={train_loss:.3f} (vit={train_vit:.3f}, o2m={train_o2m:.3f})",
+                flush=True,
+            )
 
-        if map50 >= best_map:
+        # Save last checkpoint (resumable)
+        last_ckpt = {
+            "epoch": epoch,
+            "genome": genome.to_dict(),
+            "num_classes": num_classes,
+            "model_state_dict": model.state_dict(),
+            "ema_state_dict": eval_model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "val_map50": max(best_map, map50),
+        }
+        torch.save(last_ckpt, save_dir / "last_morphodet.pt")
+
+        if should_eval and map50 >= best_map:
             best_map = map50
-            ckpt = {
+            best_ckpt = {
                 "epoch": epoch,
                 "genome": genome.to_dict(),
                 "num_classes": num_classes,
@@ -265,26 +432,28 @@ def main() -> None:
                 "val_map50": map50,
                 "val_recall50": recall50,
             }
-            torch.save(ckpt, save_dir / "best_morphodet.pt")
+            torch.save(best_ckpt, save_dir / "best_morphodet.pt")
 
     # Save morphology debug plot on validation sample using best checkpoint
     try:
-        best_ckpt = torch.load(save_dir / "best_morphodet.pt", map_location=device, weights_only=True)
-        eval_model = ema.ema if ema is not None else model
-        eval_model.load_state_dict(best_ckpt["model_state_dict"])
-        eval_model.eval()
-        sample_img, sample_tgt = val_ds[0]
-        with torch.no_grad():
-            sample_out = eval_model(sample_img.unsqueeze(0).to(device), return_trajectory=False)
-        plot_path = save_dir / "morphology_debug.png"
-        save_morphology_debug_plot(
-            sample_img,
-            sample_out,
-            save_path=plot_path,
-            score_threshold=0.20,
-            gt_boxes=sample_tgt["boxes"],
-        )
-        print(f"Saved morphology visualization to {plot_path}", flush=True)
+        best_path = save_dir / "best_morphodet.pt"
+        if best_path.exists():
+            best_ckpt = torch.load(best_path, map_location=device, weights_only=True)
+            eval_model = ema.ema if ema is not None else model
+            eval_model.load_state_dict(best_ckpt["model_state_dict"])
+            eval_model.eval()
+            sample_img, sample_tgt = val_ds[0]
+            with torch.no_grad():
+                sample_out = eval_model(sample_img.unsqueeze(0).to(device), return_trajectory=False)
+            plot_path = save_dir / "morphology_debug.png"
+            save_morphology_debug_plot(
+                sample_img,
+                sample_out,
+                save_path=plot_path,
+                score_threshold=0.20,
+                gt_boxes=sample_tgt["boxes"],
+            )
+            print(f"Saved morphology visualization to {plot_path}", flush=True)
     except Exception as exc:
         print(f"Skipped visualization: {exc}", flush=True)
 

@@ -1,4 +1,4 @@
-# MorphoDet-Nano: Ultra-Tiny MCU / Extreme Edge Configuration (< 160K params)
+# MorphoDet-Nano v1.0: Ultra-Tiny MCU / Extreme Edge Configuration (~100K params / 0.095 MB INT8)
 model:
   name: morphodet_nano
   num_classes: 80
@@ -17,22 +17,31 @@ model:
     mixing_op: swiglu
     expand_ratio: 1.5
     use_step_film: true
+    use_hormonal_context: true
     forage_points: 4
     lateral_inhibition: true
     num_heads: 4
 
 training:
-  epochs: 100
-  batch_size: 32
-  lr: 2.0e-3
+  epochs: 120
+  batch_size: 64
+  lr: 3.0e-3
+  min_lr: 3.0e-5
   weight_decay: 1.0e-4
   grad_clip: 1.0
-  warmup_epochs: 3
+  warmup_epochs: 4
+  close_mosaic_epochs: 12     # DEIM 3-stage schedule: clean fine-tuning in final 12 epochs
+  aug_preset: strong          # Mosaic4 + MixUp + RandomZoomOut + RandomIoUCrop + Photometric + Flip
+  ema_decay: 0.998
   loss_weights:
     cls: 2.0
     l1: 5.0
     giou: 2.0
     vitality: 2.0
     aux: 0.5
+    dn: 1.0
+    o2m: 1.0
+    lsd: 0.25
+    eq: 0.05
     distill_feature: 1.0
     distill_vitality: 0.5
