@@ -219,14 +219,16 @@ Available presets via `--aug-preset`: `strong` (COCO2017 default) | `medium` | `
 
 ## 🏋️ Training Commands (Complete CLI Reference)
 
-### 1. Full MS-COCO 2017 Training on GPU (Recommended)
+### 1. Full MS-COCO 2017 Training on GPU (Recommended — with DINOv3 Distillation!)
 
-**MorphoDet-Tiny (`640×640`, ~228K params / 0.22 MB INT8, 1.22 GFLOPs):**
+**MorphoDet-Tiny (`640×640`, ~228K params / 0.22 MB INT8, 1.22 GFLOPs) + Frozen DINOv3-ViT-S/16 Teacher:**
 ```bash
 python scripts/train.py \
   --config configs/morphodet_tiny.yaml \
   --dataset coco2017 \
   --coco-root data/coco2017 \
+  --teacher dinov3_vits16 \
+  --teacher-weights /path/to/dinov3_vits16_pretrain.pth \
   --epochs 120 \
   --batch-size 32 \
   --lr 2e-3 \
@@ -237,15 +239,16 @@ python scripts/train.py \
   --num-workers 8 \
   --eval-interval 2 \
   --device cuda \
-  --save-dir outputs/coco2017_morphodet_tiny
+  --save-dir outputs/coco2017_morphodet_tiny_dinov3
 ```
 
-**MorphoDet-Nano (`320×320`, ~100K params / 0.095 MB INT8, 0.136 GFLOPs):**
+**MorphoDet-Nano (`320×320`, ~100K params / 0.095 MB INT8, 0.136 GFLOPs) + DINOv3 / DINOv2 / timm Teacher:**
 ```bash
 python scripts/train.py \
   --config configs/morphodet_nano.yaml \
   --dataset coco2017 \
   --coco-root data/coco2017 \
+  --teacher timm:vit_small_patch16_dinov3.lvd1689m \
   --epochs 120 \
   --batch-size 64 \
   --lr 3e-3 \
@@ -256,8 +259,10 @@ python scripts/train.py \
   --num-workers 8 \
   --eval-interval 2 \
   --device cuda \
-  --save-dir outputs/coco2017_morphodet_nano
+  --save-dir outputs/coco2017_morphodet_nano_dinov3
 ```
+
+> **Note:** Remove `--teacher ...` to train 100% from scratch without distillation. All teacher adapters are **training-only** (0 extra params & 0 extra FLOPs at inference/ONNX).
 
 ### 2. Resume Interrupted Training
 ```bash
@@ -358,22 +363,26 @@ pytest
 
 ---
 
-## 🔬 Plugging in a Pretrained CNN / ViT Teacher (DINOv2, ConvNeXt, D-FINE)
+## 🔬 Pretrained Foundation Teachers (DINOv3, DINOv2, HuggingFace, timm)
 
-MorphoDet leverages existing pretrained models **strictly during training & evolution** via `PretrainedBackboneTeacher` + `FrozenTeacherDistiller`, keeping edge deployment 100% free of heavy CNN/ViT weights:
+MorphoDet aligns BOTH its **coarse stride-16 cellular grid** (exact `1:1` spatial match with **DINOv3 patch-16**!) and **fine stride-8 foveated canvas** plus **Apoptosis Vitality Map** with any frozen teacher via `--teacher` (works in both `scripts/train.py` and `scripts/evolve.py`), adding **0 parameters and 0 FLOPs at edge deployment**:
 
+| Backend | `--teacher` CLI Flag Example | Notes |
+| :--- | :--- | :--- |
+| **Meta DINOv3 (PyTorch Hub)** | `--teacher dinov3_vits16 --teacher-weights /path/to/weights.pth` | Supports `dinov3_vits16`, `dinov3_vitb16`, `dinov3_vitl16`, `dinov3_convnext_small`; add `--teacher-repo` for offline local clone |
+| **Meta DINOv3 (HuggingFace)** | `--teacher hf:facebook/dinov3-vits16-pretrain-lvd1689m` | Auto-strips CLS + 4 register tokens (`transformers` required) |
+| **Meta DINOv3 / CNN (`timm`)** | `--teacher timm:vit_small_patch16_dinov3.lvd1689m` or `timm:convnext_small.dinov3_lvd1689m` | Also supports any `timm` CNN/ViT (`timm:resnet50`, `timm:convnext_base`, ...) |
+| **Meta DINOv2 (PyTorch Hub)** | `--teacher dinov2_vits14` or `dinov2_vitb14_reg` | Auto-resizes input to exact patch-14 multiples (`320→322`, `640→644`) |
+| **Offline Synthetic** | `--teacher synthetic` (or `--distill`) | Zero-download PoC / unit test mode |
+
+Programmatic API:
 ```python
-import torch
 from morphodet import MorphoDet, MorphoGenome
-from morphodet.losses import FrozenTeacherDistiller, PretrainedBackboneTeacher
+from morphodet.losses import FrozenTeacherDistiller, build_teacher
 
-teacher = PretrainedBackboneTeacher(backbone=my_dinov2_or_convnext, out_channels=384)
+teacher = build_teacher("dinov3_vits16", weights="/path/to/dinov3_vits16_pretrain.pth")
 student = MorphoDet(genome=MorphoGenome(), num_classes=80)
 distiller = FrozenTeacherDistiller(teacher=teacher, student_channels=student.genome.channels)
-
-images = torch.randn(2, 3, 640, 640)
-outputs = student(images, return_trajectory=True)
-distill_losses = distiller(images, outputs)
 ```
 
 ---

@@ -94,7 +94,7 @@ class FastLifeEvaluator:
                 weight_feature=0.5,
                 weight_vitality=0.25,
             ).to(self.device)
-            params_to_opt += list(distiller.adapter.parameters())
+            params_to_opt += [p for p in distiller.parameters() if p.requires_grad]
 
         optimizer = torch.optim.AdamW(params_to_opt, lr=self.lr, weight_decay=1e-4)
 

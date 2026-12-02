@@ -32,7 +32,7 @@ from morphodet.losses import (
     DenseO2MAuxHead,
     FrozenTeacherDistiller,
     MorphoDetCriterion,
-    SyntheticTeacher,
+    build_teacher,
 )
 from morphodet.losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from morphodet.models.detector import MorphoDet
@@ -123,7 +123,19 @@ def main() -> None:
     parser.add_argument("--o2m-weight", type=float, default=0.0, help="Dense O2M loss weight (0 = use config)")
     parser.add_argument("--no-ema", action="store_true", help="Disable Model EMA")
     parser.add_argument("--ema-decay", type=float, default=0.0, help="Target EMA decay (0 = use config)")
-    parser.add_argument("--distill", action="store_true", help="Enable Frozen Teacher Distillation")
+    parser.add_argument(
+        "--teacher",
+        type=str,
+        default="",
+        help=(
+            "Pretrained frozen teacher for distillation: "
+            "dinov3_vits16 | dinov3_vitb16 | dinov3_convnext_small | dinov2_vits14 | "
+            "hf:facebook/dinov3-vits16-pretrain-lvd1689m | timm:vit_small_patch16_dinov3.lvd1689m | synthetic"
+        ),
+    )
+    parser.add_argument("--teacher-weights", type=str, default="", help="Optional local checkpoint path for DINOv3")
+    parser.add_argument("--teacher-repo", type=str, default="", help="Optional local cloned DINOv3/DINOv2 hub repo")
+    parser.add_argument("--distill", action="store_true", help="Shorthand to enable synthetic teacher when --teacher is empty")
     parser.add_argument("--eval-interval", type=int, default=1, help="Run validation every N epochs")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--save-dir", type=str, default=str(ROOT / "outputs" / "train"))
@@ -241,16 +253,24 @@ def main() -> None:
         params_to_opt += list(o2m_head.parameters())
 
     distiller: Optional[FrozenTeacherDistiller] = None
-    if args.distill:
-        teacher = SyntheticTeacher(out_channels=128).to(device)
+    teacher_spec = args.teacher.strip() or ("synthetic" if args.distill else "")
+    if teacher_spec:
+        teacher = build_teacher(
+            teacher_spec,
+            weights=args.teacher_weights or None,
+            repo_dir=args.teacher_repo or None,
+        ).to(device)
         distiller = FrozenTeacherDistiller(
             teacher=teacher,
             student_channels=genome.channels,
             weight_feature=float(lw.get("distill_feature", 1.0)),
             weight_vitality=float(lw.get("distill_vitality", 0.5)),
         ).to(device)
-        params_to_opt += list(distiller.adapter.parameters())
-        print("Frozen Teacher Distillation: ENABLED", flush=True)
+        params_to_opt += [p for p in distiller.parameters() if p.requires_grad]
+        print(
+            f"Frozen Teacher Distillation: ENABLED ({teacher_spec}, teacher_dim={teacher.out_channels})",
+            flush=True,
+        )
 
     optimizer = torch.optim.AdamW(params_to_opt, lr=lr, weight_decay=weight_decay)
     num_batches = max(len(train_loader), 1)

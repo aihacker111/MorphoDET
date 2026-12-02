@@ -10,9 +10,15 @@ from morphodet.losses.box_ops import (
 )
 from morphodet.losses.criterion import MorphoDetCriterion
 from morphodet.losses.distillation import (
+    BaseFrozenTeacher,
+    DINOv2Teacher,
+    DINOv3Teacher,
     FrozenTeacherDistiller,
+    HuggingFaceTeacher,
     PretrainedBackboneTeacher,
     SyntheticTeacher,
+    TimmTeacher,
+    build_teacher,
 )
 from morphodet.losses.matcher import HungarianMatcher
 
@@ -25,7 +31,13 @@ __all__ = [
     "HungarianMatcher",
     "MorphoDetCriterion",
     "DenseO2MAuxHead",
+    "BaseFrozenTeacher",
+    "DINOv2Teacher",
+    "DINOv3Teacher",
+    "HuggingFaceTeacher",
+    "TimmTeacher",
     "FrozenTeacherDistiller",
     "PretrainedBackboneTeacher",
     "SyntheticTeacher",
+    "build_teacher",
 ]

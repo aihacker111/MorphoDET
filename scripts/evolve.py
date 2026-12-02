@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 from morphodet.data import COCOFormatDataset, SyntheticDetectionDataset, detection_collate_fn
 from morphodet.evolution import EvolutionaryEngine, FastLifeEvaluator, MAPElitesArchive
 from morphodet.genome import MorphoGenome
-from morphodet.losses import SyntheticTeacher
+from morphodet.losses import build_teacher
 from morphodet.utils.config import load_config
 
 
@@ -51,6 +51,14 @@ def main() -> None:
     parser.add_argument("--pool-mult", type=int, default=4, help="Zero-Cost + Surrogate candidate pool multiplier")
     parser.add_argument("--no-zero-cost", action="store_true", help="Disable Zero-Cost proxy pre-screening")
     parser.add_argument("--no-surrogate", action="store_true", help="Disable BOP-Elites GP surrogate")
+    parser.add_argument(
+        "--teacher",
+        type=str,
+        default="",
+        help="Optional frozen pretrained teacher (e.g. dinov3_vits16, dinov2_vits14, hf:..., timm:...)",
+    )
+    parser.add_argument("--teacher-weights", type=str, default="", help="Optional local weights path for DINOv3")
+    parser.add_argument("--teacher-repo", type=str, default="", help="Optional local DINOv3/DINOv2 hub repo")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument(
         "--output",
@@ -73,14 +81,25 @@ def main() -> None:
         num_classes = 5
         train_ds = SyntheticDetectionDataset(num_samples=96, img_size=img_size, num_classes=num_classes, seed=seed)
         val_ds = SyntheticDetectionDataset(num_samples=24, img_size=img_size, num_classes=num_classes, seed=seed + 100)
-        teacher = SyntheticTeacher(out_channels=128) if eval_cfg.get("use_distillation", True) else None
+        default_teacher = "synthetic" if eval_cfg.get("use_distillation", True) else ""
     else:
         if not (args.train_images and args.train_ann and args.val_images and args.val_ann):
             raise ValueError("--train-images, --train-ann, --val-images, and --val-ann are required for coco")
         train_ds = COCOFormatDataset(args.train_images, args.train_ann, img_size=img_size, augment=True)
         val_ds = COCOFormatDataset(args.val_images, args.val_ann, img_size=img_size, augment=False)
         num_classes = train_ds.num_classes
-        teacher = None  # Avoid untrained synthetic teacher noise on real images
+        default_teacher = ""
+
+    teacher_spec = args.teacher.strip() or default_teacher
+    teacher = (
+        build_teacher(
+            teacher_spec,
+            weights=args.teacher_weights or None,
+            repo_dir=args.teacher_repo or None,
+        )
+        if teacher_spec
+        else None
+    )
 
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=detection_collate_fn)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=detection_collate_fn)
