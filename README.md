@@ -1,12 +1,14 @@
-# 🧬 MorphoDet — Ultra-Tiny Sparse Morphogenetic & Evolutionary Object Detection
+# 🧬 MorphoDet v1.0 — Ultra-Tiny Sparse Morphogenetic & Evolutionary Object Detection
 
+[![Version: 1.0.0](https://img.shields.io/badge/version-1.0.0-brightgreen.svg)](#measured-model-profiles-coco-80-classes)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#installation)
 [![PyTorch 2.1+](https://img.shields.io/badge/PyTorch-2.1%2B-ee4c2c.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Paradigm: Evo-Devo ALife](https://img.shields.io/badge/Paradigm-Evo--Devo%20ALife-8a2be2.svg)](#core-novelty)
 
 > **Rethinking Edge Computer Vision beyond static feed-forward CNNs and Vision Transformers.**  
-> **MorphoDet** replaces multi-stage Backbone–FPN–Head–NMS pipelines with a **single weight-shared Morphogenetic Cell DNA**, **Apoptosis-driven Top-K structured sparsity**, **1→4 biological Mitosis**, **NMS-free Competitive Hunter Agents**, and a **MAP-Elites Evo-Devo evolutionary outer loop** accelerated by frozen pretrained foundation teachers.
+> **MorphoDet v1.0** replaces multi-stage Backbone–FPN–Head–NMS pipelines with a **single weight-shared Morphogenetic Cell DNA + Endocrine Global Signaling**, **Diversity-Aware Apoptosis Top-K sparsity**, **1→4 biological Mitosis**, **CTM Temporal Neural Synchronization + D-FINE FDR + Differentiable WTA Lateral Inhibition Hunter Agents**, and a **Zero-Cost + BOP-Elites Surrogate MAP-Elites** evolutionary outer loop.  
+> 📐 Full mathematical formulations & BibTeX paper citations: [docs/THEORY_AND_ROADMAP.md](docs/THEORY_AND_ROADMAP.md).
 
 ---
 
@@ -108,15 +110,24 @@ Conversely, naive Neural Cellular Automata (NCA) achieve ultra-low parameters vi
 
 ---
 
-## 📊 Measured Model Profiles (COCO 80 Classes)
+## 📊 Measured Model Profiles (MorphoDet v1.0, COCO 80 Classes)
 
 Profiled via `python scripts/benchmark.py` (exact runtime FLOPs accounting for weight-shared loops & Top-K sparsity):
 
 | Model | Input | Params | INT8 Size | Exact GFLOPs | Breakdown (Retina / SharedCell / Apoptosis / Agents) |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`morphodet_nano`** | `320×320` | **88,893** | **0.085 MB** | **0.134 G** | `4.4K / 22.2K / 3.4K / 58.8K` |
-| **`morphodet_tiny`** | `640×640` | **204,150** | **0.195 MB** | **1.212 G** | `7.4K / 63.5K / 6.7K / 126.6K` |
+| **`morphodet_nano` v1.0** | `320×320` | **100,110** | **0.095 MB** | **0.136 G** | `4.4K / 25.4K / 3.4K / 66.9K` |
+| **`morphodet_tiny` v1.0** | `640×640` | **227,871** | **0.217 MB** | **1.221 G** | `7.4K / 70.5K / 6.7K / 143.3K` |
 | *YOLOv11n (reference)* | `640×640` | *~2,600,000* | *~2.5 MB* | *~6.5 G* | *Static dense CNN + FPN + Head* |
+
+### Empirical Validation Progression (Penn-Fudan Pedestrian, 100% From Scratch, 25 CPU Epochs)
+
+| Version | Key Upgrades (0–3K Inference Params) | Params (INT8) | Unseen `Recall@50` | Unseen `val_mAP@50` (`conf=0.001, Top-100`) |
+| :--- | :--- | :---: | :---: | :---: |
+| **v0.2** | Local-Peak Repulsion + CDN + VFL + Look-Forward-Twice | 85,774 (0.082 MB) | 91.7% | 0.2611 (26.1%) |
+| **v0.2 + WTA** | + Differentiable Class-Aware WTA Lateral Inhibition *(zero-retrain)* | 85,777 (0.082 MB) | 91.7% | 0.3262 (32.6%, **+6.5%**) |
+| **v0.3** | + Endocrine Hormonal Context + Dense O2M Aux + Model EMA | 88,929 (0.085 MB) | **92.9%** | **0.3583 (35.8%, +9.7%)** |
+| **v1.0** | + CTM Temporal Sync + D-FINE FDR/GO-LSD + DEIM MAL + Diversity Apoptosis + DEQ Equilibrium + Zero-Cost/BOP-Elites | 96–100K (<0.10 MB) | *Ready for full COCO/GPU* | *18/18 unit tests passing* |
 
 ---
 

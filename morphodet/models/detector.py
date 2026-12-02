@@ -86,6 +86,7 @@ class MorphoDet(nn.Module):
         targets: Optional[List[Dict[str, torch.Tensor]]] = None,
         use_cdn: bool = True,
         num_dn_groups: int = 3,
+        extra_fine_steps: int = 0,
     ) -> Dict[str, Any]:
         """Run full morphogenetic forward pass.
 
@@ -98,12 +99,16 @@ class MorphoDet(nn.Module):
                 (0 extra parameters at inference).
             use_cdn: Enable Contrastive Denoising when ``self.training`` and ``targets`` given.
             num_dn_groups: Number of positive+negative denoising groups during training.
+            extra_fine_steps: Optional adaptive test-time compute steps (DEQDet/CTM style)
+                executed using the exact same weight-shared ``MorphoCell`` DNA.
 
         Returns:
             Dictionary with keys:
             - ``pred_logits``: ``[B, N, num_classes]``
             - ``pred_boxes``: ``[B, N, 4]`` in normalized ``(cx, cy, w, h)``
+            - ``pred_dist_logits``: ``[B, N, 4, reg_max+1]`` D-FINE FDR box distributions
             - ``vitality_logits``: ``[B, 1, H/16, W/16]``
+            - ``equilibrium_residual``: scalar DEQ fixed-point contraction residual
             - ``top_indices``: ``[B, K]`` surviving macro-tile indices
             - ``top_scores``: ``[B, K]`` survival scores
             - ``aux_outputs``: intermediate agent step predictions
@@ -118,12 +123,18 @@ class MorphoDet(nn.Module):
         trajectory: List[torch.Tensor] = []
 
         # Stage 1: Coarse Peripheral Morphogenesis (Weight-Shared DNA, t = 0..T_coarse-1)
+        coarse_prev = coarse_state
         for t in range(g.coarse_steps):
+            coarse_prev = coarse_state
             coarse_state = self.morpho_cell(coarse_state, step_idx=t)
             if return_trajectory:
                 trajectory.append(coarse_state)
 
-        # Stage 2: Apoptosis Gate (Top-K) + Mitosis (1->4) + Retina Cache Injection
+        coarse_eq = (coarse_state - coarse_prev).pow(2).mean() / (
+            coarse_prev.detach().pow(2).mean() + 1e-4
+        )
+
+        # Stage 2: Diversity-Aware Apoptosis Gate (Top-K) + Mitosis (1->4) + Retina Cache Injection
         apoptosis_out = self.apoptosis(coarse_state, fine_cache)
 
         # Broadcast whole-image coarse hormone to all K surviving fine patches
@@ -135,13 +146,21 @@ class MorphoDet(nn.Module):
                 coarse_hormone.unsqueeze(1).expand(b, k, c, 1, 1).reshape(b * k, c, 1, 1)
             )
 
-        # Stage 3: Fine Foveated Morphogenesis (SAME Weight-Shared DNA, t = T_coarse..T-1)
+        # Stage 3: Fine Foveated Morphogenesis (SAME Weight-Shared DNA + optional adaptive steps)
         patch_state = apoptosis_out.fine_patches.view(b * k, c, ph, pw)
-        for dt in range(g.fine_steps):
+        patch_prev = patch_state
+        total_fine = g.fine_steps + max(0, int(extra_fine_steps))
+        for dt in range(total_fine):
+            patch_prev = patch_state
             patch_state = self.morpho_cell(
                 patch_state, step_idx=g.coarse_steps + dt, global_hormone=patch_hormone
             )
         refined_patches = patch_state.view(b, k, c, ph, pw)
+
+        fine_eq = (patch_state - patch_prev).pow(2).mean() / (
+            patch_prev.detach().pow(2).mean() + 1e-4
+        )
+        equilibrium_residual = 0.5 * (coarse_eq + fine_eq)
 
         # Assemble biological foveated canvas (high-res fovea + peripheral context)
         foveated_canvas = self.apoptosis.assemble_foveated_canvas(
@@ -150,8 +169,8 @@ class MorphoDet(nn.Module):
             apoptosis_out=apoptosis_out,
         )
 
-        # Stage 4: Competitive Hunter Agents (Active Foraging + Lateral Inhibition + optional CDN)
-        pred_logits, pred_boxes, aux_outputs, dn_outputs = self.agents(
+        # Stage 4: Competitive Hunter Agents (CTM Sync + D-FINE FDR + WTA + optional CDN)
+        pred_logits, pred_boxes, pred_dist_logits, aux_outputs, dn_outputs = self.agents(
             foveated_canvas=foveated_canvas,
             vitality_logits=apoptosis_out.vitality_logits,
             targets=targets,
@@ -162,7 +181,9 @@ class MorphoDet(nn.Module):
         outputs: Dict[str, Any] = {
             "pred_logits": pred_logits,
             "pred_boxes": pred_boxes,
+            "pred_dist_logits": pred_dist_logits,
             "vitality_logits": apoptosis_out.vitality_logits,
+            "equilibrium_residual": equilibrium_residual,
             "top_indices": apoptosis_out.top_indices,
             "top_scores": apoptosis_out.top_scores,
             "tile_grid_hw": apoptosis_out.tile_grid_hw,

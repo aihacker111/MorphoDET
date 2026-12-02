@@ -259,7 +259,7 @@ class ActiveForagingStep(nn.Module):
 
 
 class CompetitiveHunterAgents(nn.Module):
-    """Stage 4: Local-Peak Spawning, Active Foraging, CDN Training, and NMS-free Readout."""
+    """Stage 4 (v1.0): Local-Peak Spawn, CTM Neural Synchronization, D-FINE FDR, WTA & CDN."""
 
     def __init__(
         self,
@@ -271,6 +271,7 @@ class CompetitiveHunterAgents(nn.Module):
         lateral_inhibition: bool = True,
         num_heads: int = 4,
         repulsion_strength: float = 1.5,
+        reg_max: int = 7,
     ) -> None:
         super().__init__()
         self.channels = channels
@@ -278,6 +279,8 @@ class CompetitiveHunterAgents(nn.Module):
         self.num_agents = num_agents
         self.agent_steps = agent_steps
         self.repulsion_strength = repulsion_strength
+        self.reg_max = reg_max
+        self.num_bins = reg_max + 1
 
         self.spawn_score = nn.Conv2d(channels, 1, kernel_size=1)
         self.coord_embed = nn.Sequential(
@@ -300,20 +303,34 @@ class CompetitiveHunterAgents(nn.Module):
             num_heads=num_heads,
         )
 
+        # CTM-inspired Temporal Neural Synchronization readout (arXiv:2505.05522)
+        self.sync_norm = nn.LayerNorm(channels)
+        self.sync_proj = nn.Sequential(
+            nn.Linear(channels, channels // 2, bias=False),
+            nn.SiLU(inplace=True),
+            nn.Linear(channels // 2, channels, bias=False),
+        )
+        nn.init.zeros_(self.sync_proj[-1].weight)
+        self.sync_decay = nn.Parameter(torch.tensor(0.5))
+
         self.readout_norm = nn.LayerNorm(channels)
         self.cls_head = nn.Linear(channels, num_classes)
         self.wta_inhibition = WTALateralInhibition() if lateral_inhibition else None
-        self.box_delta_head = nn.Sequential(
+
+        # D-FINE Fine-Grained Distribution Refinement (FDR, arXiv:2410.13842):
+        # Predicts residual probability distribution over (reg_max + 1) bins for each of 4 box coords
+        self.box_dist_head = nn.Sequential(
             nn.Linear(channels, channels),
             nn.SiLU(inplace=True),
-            nn.Linear(channels, 4),
+            nn.Linear(channels, 4 * self.num_bins),
         )
+        self.register_buffer("fdr_bins", torch.linspace(-2.0, 2.0, self.num_bins))
 
         prior_prob = 0.01
         bias_val = -math.log((1.0 - prior_prob) / prior_prob)
         nn.init.constant_(self.cls_head.bias, bias_val)
-        nn.init.zeros_(self.box_delta_head[-1].weight)
-        nn.init.zeros_(self.box_delta_head[-1].bias)
+        nn.init.zeros_(self.box_dist_head[-1].weight)
+        nn.init.zeros_(self.box_dist_head[-1].bias)
 
     def _spawn_agents(
         self,
@@ -459,13 +476,14 @@ class CompetitiveHunterAgents(nn.Module):
     ) -> Tuple[
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor,
         List[Dict[str, torch.Tensor]],
         Optional[Dict[str, Any]],
     ]:
-        """Run iterative active foraging, competitive refinement, and optional CDN training.
+        """Run iterative active foraging, CTM synchronization, FDR refinement, and optional CDN.
 
         Returns:
-            ``(pred_logits, pred_boxes, aux_outputs, dn_outputs)``
+            ``(pred_logits, pred_boxes, pred_dist_logits, aux_outputs, dn_outputs)``
         """
         z_match, boxes_match = self._spawn_agents(foveated_canvas, vitality_logits)
 
@@ -494,14 +512,30 @@ class CompetitiveHunterAgents(nn.Module):
         init_logits = self.cls_head(self.readout_norm(z_match))
         aux_outputs.append({"pred_logits": init_logits, "pred_boxes": boxes_match})
 
+        b_sz, n_tot, _ = z.shape
+        sync_acc = torch.zeros_like(z)
+        dist_logits = torch.zeros(
+            (b_sz, n_tot, 4, self.num_bins), device=z.device, dtype=z.dtype
+        )
+        decay = torch.sigmoid(self.sync_decay)
+
         pred_logits = init_logits
         for step in range(self.agent_steps):
+            z_prev = z
             # Look-Forward-Twice (DINO/DEIM): keep box gradient flowing from final readout back to init_wh_head
             z = self.forage_step(z, pred_boxes.detach(), foveated_canvas, attn_mask=attn_mask)
-            z_norm = self.readout_norm(z)
-            delta = self.box_delta_head(z_norm)
+
+            # CTM Temporal Neural Synchronization across consecutive reasoning steps
+            sync_acc = decay * sync_acc + (1.0 - decay) * (z * z_prev)
+            z_read = self.readout_norm(z + self.sync_proj(self.sync_norm(sync_acc)))
+
+            # D-FINE Fine-Grained Distribution Refinement (FDR)
+            delta_dist = self.box_dist_head(z_read).view(b_sz, n_tot, 4, self.num_bins)
+            dist_logits = dist_logits + delta_dist
+            delta = (F.softmax(dist_logits, dim=-1) * self.fdr_bins).sum(dim=-1)
+
             pred_boxes = torch.sigmoid(inverse_sigmoid(pred_boxes) + delta)
-            pred_logits = self.cls_head(z_norm)
+            pred_logits = self.cls_head(z_read)
             if self.wta_inhibition is not None:
                 pred_logits = self.wta_inhibition(pred_logits, pred_boxes, attn_mask=attn_mask)
 
@@ -510,6 +544,7 @@ class CompetitiveHunterAgents(nn.Module):
                     {
                         "pred_logits": pred_logits[:, total_dn:],
                         "pred_boxes": pred_boxes[:, total_dn:],
+                        "pred_dist_logits": dist_logits[:, total_dn:],
                     }
                 )
                 if dn_meta is not None:
@@ -517,19 +552,22 @@ class CompetitiveHunterAgents(nn.Module):
                         {
                             "pred_logits": pred_logits[:, :total_dn],
                             "pred_boxes": pred_boxes[:, :total_dn],
+                            "pred_dist_logits": dist_logits[:, :total_dn],
                         }
                     )
 
         match_logits = pred_logits[:, total_dn:]
         match_boxes = pred_boxes[:, total_dn:]
+        match_dist_logits = dist_logits[:, total_dn:]
 
         dn_outputs: Optional[Dict[str, Any]] = None
         if dn_meta is not None:
             dn_outputs = {
                 "pred_logits": pred_logits[:, :total_dn],
                 "pred_boxes": pred_boxes[:, :total_dn],
+                "pred_dist_logits": dist_logits[:, :total_dn],
                 "aux_outputs": dn_aux_outputs,
                 **dn_meta,
             }
 
-        return match_logits, match_boxes, aux_outputs, dn_outputs
+        return match_logits, match_boxes, match_dist_logits, aux_outputs, dn_outputs

@@ -67,6 +67,8 @@ class ApoptosisMitosisModule(nn.Module):
             nn.SiLU(inplace=True),
         )
         self.retina_gate = nn.Parameter(torch.tensor(0.5))
+        # Diversity-Aware Apoptosis penalty (D2Pruner-inspired): prevents large objects from hogging all Top-K tiles
+        self.raw_diversity_beta = nn.Parameter(torch.tensor(-0.8))
 
     @staticmethod
     def _grid_to_tiles(x: torch.Tensor, tile_size: int) -> torch.Tensor:
@@ -110,10 +112,19 @@ class ApoptosisMitosisModule(nn.Module):
             0.7 * F.max_pool2d(vitality_logits, kernel_size=2, stride=2)
             + 0.3 * F.avg_pool2d(vitality_logits, kernel_size=2, stride=2)
         )
-        tile_probs = torch.sigmoid(tile_logits).view(b, num_tiles)  # [B, H_t*W_t]
+        tile_probs = torch.sigmoid(tile_logits)  # [B, 1, H_t, W_t]
+
+        # 1b. Diversity-Aware Selection Score (D2Pruner-inspired, 1 scalar param):
+        # Penalize tiles whose feature matches their 3x3 neighborhood so small distant objects keep Top-K slots
+        tile_emb = F.normalize(F.avg_pool2d(coarse_state.detach(), kernel_size=2, stride=2), dim=1)
+        nbr_emb = F.normalize(F.avg_pool2d(tile_emb, kernel_size=3, stride=1, padding=1), dim=1)
+        redundancy = (tile_emb * nbr_emb).sum(dim=1, keepdim=True).clamp(0.0, 1.0)
+        div_beta = 0.25 * F.softplus(self.raw_diversity_beta)
+        selection_scores = (tile_probs - div_beta * redundancy).view(b, num_tiles)
 
         # 2. Structured Top-K selection (static K for NPU/ONNX compatibility)
-        top_scores, top_indices = torch.topk(tile_probs, k=k, dim=1, sorted=True)  # [B, K]
+        _, top_indices = torch.topk(selection_scores, k=k, dim=1, sorted=True)  # [B, K]
+        top_scores = torch.gather(tile_probs.view(b, num_tiles), dim=1, index=top_indices)  # [B, K]
 
         # 3. Gather surviving 2x2 coarse tiles
         coarse_tiles = self._grid_to_tiles(coarse_state, tile_size=2)  # [B, N_tiles, C, 2, 2]

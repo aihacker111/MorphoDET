@@ -63,3 +63,24 @@ def test_mini_evolution_engine_end_to_end(tmp_path):
     assert len(engine.history) == 4
     assert len(archive.grid) >= 1
     assert out_file.exists()
+
+
+def test_zero_cost_proxy_and_bop_elites_surrogate():
+    import random
+
+    from morphodet.evolution import BOPElitesSurrogate, evaluate_zero_cost_proxy
+
+    rng = random.Random(99)
+    genomes = [MorphoGenome.random(rng) for _ in range(5)]
+    scores = [evaluate_zero_cost_proxy(g, num_classes=5, img_size=128) for g in genomes]
+    for sc in scores:
+        assert sc.params > 0
+        assert sc.synflow >= 0.0
+        assert sc.expressivity >= 0.0
+
+    surrogate = BOPElitesSurrogate()
+    surrogate.fit(genomes, [s.combined for s in scores])
+    assert surrogate.is_fitted
+    mean, std, ucb = surrogate.predict(MorphoGenome.random(rng))
+    assert std > 0.0
+    assert ucb >= mean

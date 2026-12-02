@@ -46,10 +46,16 @@ def test_matcher_and_criterion_with_empty_and_nonempty_targets():
 
     outputs = model(images, return_trajectory=True, targets=targets, use_cdn=True, num_dn_groups=2)
     assert outputs["dn_outputs"] is not None
+    assert outputs["pred_dist_logits"].shape == (2, 32, 4, 8)
+    assert "equilibrium_residual" in outputs
     losses = criterion(outputs, targets)
     assert "loss_dn" in losses
+    assert "loss_eq" in losses
+    assert "loss_lsd" in losses
     assert torch.isfinite(losses["loss_total"])
     assert torch.isfinite(losses["loss_dn"])
+    assert torch.isfinite(losses["loss_eq"])
+    assert torch.isfinite(losses["loss_lsd"])
     assert losses["loss_total"].item() > 0.0
 
     # Dense O2M training-only aux head + Distillation loss

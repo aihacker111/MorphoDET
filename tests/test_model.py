@@ -59,6 +59,8 @@ def test_end_to_end_gradient_flow_through_ste_apoptosis():
     assert model.apoptosis.vitality_head[-1].weight.grad.abs().sum().item() > 0.0
     assert model.agents.init_wh_head[-1].weight.grad is not None
     assert model.agents.init_wh_head[-1].weight.grad.abs().sum().item() > 0.0
+    assert model.agents.sync_proj[-1].weight.grad is not None
+    assert model.agents.box_dist_head[-1].weight.grad is not None
     assert model.agents.cls_head.weight.grad is not None
 
 
@@ -138,3 +140,16 @@ def test_model_ema_tracks_weights():
     p_ema = next(ema.ema.parameters())
     assert not torch.allclose(p_orig, p_ema)
     assert torch.isfinite(p_ema).all()
+
+
+def test_adaptive_test_time_compute_steps():
+    """Verify DEQDet/CTM-inspired extra_fine_steps runs cleanly using the exact same shared DNA."""
+    genome = MorphoGenome(channels=48, fine_stem_channels=16, coarse_steps=2, fine_steps=2, num_agents=24)
+    model = MorphoDet(genome=genome, num_classes=5).eval()
+    x = torch.randn(1, 3, 128, 128)
+    with torch.no_grad():
+        out_base = model(x, extra_fine_steps=0)
+        out_more = model(x, extra_fine_steps=2)
+    assert out_base["pred_boxes"].shape == out_more["pred_boxes"].shape
+    assert torch.isfinite(out_more["pred_boxes"]).all()
+    assert torch.isfinite(out_more["equilibrium_residual"])

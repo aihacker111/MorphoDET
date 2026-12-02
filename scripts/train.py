@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train MorphoDet (v0.3: Hormonal Context + WTA + CDN + Dense O2M Aux + Model EMA)."""
+"""Train MorphoDet v1.0 (Hormonal + CTM Sync + D-FINE FDR/GO-LSD + DEIM MAL + WTA + O2M + EMA)."""
 
 from __future__ import annotations
 
@@ -109,7 +109,7 @@ def main() -> None:
     model = MorphoDet(genome=genome, num_classes=num_classes).to(device)
     total_params, _ = count_parameters(model)
     print(
-        f"Training MorphoDet v0.3 (id={genome.genome_id()}) | params={total_params:,d} "
+        f"Training MorphoDet v1.0 (id={genome.genome_id()}) | params={total_params:,d} "
         f"| img={img_size} | classes={num_classes} | CDN={'ON' if use_cdn else 'OFF'} "
         f"| O2M={'ON' if use_o2m else 'OFF'} | EMA={'ON' if use_ema else 'OFF'} | device={device}",
         flush=True,
