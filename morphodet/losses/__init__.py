@@ -1,5 +1,6 @@
 """Loss functions, Hungarian matcher, box utilities, and pretrained teacher distillation."""
 
+from morphodet.losses.aux_o2m import DenseO2MAuxHead
 from morphodet.losses.box_ops import (
     box_area,
     box_cxcywh_to_xyxy,
@@ -23,6 +24,7 @@ __all__ = [
     "generalized_box_iou",
     "HungarianMatcher",
     "MorphoDetCriterion",
+    "DenseO2MAuxHead",
     "FrozenTeacherDistiller",
     "PretrainedBackboneTeacher",
     "SyntheticTeacher",

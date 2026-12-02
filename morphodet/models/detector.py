@@ -50,6 +50,7 @@ class MorphoDet(nn.Module):
             mixing_op=g.mixing_op,
             expand_ratio=g.expand_ratio,
             use_step_film=g.use_step_film,
+            use_hormonal_context=g.use_hormonal_context,
         )
 
         # Stage 2: Apoptosis Gate + Mitosis (1->4) + Foveated Assembly
@@ -125,11 +126,21 @@ class MorphoDet(nn.Module):
         # Stage 2: Apoptosis Gate (Top-K) + Mitosis (1->4) + Retina Cache Injection
         apoptosis_out = self.apoptosis(coarse_state, fine_cache)
 
-        # Stage 3: Fine Foveated Morphogenesis (SAME Weight-Shared DNA, t = T_coarse..T-1)
+        # Broadcast whole-image coarse hormone to all K surviving fine patches
+        coarse_hormone = self.morpho_cell.compute_global_hormone(coarse_state)
         b, k, c, ph, pw = apoptosis_out.fine_patches.shape
+        patch_hormone = None
+        if coarse_hormone is not None:
+            patch_hormone = (
+                coarse_hormone.unsqueeze(1).expand(b, k, c, 1, 1).reshape(b * k, c, 1, 1)
+            )
+
+        # Stage 3: Fine Foveated Morphogenesis (SAME Weight-Shared DNA, t = T_coarse..T-1)
         patch_state = apoptosis_out.fine_patches.view(b * k, c, ph, pw)
         for dt in range(g.fine_steps):
-            patch_state = self.morpho_cell(patch_state, step_idx=g.coarse_steps + dt)
+            patch_state = self.morpho_cell(
+                patch_state, step_idx=g.coarse_steps + dt, global_hormone=patch_hormone
+            )
         refined_patches = patch_state.view(b, k, c, ph, pw)
 
         # Assemble biological foveated canvas (high-res fovea + peripheral context)

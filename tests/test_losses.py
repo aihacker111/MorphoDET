@@ -4,6 +4,7 @@ import torch
 
 from morphodet.genome import MorphoGenome
 from morphodet.losses import (
+    DenseO2MAuxHead,
     FrozenTeacherDistiller,
     HungarianMatcher,
     MorphoDetCriterion,
@@ -51,15 +52,20 @@ def test_matcher_and_criterion_with_empty_and_nonempty_targets():
     assert torch.isfinite(losses["loss_dn"])
     assert losses["loss_total"].item() > 0.0
 
-    # Distillation loss
+    # Dense O2M training-only aux head + Distillation loss
+    o2m_head = DenseO2MAuxHead(in_channels=genome.channels, num_classes=5)
+    o2m_losses = o2m_head(outputs["foveated_features"], targets)
+    assert torch.isfinite(o2m_losses["loss_o2m"])
+
     teacher = SyntheticTeacher(out_channels=64)
     distiller = FrozenTeacherDistiller(teacher=teacher, student_channels=genome.channels)
     d_losses = distiller(images, outputs)
     assert torch.isfinite(d_losses["loss_distill"])
 
-    total = losses["loss_total"] + d_losses["loss_distill"]
+    total = losses["loss_total"] + o2m_losses["loss_o2m"] + d_losses["loss_distill"]
     total.backward()
     assert distiller.adapter.weight.grad is not None
+    assert o2m_head.cls_head.weight.grad is not None
 
 
 def test_hungarian_matcher_exact_assignment():

@@ -1,6 +1,7 @@
 """Utility modules for configuration, profiling, metrics, and visualization."""
 
 from morphodet.utils.config import load_config
+from morphodet.utils.ema import ModelEMA
 from morphodet.utils.metrics import (
     ModelProfile,
     compute_simple_map50,
@@ -12,6 +13,7 @@ from morphodet.utils.metrics import (
 
 __all__ = [
     "load_config",
+    "ModelEMA",
     "ModelProfile",
     "count_parameters",
     "estimate_gflops",

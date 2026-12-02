@@ -54,6 +54,7 @@ def test_end_to_end_gradient_flow_through_ste_apoptosis():
     # Check gradients reach Stage 0 (Retina), Stage 1/3 (MorphoCell), Stage 2 (VitalityHead via STE), Stage 4 (Agents)
     assert model.retina.entry[0].weight.grad is not None
     assert model.morpho_cell.mixing.in_proj.weight.grad is not None
+    assert model.morpho_cell.endocrine.net[-1].weight.grad is not None
     assert model.apoptosis.vitality_head[-1].weight.grad is not None
     assert model.apoptosis.vitality_head[-1].weight.grad.abs().sum().item() > 0.0
     assert model.agents.init_wh_head[-1].weight.grad is not None
@@ -122,3 +123,18 @@ def test_wta_lateral_inhibition_preserves_winner_and_suppresses_duplicates():
     assert torch.isclose(out[0, 0, 0], logits[0, 0, 0], atol=1e-6)  # Winner untouched
     assert torch.isclose(out[0, 2, 0], logits[0, 2, 0], atol=1e-6)  # Non-overlapping untouched
     assert out[0, 1, 0].item() < logits[0, 1, 0].item() - 2.0      # Duplicate strongly suppressed
+
+
+def test_model_ema_tracks_weights():
+    from morphodet.utils.ema import ModelEMA
+
+    model = MorphoDet(genome=MorphoGenome(channels=48, num_agents=16), num_classes=5)
+    ema = ModelEMA(model, decay=0.9, tau=1.0)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(1.0)
+    ema.update(model)
+    p_orig = next(model.parameters())
+    p_ema = next(ema.ema.parameters())
+    assert not torch.allclose(p_orig, p_ema)
+    assert torch.isfinite(p_ema).all()

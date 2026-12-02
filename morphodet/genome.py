@@ -52,6 +52,7 @@ class MorphoGenome:
     mixing_op: str = "swiglu"
     expand_ratio: float = 2.0
     use_step_film: bool = True
+    use_hormonal_context: bool = True
     forage_points: int = 4
     lateral_inhibition: bool = True
     num_heads: int = 4
@@ -139,6 +140,7 @@ class MorphoGenome:
             mixing_op=r.choice(VALID_MIXING_OPS),
             expand_ratio=r.choice(VALID_EXPAND_RATIOS),
             use_step_film=r.choice([True, True, False]),
+            use_hormonal_context=r.choice([True, True, False]),
             forage_points=r.choice(VALID_FORAGE_POINTS),
             lateral_inhibition=r.choice([True, True, False]),
             num_heads=r.choice(valid_heads),
@@ -197,6 +199,9 @@ class MorphoGenome:
             mutated = True
         if r.random() < mutation_rate * 0.5:
             data["use_step_film"] = not data["use_step_film"]
+            mutated = True
+        if r.random() < mutation_rate * 0.5:
+            data["use_hormonal_context"] = not data["use_hormonal_context"]
             mutated = True
         if r.random() < mutation_rate * 0.5:
             data["forage_points"] = r.choice(VALID_FORAGE_POINTS)
