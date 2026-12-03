@@ -95,7 +95,13 @@ def main() -> None:
 
     # Training hyperparameters (<= 0 falls back to YAML config)
     parser.add_argument("--epochs", type=int, default=0, help="Total training epochs (0 = use config)")
-    parser.add_argument("--batch-size", type=int, default=0, help="Batch size (0 = use config)")
+    parser.add_argument("--batch-size", type=int, default=0, help="Micro-batch size per GPU step (0 = use config)")
+    parser.add_argument(
+        "--grad-accum",
+        type=int,
+        default=0,
+        help="Gradient accumulation steps (0 = use config or 1; effective batch = batch_size * grad_accum)",
+    )
     parser.add_argument("--lr", type=float, default=0.0, help="Peak learning rate (0 = use config)")
     parser.add_argument("--img-size", type=int, default=0, help="Input resolution divisible by 32 (0 = use config)")
     parser.add_argument("--warmup-epochs", type=int, default=-1, help="Warmup epochs (-1 = use config)")
@@ -149,6 +155,8 @@ def main() -> None:
 
     epochs = args.epochs if args.epochs > 0 else int(train_cfg.get("epochs", 120))
     batch_size = args.batch_size if args.batch_size > 0 else int(train_cfg.get("batch_size", 16))
+    grad_accum = max(1, args.grad_accum if args.grad_accum > 0 else int(train_cfg.get("grad_accum", 1)))
+    eff_batch_size = batch_size * grad_accum
     lr = args.lr if args.lr > 0.0 else float(train_cfg.get("lr", 2e-3))
     min_lr = float(train_cfg.get("min_lr", lr * 0.01))
     weight_decay = float(train_cfg.get("weight_decay", 1e-4))
@@ -236,9 +244,10 @@ def main() -> None:
 
     model = MorphoDet(genome=genome, num_classes=num_classes).to(device)
     total_params, _ = count_parameters(model)
+    bs_str = f"{batch_size}x{grad_accum}={eff_batch_size}" if grad_accum > 1 else f"{batch_size}"
     print(
         f"Training MorphoDet v1.0 (id={genome.genome_id()}) | params={total_params:,d} "
-        f"| img={img_size} | classes={num_classes} | aug={aug_preset} (warmup={warmup_epochs}, close={close_mosaic_epochs}) "
+        f"| img={img_size} | bs={bs_str} | classes={num_classes} | aug={aug_preset} (warmup={warmup_epochs}, close={close_mosaic_epochs}) "
         f"| CDN={'ON' if use_cdn else 'OFF'} | O2M={'ON' if use_o2m else 'OFF'} | EMA={'ON' if use_ema else 'OFF'} "
         f"| AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} | device={device}",
         flush=True,
@@ -285,14 +294,15 @@ def main() -> None:
 
     optimizer = torch.optim.AdamW(params_to_opt, lr=lr, weight_decay=weight_decay)
     num_batches = max(len(train_loader), 1)
-    total_steps = epochs * num_batches
-    warmup_steps = min(warmup_epochs * num_batches, max(0, total_steps // 4))
+    opt_steps_per_epoch = max(1, math.ceil(num_batches / grad_accum))
+    total_steps = epochs * opt_steps_per_epoch
+    warmup_steps = min(warmup_epochs * opt_steps_per_epoch, max(0, total_steps // 4))
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
         lr_lambda=build_lr_lambda(warmup_steps, total_steps, min_lr_ratio=min_lr / max(lr, 1e-8)),
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
-    ema = ModelEMA(model, decay=ema_decay, tau=max(50.0, num_batches * 4.0)) if use_ema else None
+    ema = ModelEMA(model, decay=ema_decay, tau=max(50.0, opt_steps_per_epoch * 4.0)) if use_ema else None
 
     start_epoch = 1
     best_map = -1.0
@@ -335,11 +345,15 @@ def main() -> None:
         running_vit = 0.0
         running_o2m = 0.0
 
+        optimizer.zero_grad(set_to_none=True)
         for step, (images, targets) in enumerate(train_loader, start=1):
             images = images.to(device, non_blocking=pin_memory)
             targets = [{k: v.to(device, non_blocking=pin_memory) for k, v in t.items()} for t in targets]
 
-            optimizer.zero_grad(set_to_none=True)
+            # Exact micro-batch count in current accumulation window (handles partial final window)
+            window_start = ((step - 1) // grad_accum) * grad_accum
+            window_size = min(grad_accum, num_batches - window_start)
+
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 outputs = model(
                     images,
@@ -359,14 +373,19 @@ def main() -> None:
                 if distiller is not None:
                     loss = loss + distiller(images, outputs)["loss_distill"]
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(params_to_opt, max_norm=grad_clip)
-            scaler.step(optimizer)
-            scaler.update()
-            scheduler.step()
-            if ema is not None:
-                ema.update(model)
+                loss_to_backward = loss / float(window_size)
+
+            scaler.scale(loss_to_backward).backward()
+
+            if (step % grad_accum == 0) or (step == num_batches):
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(params_to_opt, max_norm=grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                scheduler.step()
+                if ema is not None:
+                    ema.update(model)
 
             running_loss += float(loss.item())
             running_vit += float(losses["loss_vitality"].item())
