@@ -17,7 +17,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from morphodet.losses.box_ops import box_cxcywh_to_xyxy, box_iou, generalized_box_iou
+from morphodet.losses.box_ops import (
+    box_cxcywh_to_xyxy,
+    elementwise_box_iou,
+    elementwise_generalized_box_iou,
+)
 from morphodet.losses.criterion import varifocal_loss
 
 
@@ -129,7 +133,7 @@ class DenseO2MAuxHead(nn.Module):
             t_labels = gt_labels[assigned_gt_idx]
 
             with torch.no_grad():
-                ious = torch.diag(box_iou(p_boxes, t_boxes)[0])
+                ious, _ = elementwise_box_iou(p_boxes, t_boxes)
                 quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)).to(dtype)
 
             target_scores[bi, pos_cell_idx, t_labels] = quality
@@ -144,7 +148,7 @@ class DenseO2MAuxHead(nn.Module):
             pb = torch.cat(pos_pred_boxes, dim=0)
             tb = torch.cat(pos_tgt_boxes, dim=0)
             loss_l1 = F.l1_loss(pb, tb, reduction="sum") / num_pos
-            giou = torch.diag(generalized_box_iou(pb, tb))
+            giou = elementwise_generalized_box_iou(pb, tb)
             loss_giou = (1.0 - giou).sum() / num_pos
             loss_box = loss_l1 + loss_giou
         else:

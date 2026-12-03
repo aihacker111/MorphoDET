@@ -168,12 +168,21 @@ class WTALateralInhibition(nn.Module):
                 iou_mat = iou_mat.masked_fill(attn_mask, 0.0)
 
             overlap = F.relu(iou_mat - tau) / (1.0 - tau + 1e-6)  # [N, N]
+            max_deg = int((overlap > 0).sum(dim=1).max().item())
 
             s = logits_f[bi]  # [N, C]
-            diff = s.unsqueeze(0) - s.unsqueeze(1)  # [N, N, C] = s[j, c] - s[i, c]
+            if max_deg == 0:
+                out_list.append(s)
+                continue
+
+            # Sparse-neighbor dominance: O(N*K*C) memory instead of O(N^2*C)
+            k_nbr = min(max_deg, 32)
+            top_ov, top_j = torch.topk(overlap, k=k_nbr, dim=1)  # [N, K]
+            s_nbr = s[top_j]  # [N, K, C]
+            diff = s_nbr - s.unsqueeze(1)  # [N, K, C] = s[j, c] - s[i, c]
             dominance = F.relu(torch.tanh(diff / temp))
 
-            inhib = (overlap.unsqueeze(-1) * dominance).max(dim=1).values  # [N, C]
+            inhib = (top_ov.unsqueeze(-1) * dominance).max(dim=1).values  # [N, C]
             out_list.append(s - lam * inhib)
 
         return torch.stack(out_list, dim=0).to(dtype=orig_dtype)
@@ -378,19 +387,24 @@ class CompetitiveHunterAgents(nn.Module):
         targets: List[Dict[str, torch.Tensor]],
         num_dn_groups: int = 3,
         box_noise_scale: float = 0.4,
+        max_dn_queries: int = 200,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any]]]:
         """Build training-only Contrastive Denoising (positive + hard-negative) agents (0 extra params)."""
         b, c, _, _ = foveated_canvas.shape
         device = foveated_canvas.device
         dtype = foveated_canvas.dtype
 
-        max_gt = max((int(t["boxes"].shape[0]) for t in targets), default=0)
-        if max_gt == 0:
+        raw_max_gt = max((int(t["boxes"].shape[0]) for t in targets), default=0)
+        if raw_max_gt == 0:
             return None
+
+        # Bound CDN agent count so crowd / Mosaic4 images never blow up attention VRAM
+        max_gt = min(raw_max_gt, max(1, max_dn_queries // 2))
+        eff_groups = max(1, min(num_dn_groups, max_dn_queries // max(1, max_gt * 2)))
 
         # Each group has max_gt positives + max_gt hard negatives
         single_pad = max_gt * 2
-        total_dn = single_pad * num_dn_groups
+        total_dn = single_pad * eff_groups
 
         dn_boxes = torch.full((b, total_dn, 4), 0.5, device=device, dtype=torch.float32)
         dn_boxes[..., 2:] = 0.15
@@ -400,13 +414,13 @@ class CompetitiveHunterAgents(nn.Module):
         dn_valid_mask = torch.zeros((b, total_dn), device=device, dtype=torch.bool)
 
         for bi, tgt in enumerate(targets):
-            gt_boxes = tgt["boxes"].to(device=device, dtype=torch.float32)  # [M, 4]
-            gt_labels = tgt["labels"].to(device=device, dtype=torch.int64)  # [M]
+            gt_boxes = tgt["boxes"][:max_gt].to(device=device, dtype=torch.float32)  # [M, 4]
+            gt_labels = tgt["labels"][:max_gt].to(device=device, dtype=torch.int64)  # [M]
             m = gt_boxes.shape[0]
             if m == 0:
                 continue
 
-            for g_idx in range(num_dn_groups):
+            for g_idx in range(eff_groups):
                 base = g_idx * single_pad
                 # Positive denoising agents: small perturbation around GT box
                 pos_shift = (torch.rand((m, 2), device=device, dtype=torch.float32) * 2.0 - 1.0) * (
@@ -453,7 +467,7 @@ class CompetitiveHunterAgents(nn.Module):
         # DN agents cannot see matching agents
         attn_mask[:total_dn, total_dn:] = True
         # Isolate DN groups from each other
-        for g_idx in range(num_dn_groups):
+        for g_idx in range(eff_groups):
             s = g_idx * single_pad
             e = (g_idx + 1) * single_pad
             attn_mask[s:e, :s] = True

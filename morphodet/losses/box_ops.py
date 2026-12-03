@@ -67,3 +67,38 @@ def generalized_box_iou(
     wh = (rb - lt).clamp(min=0.0)
     enc_area = wh[:, :, 0] * wh[:, :, 1]
     return iou - (enc_area - union) / enc_area.clamp(min=eps)
+
+
+def elementwise_box_iou(
+    boxes1_xyxy: torch.Tensor,
+    boxes2_xyxy: torch.Tensor,
+    eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute 1-to-1 elementwise IoU and Union for aligned ``[N, 4]`` pairs in ``O(N)`` memory."""
+    area1 = box_area(boxes1_xyxy)
+    area2 = box_area(boxes2_xyxy)
+
+    lt = torch.max(boxes1_xyxy[:, :2], boxes2_xyxy[:, :2])
+    rb = torch.min(boxes1_xyxy[:, 2:], boxes2_xyxy[:, 2:])
+
+    wh = (rb - lt).clamp(min=0.0)
+    inter = wh[:, 0] * wh[:, 1]
+    union = area1 + area2 - inter
+    iou = inter / union.clamp(min=eps)
+    return iou, union
+
+
+def elementwise_generalized_box_iou(
+    boxes1_xyxy: torch.Tensor,
+    boxes2_xyxy: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Compute 1-to-1 elementwise GIoU in ``[-1, 1]`` for aligned ``[N, 4]`` pairs in ``O(N)`` memory."""
+    iou, union = elementwise_box_iou(boxes1_xyxy, boxes2_xyxy, eps=eps)
+
+    lt = torch.min(boxes1_xyxy[:, :2], boxes2_xyxy[:, :2])
+    rb = torch.max(boxes1_xyxy[:, 2:], boxes2_xyxy[:, 2:])
+
+    wh = (rb - lt).clamp(min=0.0)
+    enc_area = wh[:, 0] * wh[:, 1]
+    return iou - (enc_area - union) / enc_area.clamp(min=eps)

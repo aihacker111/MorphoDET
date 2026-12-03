@@ -427,7 +427,7 @@ def main() -> None:
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                         out = eval_model(images, return_trajectory=False)
                         val_loss_sum += float(criterion(out, targets_dev)["loss_total"].item())
-                    preds = eval_model.predict(images, score_threshold=0.001, top_k=100)
+                    preds = eval_model.decode_predictions(out, score_threshold=0.001, top_k=100)
                     coco_evaluator.update(preds, targets)
 
                     for bi, tgt in enumerate(targets_dev):

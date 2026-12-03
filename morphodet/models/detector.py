@@ -196,19 +196,16 @@ class MorphoDet(nn.Module):
             outputs["trajectory"] = trajectory
         return outputs
 
+    @staticmethod
     @torch.no_grad()
-    def predict(
-        self,
-        images: torch.Tensor,
+    def decode_predictions(
+        out: Dict[str, Any],
         score_threshold: float = 0.25,
         top_k: int = 100,
     ) -> List[Dict[str, torch.Tensor]]:
-        """NMS-free edge inference returning COCO-style Top-K ranked detections per image."""
-        was_training = self.training
-        self.eval()
-        out = self.forward(images, return_trajectory=False)
-        probs = torch.sigmoid(out["pred_logits"])  # [B, N, C]
-        boxes = out["pred_boxes"]                  # [B, N, 4]
+        """Decode raw model outputs into COCO-style Top-K ranked detections per image."""
+        probs = torch.sigmoid(out["pred_logits"].float())  # [B, N, C]
+        boxes = out["pred_boxes"].float()                   # [B, N, 4]
         b, n, c = probs.shape
 
         results: List[Dict[str, torch.Tensor]] = []
@@ -233,6 +230,20 @@ class MorphoDet(nn.Module):
                     "labels": labels,
                 }
             )
+        return results
+
+    @torch.no_grad()
+    def predict(
+        self,
+        images: torch.Tensor,
+        score_threshold: float = 0.25,
+        top_k: int = 100,
+    ) -> List[Dict[str, torch.Tensor]]:
+        """NMS-free edge inference returning COCO-style Top-K ranked detections per image."""
+        was_training = self.training
+        self.eval()
+        out = self.forward(images, return_trajectory=False)
+        results = self.decode_predictions(out, score_threshold=score_threshold, top_k=top_k)
         if was_training:
             self.train()
         return results

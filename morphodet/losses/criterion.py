@@ -20,7 +20,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from morphodet.losses.box_ops import box_cxcywh_to_xyxy, box_iou, generalized_box_iou
+from morphodet.losses.box_ops import (
+    box_cxcywh_to_xyxy,
+    elementwise_box_iou,
+    elementwise_generalized_box_iou,
+)
 from morphodet.losses.matcher import HungarianMatcher
 
 
@@ -158,7 +162,7 @@ class MorphoDetCriterion(nn.Module):
             t_labels = targets[bi]["labels"][tgt_idx].to(device=device, dtype=torch.int64)
 
             with torch.no_grad():
-                ious = torch.diag(box_iou(box_cxcywh_to_xyxy(s_boxes), box_cxcywh_to_xyxy(t_boxes))[0])
+                ious, _ = elementwise_box_iou(box_cxcywh_to_xyxy(s_boxes), box_cxcywh_to_xyxy(t_boxes))
                 quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)).to(torch.float32)
 
             target_scores[bi, src_idx, t_labels] = quality
@@ -172,8 +176,8 @@ class MorphoDetCriterion(nn.Module):
             src_boxes = torch.cat(src_boxes_list, dim=0)
             tgt_boxes = torch.cat(tgt_boxes_list, dim=0)
             loss_l1 = F.l1_loss(src_boxes, tgt_boxes, reduction="sum") / max(num_boxes, 1.0)
-            giou = torch.diag(
-                generalized_box_iou(box_cxcywh_to_xyxy(src_boxes), box_cxcywh_to_xyxy(tgt_boxes))
+            giou = elementwise_generalized_box_iou(
+                box_cxcywh_to_xyxy(src_boxes), box_cxcywh_to_xyxy(tgt_boxes)
             )
             loss_giou = (1.0 - giou).sum() / max(num_boxes, 1.0)
         else:
@@ -211,8 +215,8 @@ class MorphoDetCriterion(nn.Module):
 
         if pos_pred_boxes.numel() > 0:
             with torch.no_grad():
-                ious = torch.diag(
-                    box_iou(box_cxcywh_to_xyxy(pos_pred_boxes), box_cxcywh_to_xyxy(pos_tgt_boxes))[0]
+                ious, _ = elementwise_box_iou(
+                    box_cxcywh_to_xyxy(pos_pred_boxes), box_cxcywh_to_xyxy(pos_tgt_boxes)
                 )
                 quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)).to(torch.float32)
             pos_rows = torch.where(pos_in_valid)[0]
@@ -220,10 +224,8 @@ class MorphoDetCriterion(nn.Module):
             pos_mask_cls[pos_rows, pos_labels] = True
 
             loss_l1 = F.l1_loss(pos_pred_boxes, pos_tgt_boxes, reduction="sum") / num_pos
-            giou = torch.diag(
-                generalized_box_iou(
-                    box_cxcywh_to_xyxy(pos_pred_boxes), box_cxcywh_to_xyxy(pos_tgt_boxes)
-                )
+            giou = elementwise_generalized_box_iou(
+                box_cxcywh_to_xyxy(pos_pred_boxes), box_cxcywh_to_xyxy(pos_tgt_boxes)
             )
             loss_giou = (1.0 - giou).sum() / num_pos
         else:

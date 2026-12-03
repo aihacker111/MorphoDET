@@ -349,6 +349,11 @@ class FrozenTeacherDistiller(nn.Module):
         self.adapter = nn.Conv2d(student_channels, teacher.out_channels, kernel_size=1, bias=False)
         self.coarse_adapter = nn.Conv2d(student_channels, teacher.out_channels, kernel_size=1, bias=False)
 
+    def train(self, mode: bool = True) -> "FrozenTeacherDistiller":
+        super().train(mode)
+        self.teacher.eval()
+        return self
+
     @staticmethod
     def _feature_align_loss(student_proj: torch.Tensor, teacher_feat: torch.Tensor) -> torch.Tensor:
         student_proj = student_proj.float()
