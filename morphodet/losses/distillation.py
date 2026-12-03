@@ -27,7 +27,7 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 
 def _normalize_saliency(feat: torch.Tensor) -> torch.Tensor:
     """Compute per-image min-max normalized L2 spatial energy map ``[B, 1, H, W]`` in ``[0, 1]``."""
-    saliency = feat.norm(dim=1, keepdim=True)
+    saliency = feat.float().norm(dim=1, keepdim=True)
     b = saliency.shape[0]
     flat = saliency.view(b, -1)
     s_min = flat.min(dim=1, keepdim=True)[0].view(b, 1, 1, 1)
@@ -351,6 +351,8 @@ class FrozenTeacherDistiller(nn.Module):
 
     @staticmethod
     def _feature_align_loss(student_proj: torch.Tensor, teacher_feat: torch.Tensor) -> torch.Tensor:
+        student_proj = student_proj.float()
+        teacher_feat = teacher_feat.float()
         if student_proj.shape[-2:] != teacher_feat.shape[-2:]:
             student_proj = F.interpolate(
                 student_proj,
@@ -367,11 +369,11 @@ class FrozenTeacherDistiller(nn.Module):
         images: torch.Tensor,
         student_outputs: Dict[str, Any],
     ) -> Dict[str, torch.Tensor]:
-        """Compute Multi-Scale Feature Trajectory + Vitality Saliency distillation losses."""
+        """Compute Multi-Scale Feature Trajectory + Vitality Saliency distillation losses (FP32 AMP-safe)."""
         with torch.no_grad():
             teacher_feat, teacher_saliency = self.teacher(images)
-        teacher_feat = teacher_feat.to(dtype=images.dtype)
-        teacher_saliency = teacher_saliency.to(dtype=images.dtype)
+        teacher_feat = teacher_feat.float()
+        teacher_saliency = teacher_saliency.float()
 
         foveated_feat = student_outputs.get("foveated_features")
         coarse_feat = student_outputs.get("coarse_features")
@@ -381,7 +383,7 @@ class FrozenTeacherDistiller(nn.Module):
                 "Call model(images, return_trajectory=True)."
             )
 
-        loss_feature = torch.tensor(0.0, device=images.device, dtype=images.dtype)
+        loss_feature = torch.tensor(0.0, device=images.device, dtype=torch.float32)
         if foveated_feat is not None:
             loss_feature = loss_feature + self._feature_align_loss(
                 self.adapter(foveated_feat), teacher_feat
@@ -394,7 +396,7 @@ class FrozenTeacherDistiller(nn.Module):
             )
 
         # Align Apoptosis Gate vitality map with teacher spatial energy
-        vitality_logits = student_outputs["vitality_logits"]
+        vitality_logits = student_outputs["vitality_logits"].float()
         if teacher_saliency.shape[-2:] != vitality_logits.shape[-2:]:
             teacher_saliency = F.interpolate(
                 teacher_saliency,

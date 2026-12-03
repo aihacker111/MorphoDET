@@ -40,10 +40,10 @@ class FixedSpatialFilter(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.mode == "sobel_xy":
-            gx = F.conv2d(x, self.kx, padding=1, groups=self.channels)
-            gy = F.conv2d(x, self.ky, padding=1, groups=self.channels)
-            return self.mix_xy[0] * gx + self.mix_xy[1] * gy
-        return F.conv2d(x, self.kl, padding=1, groups=self.channels)
+            gx = F.conv2d(x, self.kx.to(dtype=x.dtype), padding=1, groups=self.channels)
+            gy = F.conv2d(x, self.ky.to(dtype=x.dtype), padding=1, groups=self.channels)
+            return self.mix_xy[0].to(dtype=gx.dtype) * gx + self.mix_xy[1].to(dtype=gy.dtype) * gy
+        return F.conv2d(x, self.kl.to(dtype=x.dtype), padding=1, groups=self.channels)
 
 
 class MorphoPerception(nn.Module):

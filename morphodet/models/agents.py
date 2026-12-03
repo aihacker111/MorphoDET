@@ -26,9 +26,10 @@ from morphodet.losses.box_ops import box_cxcywh_to_xyxy, box_iou
 
 
 def inverse_sigmoid(x: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
-    """Numerically stable logit transform for iterative box refinement."""
-    x = x.clamp(min=eps, max=1.0 - eps)
-    return torch.log(x / (1.0 - x))
+    """Numerically stable logit transform for iterative box refinement (AMP-safe)."""
+    orig_dtype = x.dtype
+    x_f = x.float().clamp(min=eps, max=1.0 - eps)
+    return torch.log(x_f / (1.0 - x_f)).to(dtype=orig_dtype)
 
 
 class LateralInhibitionLayer(nn.Module):
@@ -94,9 +95,10 @@ class LateralInhibitionLayer(nn.Module):
         bias = self.geo_bias(geo).permute(0, 3, 1, 2)  # [B, H, N, N]
         logits = attn + bias
         if attn_mask is not None:
-            # attn_mask: [N, N] bool where True indicates disallowed attention
-            logits = logits.masked_fill(attn_mask.unsqueeze(0).unsqueeze(0), -1e9)
-        attn_probs = F.softmax(logits, dim=-1)
+            # AMP-safe mask value (never overflows fp16 max=65504)
+            mask_val = torch.finfo(logits.dtype).min
+            logits = logits.masked_fill(attn_mask.unsqueeze(0).unsqueeze(0), mask_val)
+        attn_probs = F.softmax(logits.float(), dim=-1).to(dtype=v.dtype)
 
         out = torch.matmul(attn_probs, v).transpose(1, 2).contiguous().view(b, n, c)
         return z + self.proj(out)
@@ -147,12 +149,14 @@ class WTALateralInhibition(nn.Module):
         boxes: torch.Tensor,
         attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Apply differentiable Winner-Take-All inhibition to ``[B, N, C]`` logits."""
-        b, n, _ = logits.shape
-        tau = self.iou_thresh
-        temp = self.temp
-        lam = self.strength
-        xyxy = box_cxcywh_to_xyxy(boxes.detach())  # [B, N, 4]
+        """Apply differentiable Winner-Take-All inhibition to ``[B, N, C]`` logits (AMP-safe FP32)."""
+        orig_dtype = logits.dtype
+        logits_f = logits.float()
+        b, n, _ = logits_f.shape
+        tau = self.iou_thresh.float()
+        temp = self.temp.float()
+        lam = self.strength.float()
+        xyxy = box_cxcywh_to_xyxy(boxes.detach().float())  # [B, N, 4]
 
         eye = torch.eye(n, device=logits.device, dtype=torch.bool)
         out_list: List[torch.Tensor] = []
@@ -163,18 +167,16 @@ class WTALateralInhibition(nn.Module):
             if attn_mask is not None:
                 iou_mat = iou_mat.masked_fill(attn_mask, 0.0)
 
-            # Normalized overlap excess in [0, 1]
             overlap = F.relu(iou_mat - tau) / (1.0 - tau + 1e-6)  # [N, N]
 
-            # Class-aware dominance: entry (i, j, c) > 0 ONLY when neighbor j strictly beats i
-            s = logits[bi]  # [N, C]
+            s = logits_f[bi]  # [N, C]
             diff = s.unsqueeze(0) - s.unsqueeze(1)  # [N, N, C] = s[j, c] - s[i, c]
             dominance = F.relu(torch.tanh(diff / temp))
 
             inhib = (overlap.unsqueeze(-1) * dominance).max(dim=1).values  # [N, C]
             out_list.append(s - lam * inhib)
 
-        return torch.stack(out_list, dim=0)
+        return torch.stack(out_list, dim=0).to(dtype=orig_dtype)
 
 
 class ActiveForagingStep(nn.Module):
@@ -229,11 +231,11 @@ class ActiveForagingStep(nn.Module):
         b, n, c = z.shape
         p = self.forage_points
 
-        offsets = torch.tanh(self.offset_head(z)).view(b, n, p, 2)
-        centers = boxes[..., :2].unsqueeze(2)
-        sizes = boxes[..., 2:].unsqueeze(2).clamp(min=0.02)
+        offsets = torch.tanh(self.offset_head(z).float()).view(b, n, p, 2)
+        centers = boxes[..., :2].float().unsqueeze(2)
+        sizes = boxes[..., 2:].float().unsqueeze(2).clamp(min=0.02)
         sample_xy = (centers + 0.5 * offsets * sizes).clamp(0.0, 1.0)
-        grid = sample_xy * 2.0 - 1.0
+        grid = (sample_xy * 2.0 - 1.0).to(dtype=foveated_canvas.dtype)
 
         sampled = F.grid_sample(
             foveated_canvas,
@@ -242,7 +244,7 @@ class ActiveForagingStep(nn.Module):
             padding_mode="border",
             align_corners=False,
         )
-        sampled = sampled.permute(0, 2, 3, 1)  # [B, N, P, C]
+        sampled = sampled.permute(0, 2, 3, 1).to(dtype=z.dtype)  # [B, N, P, C]
 
         weights = F.softmax(self.weight_head(z), dim=-1).unsqueeze(-1)
         evidence = (sampled * weights).sum(dim=2)
@@ -366,8 +368,8 @@ class CompetitiveHunterAgents(nn.Module):
         coords = torch.stack([xs, ys], dim=-1).to(device)  # [B, N, 2]
 
         z = z + self.coord_embed(coords)
-        init_wh = torch.sigmoid(self.init_wh_head(z)).clamp(0.02, 0.95)
-        boxes = torch.cat([coords, init_wh], dim=-1)  # [B, N, 4]
+        init_wh = torch.sigmoid(self.init_wh_head(z).float()).clamp(0.02, 0.95)
+        boxes = torch.cat([coords.float(), init_wh], dim=-1)  # [B, N, 4] float32 for precision
         return z, boxes
 
     def _prepare_cdn_agents(
@@ -390,15 +392,15 @@ class CompetitiveHunterAgents(nn.Module):
         single_pad = max_gt * 2
         total_dn = single_pad * num_dn_groups
 
-        dn_boxes = torch.full((b, total_dn, 4), 0.5, device=device, dtype=dtype)
+        dn_boxes = torch.full((b, total_dn, 4), 0.5, device=device, dtype=torch.float32)
         dn_boxes[..., 2:] = 0.15
-        dn_target_boxes = torch.zeros((b, total_dn, 4), device=device, dtype=dtype)
+        dn_target_boxes = torch.zeros((b, total_dn, 4), device=device, dtype=torch.float32)
         dn_target_labels = torch.full((b, total_dn), -1, device=device, dtype=torch.int64)
         dn_pos_mask = torch.zeros((b, total_dn), device=device, dtype=torch.bool)
         dn_valid_mask = torch.zeros((b, total_dn), device=device, dtype=torch.bool)
 
         for bi, tgt in enumerate(targets):
-            gt_boxes = tgt["boxes"].to(device=device, dtype=dtype)  # [M, 4]
+            gt_boxes = tgt["boxes"].to(device=device, dtype=torch.float32)  # [M, 4]
             gt_labels = tgt["labels"].to(device=device, dtype=torch.int64)  # [M]
             m = gt_boxes.shape[0]
             if m == 0:
@@ -407,10 +409,10 @@ class CompetitiveHunterAgents(nn.Module):
             for g_idx in range(num_dn_groups):
                 base = g_idx * single_pad
                 # Positive denoising agents: small perturbation around GT box
-                pos_shift = (torch.rand((m, 2), device=device, dtype=dtype) * 2.0 - 1.0) * (
+                pos_shift = (torch.rand((m, 2), device=device, dtype=torch.float32) * 2.0 - 1.0) * (
                     0.5 * box_noise_scale
                 )
-                pos_scale = 1.0 + (torch.rand((m, 2), device=device, dtype=dtype) * 2.0 - 1.0) * (
+                pos_scale = 1.0 + (torch.rand((m, 2), device=device, dtype=torch.float32) * 2.0 - 1.0) * (
                     0.5 * box_noise_scale
                 )
                 pos_cxcy = (gt_boxes[:, :2] + pos_shift * gt_boxes[:, 2:]).clamp(0.01, 0.99)
@@ -422,23 +424,23 @@ class CompetitiveHunterAgents(nn.Module):
                 dn_valid_mask[bi, base : base + m] = True
 
                 # Negative denoising agents: large shift away from GT -> must predict background
-                neg_sign = torch.randint(0, 2, (m, 2), device=device, dtype=dtype) * 2.0 - 1.0
-                neg_mag = torch.empty((m, 2), device=device, dtype=dtype).uniform_(
+                neg_sign = torch.randint(0, 2, (m, 2), device=device, dtype=torch.float32) * 2.0 - 1.0
+                neg_mag = torch.empty((m, 2), device=device, dtype=torch.float32).uniform_(
                     box_noise_scale, box_noise_scale * 2.0
                 )
                 neg_cxcy = (gt_boxes[:, :2] + neg_sign * neg_mag * gt_boxes[:, 2:]).clamp(0.01, 0.99)
-                neg_wh = (gt_boxes[:, 2:] * torch.empty((m, 2), device=device, dtype=dtype).uniform_(0.6, 1.4)).clamp(0.02, 0.98)
+                neg_wh = (gt_boxes[:, 2:] * torch.empty((m, 2), device=device, dtype=torch.float32).uniform_(0.6, 1.4)).clamp(0.02, 0.98)
                 neg_start = base + max_gt
                 dn_boxes[bi, neg_start : neg_start + m] = torch.cat([neg_cxcy, neg_wh], dim=-1)
                 dn_valid_mask[bi, neg_start : neg_start + m] = True
 
         # Initialize DN agent states identically to real spawned agents (sample foveated canvas + coord_embed)
         dn_centers = dn_boxes[..., :2]  # [B, total_dn, 2]
-        sample_grid = (dn_centers * 2.0 - 1.0).unsqueeze(2)  # [B, total_dn, 1, 2]
+        sample_grid = (dn_centers * 2.0 - 1.0).unsqueeze(2).to(dtype=foveated_canvas.dtype)
         sampled = F.grid_sample(
             foveated_canvas, sample_grid, mode="bilinear", padding_mode="border", align_corners=False
         )
-        z_dn = sampled.squeeze(-1).transpose(1, 2) + self.coord_embed(dn_centers)  # [B, total_dn, C]
+        z_dn = sampled.squeeze(-1).transpose(1, 2).to(dtype=dtype) + self.coord_embed(dn_centers.to(dtype=dtype))
 
         # Build strict isolation mask [total_dn + N, total_dn + N] (True = blocked)
         # - Matching agents [total_dn:] cannot attend to DN agents [:total_dn]
@@ -531,8 +533,9 @@ class CompetitiveHunterAgents(nn.Module):
 
             # D-FINE Fine-Grained Distribution Refinement (FDR)
             delta_dist = self.box_dist_head(z_read).view(b_sz, n_tot, 4, self.num_bins)
-            dist_logits = dist_logits + delta_dist
-            delta = (F.softmax(dist_logits, dim=-1) * self.fdr_bins).sum(dim=-1)
+            dist_logits = dist_logits + delta_dist.to(dtype=dist_logits.dtype)
+            bins = self.fdr_bins.to(device=dist_logits.device, dtype=torch.float32)
+            delta = (F.softmax(dist_logits.float(), dim=-1) * bins).sum(dim=-1).to(dtype=pred_boxes.dtype)
 
             pred_boxes = torch.sigmoid(inverse_sigmoid(pred_boxes) + delta)
             pred_logits = self.cls_head(z_read)

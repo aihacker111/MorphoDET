@@ -54,14 +54,14 @@ class HungarianMatcher(nn.Module):
 
         for b in range(batch_size):
             tgt_ids = targets[b]["labels"]
-            tgt_boxes = targets[b]["boxes"]
+            tgt_boxes = targets[b]["boxes"].float()
             if tgt_ids.numel() == 0:
                 empty = torch.empty(0, dtype=torch.int64)
                 indices.append((empty, empty))
                 continue
 
-            out_prob = pred_logits[b].sigmoid()  # [N, C]
-            out_bbox = pred_boxes[b]             # [N, 4]
+            out_prob = pred_logits[b].float().sigmoid()  # [N, C]
+            out_bbox = pred_boxes[b].float()             # [N, 4]
 
             # Focal classification cost
             neg_cost = (1.0 - self.focal_alpha) * (out_prob**self.focal_gamma) * (

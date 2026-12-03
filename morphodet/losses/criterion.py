@@ -38,8 +38,10 @@ def matchability_aware_loss(
     MAL sets the continuous target probability to ``y^gamma`` with unit positive weight while
     retaining focal negative suppression ``alpha * p^gamma``.
     """
+    inputs = inputs.float()
+    target_score = target_score.float()
     prob = inputs.sigmoid()
-    pos_f = pos_mask.to(inputs.dtype)
+    pos_f = pos_mask.to(torch.float32)
     scaled_target = torch.where(pos_mask, target_score.clamp(0.0, 1.0).pow(gamma), torch.zeros_like(target_score))
     weight = pos_f + alpha * (prob**gamma) * (1.0 - pos_f)
     bce = F.binary_cross_entropy_with_logits(inputs, scaled_target, reduction="none")
@@ -61,8 +63,8 @@ def go_lsd_loss(
     steps via KL divergence (0 extra inference parameters).
     """
     t = max(temperature, 1e-3)
-    log_p_early = F.log_softmax(early_dist_logits / t, dim=-1)
-    p_final = F.softmax(final_dist_logits.detach() / t, dim=-1)
+    log_p_early = F.log_softmax(early_dist_logits.float() / t, dim=-1)
+    p_final = F.softmax(final_dist_logits.detach().float() / t, dim=-1)
     return F.kl_div(log_p_early, p_final, reduction="batchmean") * (t * t)
 
 
@@ -135,11 +137,13 @@ class MorphoDetCriterion(nn.Module):
         targets: List[Dict[str, torch.Tensor]],
         num_boxes: float,
     ) -> Tuple[Dict[str, torch.Tensor], List[Tuple[torch.Tensor, torch.Tensor]]]:
+        pred_logits = pred_logits.float()
+        pred_boxes = pred_boxes.float()
         indices = self.matcher(pred_logits, pred_boxes, targets)
         device = pred_logits.device
         b, n, c = pred_logits.shape
 
-        target_scores = torch.zeros((b, n, c), dtype=pred_logits.dtype, device=device)
+        target_scores = torch.zeros((b, n, c), dtype=torch.float32, device=device)
         pos_mask = torch.zeros((b, n, c), dtype=torch.bool, device=device)
         src_boxes_list = []
         tgt_boxes_list = []
@@ -150,12 +154,12 @@ class MorphoDetCriterion(nn.Module):
             src_idx = src_idx.to(device)
             tgt_idx = tgt_idx.to(device)
             s_boxes = pred_boxes[bi, src_idx]
-            t_boxes = targets[bi]["boxes"][tgt_idx]
-            t_labels = targets[bi]["labels"][tgt_idx]
+            t_boxes = targets[bi]["boxes"][tgt_idx].to(device=device, dtype=torch.float32)
+            t_labels = targets[bi]["labels"][tgt_idx].to(device=device, dtype=torch.int64)
 
             with torch.no_grad():
                 ious = torch.diag(box_iou(box_cxcywh_to_xyxy(s_boxes), box_cxcywh_to_xyxy(t_boxes))[0])
-                quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)).to(pred_logits.dtype)
+                quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)).to(torch.float32)
 
             target_scores[bi, src_idx, t_labels] = quality
             pos_mask[bi, src_idx, t_labels] = True
@@ -188,6 +192,9 @@ class MorphoDetCriterion(nn.Module):
         dn_pos_mask: torch.Tensor,
         dn_valid_mask: torch.Tensor,
     ) -> torch.Tensor:
+        dn_logits = dn_logits.float()
+        dn_boxes = dn_boxes.float()
+        dn_target_boxes = dn_target_boxes.float()
         valid_logits = dn_logits[dn_valid_mask]
         if valid_logits.numel() == 0:
             return dn_logits.sum() * 0.0
@@ -195,7 +202,7 @@ class MorphoDetCriterion(nn.Module):
         pos_in_valid = dn_pos_mask[dn_valid_mask]
         num_pos = max(float(pos_in_valid.sum().item()), 1.0)
 
-        target_scores = torch.zeros_like(valid_logits)
+        target_scores = torch.zeros_like(valid_logits, dtype=torch.float32)
         pos_mask_cls = torch.zeros_like(valid_logits, dtype=torch.bool)
 
         pos_pred_boxes = dn_boxes[dn_pos_mask]
@@ -207,7 +214,7 @@ class MorphoDetCriterion(nn.Module):
                 ious = torch.diag(
                     box_iou(box_cxcywh_to_xyxy(pos_pred_boxes), box_cxcywh_to_xyxy(pos_tgt_boxes))[0]
                 )
-                quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)).to(valid_logits.dtype)
+                quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)).to(torch.float32)
             pos_rows = torch.where(pos_in_valid)[0]
             target_scores[pos_rows, pos_labels] = quality
             pos_mask_cls[pos_rows, pos_labels] = True
@@ -240,8 +247,8 @@ class MorphoDetCriterion(nn.Module):
             outputs["pred_logits"], outputs["pred_boxes"], targets, num_boxes
         )
 
-        # Vitality / Apoptosis supervision loss
-        vitality_logits = outputs["vitality_logits"]
+        # Vitality / Apoptosis supervision loss (FP32 AMP-safe)
+        vitality_logits = outputs["vitality_logits"].float()
         _, _, gh, gw = vitality_logits.shape
         vitality_target = build_vitality_target(targets, gh, gw, device=device)
         loss_vitality = F.binary_cross_entropy_with_logits(vitality_logits, vitality_target)
@@ -261,6 +268,7 @@ class MorphoDetCriterion(nn.Module):
         # DEQDet Fixed-Point Equilibrium Contraction Regularizer (0 inference cost)
         eq_res = outputs.get("equilibrium_residual")
         if eq_res is not None and self.weight_eq > 0.0:
+            eq_res = eq_res.float()
             losses["loss_eq"] = eq_res
             total = total + self.weight_eq * eq_res
 

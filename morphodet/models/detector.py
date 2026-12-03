@@ -130,8 +130,8 @@ class MorphoDet(nn.Module):
             if return_trajectory:
                 trajectory.append(coarse_state)
 
-        coarse_eq = (coarse_state - coarse_prev).pow(2).mean() / (
-            coarse_prev.detach().pow(2).mean() + 1e-4
+        coarse_eq = (coarse_state.float() - coarse_prev.float()).pow(2).mean() / (
+            coarse_prev.detach().float().pow(2).mean() + 1e-4
         )
 
         # Stage 2: Diversity-Aware Apoptosis Gate (Top-K) + Mitosis (1->4) + Retina Cache Injection
@@ -157,8 +157,8 @@ class MorphoDet(nn.Module):
             )
         refined_patches = patch_state.view(b, k, c, ph, pw)
 
-        fine_eq = (patch_state - patch_prev).pow(2).mean() / (
-            patch_prev.detach().pow(2).mean() + 1e-4
+        fine_eq = (patch_state.float() - patch_prev.float()).pow(2).mean() / (
+            patch_prev.detach().float().pow(2).mean() + 1e-4
         )
         equilibrium_residual = 0.5 * (coarse_eq + fine_eq)
 

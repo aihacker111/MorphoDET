@@ -58,14 +58,18 @@ class DenseO2MAuxHead(nn.Module):
         foveated_features: torch.Tensor,
         targets: List[Dict[str, torch.Tensor]],
     ) -> Dict[str, torch.Tensor]:
-        """Compute dense One-to-Many VFL + GIoU + L1 auxiliary loss."""
+        """Compute dense One-to-Many VFL + GIoU + L1 auxiliary loss (FP32 AMP-safe)."""
         b, _, hf, wf = foveated_features.shape
         device = foveated_features.device
-        dtype = foveated_features.dtype
+        dtype = torch.float32
 
         feat = self.stem(foveated_features)
-        pred_cls = self.cls_head(feat).permute(0, 2, 3, 1).reshape(b, hf * wf, self.num_classes)
-        pred_ltrb = torch.sigmoid(self.ltrb_head(feat)).permute(0, 2, 3, 1).reshape(b, hf * wf, 4)
+        pred_cls = (
+            self.cls_head(feat).permute(0, 2, 3, 1).reshape(b, hf * wf, self.num_classes).float()
+        )
+        pred_ltrb = (
+            torch.sigmoid(self.ltrb_head(feat).float()).permute(0, 2, 3, 1).reshape(b, hf * wf, 4)
+        )
 
         # Normalized cell centers [H*W, 2]
         ys = (torch.arange(hf, device=device, dtype=dtype) + 0.5) / float(hf)

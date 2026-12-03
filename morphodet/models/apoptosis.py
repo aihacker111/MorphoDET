@@ -133,7 +133,7 @@ class ApoptosisMitosisModule(nn.Module):
 
         # Straight-Through Estimator (STE) gate: forward value == 1.0, backward flows to top_scores
         ste_gate = (1.0 - top_scores).detach() + top_scores
-        kept_coarse = kept_coarse * ste_gate.view(b, k, 1, 1, 1)
+        kept_coarse = kept_coarse * ste_gate.view(b, k, 1, 1, 1).to(dtype=kept_coarse.dtype)
 
         # 4. Mitosis (1 -> 4 cell division): 2x2 -> 4x4 fine patches
         kept_flat = kept_coarse.view(b * k, c, 2, 2)
@@ -184,5 +184,7 @@ class ApoptosisMitosisModule(nn.Module):
         )
         canvas_tiles = self._grid_to_tiles(peripheral, tile_size=4)  # [B, H_t*W_t, C, 4, 4]
         scatter_idx = apoptosis_out.top_indices.view(b, k, 1, 1, 1).expand(-1, -1, c, 4, 4)
-        foveated_tiles = canvas_tiles.scatter(dim=1, index=scatter_idx, src=refined_patches)
+        foveated_tiles = canvas_tiles.scatter(
+            dim=1, index=scatter_idx, src=refined_patches.to(dtype=canvas_tiles.dtype)
+        )
         return self._tiles_to_grid(foveated_tiles, ht, wt)

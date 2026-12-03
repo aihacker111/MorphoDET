@@ -153,3 +153,59 @@ def test_adaptive_test_time_compute_steps():
     assert out_base["pred_boxes"].shape == out_more["pred_boxes"].shape
     assert torch.isfinite(out_more["pred_boxes"]).all()
     assert torch.isfinite(out_more["equilibrium_residual"])
+
+
+def test_amp_bfloat16_and_fp16_safety():
+    """Verify full training step under BF16 autocast + FP16 attention mask / mixed-dtype safety."""
+    from morphodet.losses.aux_o2m import DenseO2MAuxHead
+    from morphodet.losses.criterion import MorphoDetCriterion
+    from morphodet.losses.distillation import FrozenTeacherDistiller, SyntheticTeacher
+    from morphodet.models.agents import LateralInhibitionLayer
+
+    genome = MorphoGenome(
+        channels=48,
+        fine_stem_channels=16,
+        coarse_steps=2,
+        fine_steps=2,
+        num_agents=24,
+        agent_steps=2,
+    )
+    model = MorphoDet(genome=genome, num_classes=10)
+    criterion = MorphoDetCriterion(num_classes=10)
+    o2m_head = DenseO2MAuxHead(in_channels=48, num_classes=10)
+    distiller = FrozenTeacherDistiller(teacher=SyntheticTeacher(out_channels=64), student_channels=48)
+
+    x = torch.randn(2, 3, 128, 128)
+    targets = [
+        {
+            "boxes": torch.tensor([[0.5, 0.5, 0.25, 0.25], [0.2, 0.7, 0.15, 0.2]]),
+            "labels": torch.tensor([1, 4], dtype=torch.int64),
+        },
+        {
+            "boxes": torch.tensor([[0.6, 0.4, 0.3, 0.3]]),
+            "labels": torch.tensor([2], dtype=torch.int64),
+        },
+    ]
+
+    # 1. Full BF16 AMP forward + Criterion + O2M + Distillation + backward
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out = model(x, return_trajectory=True, targets=targets, use_cdn=True, num_dn_groups=2)
+        losses = criterion(out, targets)
+        o2m_losses = o2m_head(out["foveated_features"], targets)
+        distill_losses = distiller(x, out)
+        total_loss = losses["loss_total"] + o2m_losses["loss_o2m"] + distill_losses["loss_distill"]
+
+    assert torch.isfinite(total_loss)
+    total_loss.backward()
+
+    # 2. Explicit FP16 check for LateralInhibitionLayer masked_fill (must not overflow c10::Half)
+    inhib = LateralInhibitionLayer(channels=48, num_heads=4).half()
+    z_fp16 = torch.randn(2, 16, 48, dtype=torch.float16)
+    boxes_fp16 = torch.rand(2, 16, 4, dtype=torch.float16).clamp(0.05, 0.95)
+    mask = torch.zeros(16, 16, dtype=torch.bool)
+    mask[:8, 8:] = True
+    mask[8:, :8] = True
+    with torch.no_grad():
+        z_out = inhib(z_fp16, boxes_fp16, attn_mask=mask)
+    assert z_out.dtype == torch.float16
+    assert torch.isfinite(z_out).all()
