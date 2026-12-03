@@ -240,3 +240,80 @@ def test_sequential_imagenet_shards_roundtrip_and_topk_kd(tmp_path):
     labels_ep2 = [int(lbl) for _, lbls, _, _ in loader for lbl in lbls]
     assert sorted(labels_ep2) == sorted(labels_ep1)
     assert labels_ep2 != labels_ep1  # Fresh per-epoch shuffle!
+
+
+def test_hf_parquet_to_msh_shards_with_onthefly_teacher(tmp_path):
+    """Verify Hugging Face Image Parquet -> sequential .msh shards with on-the-fly teacher KD."""
+    import io
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import torch.nn as nn
+    from PIL import Image
+    from torch.utils.data import DataLoader
+
+    from morphodet.data.imagenet import ShardedImageNetDataset
+    from scripts.prepare_hf_imagenet256_shards import pack_parquet_split
+
+    # Build 2 realistic HF-style Parquet files with struct {'bytes': binary, 'path': string}
+    pq_files = []
+    for shard_i in range(2):
+        img_structs = []
+        labels = []
+        for j in range(10):
+            cls_id = (shard_i * 10 + j) % 5
+            buf = io.BytesIO()
+            arr = np.full((32, 40, 3), fill_value=(cls_id * 45 + j * 3) % 255, dtype=np.uint8)
+            Image.fromarray(arr).save(buf, format="JPEG", quality=90)
+            img_structs.append({"bytes": buf.getvalue(), "path": f"img_{shard_i}_{j}.jpg"})
+            labels.append(cls_id)
+
+        table = pa.table(
+            {
+                "image": pa.array(img_structs, type=pa.struct([("bytes", pa.binary()), ("path", pa.string())])),
+                "label": pa.array(labels, type=pa.int64()),
+            }
+        )
+        p = tmp_path / f"train-0000{shard_i}.parquet"
+        pq.write_table(table, p)
+        pq_files.append(p)
+
+    # Tiny mock teacher returning 5-class logits
+    class MockTeacher(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(3, 5)
+
+        def forward(self, x):
+            return self.fc(x.mean(dim=(-2, -1)))
+
+    out_root = tmp_path / "msh_out"
+    manifest = pack_parquet_split(
+        parquet_files=pq_files,
+        out_split_dir=out_root / "train",
+        split_name="train",
+        num_shards=4,
+        num_classes=5,
+        shuffle_records=True,
+        teacher_model=MockTeacher().eval(),
+        teacher_device=torch.device("cpu"),
+        top_k=3,
+        teacher_img_size=32,
+        teacher_batch_size=8,
+        decode_workers=2,
+        seed=99,
+    )
+    assert manifest["num_samples"] == 20
+    assert manifest["num_classes"] == 5
+    assert manifest["top_k"] == 3
+
+    ds = ShardedImageNetDataset(out_root, split="train", img_size=32, is_train=True, shuffle_buffer=6)
+    loader = DataLoader(ds, batch_size=5, shuffle=False, num_workers=0)
+    seen = 0
+    for imgs, lbls, t_idx, t_val in loader:
+        assert imgs.shape == (5, 3, 32, 32)
+        assert t_idx.shape == (5, 3) and t_val.shape == (5, 3)
+        assert torch.isfinite(t_val).all()
+        seen += imgs.shape[0]
+    assert seen == 20
