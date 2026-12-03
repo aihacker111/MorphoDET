@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""Train MorphoPDENet on ImageNet-1K with Online Ontogenetic Self-Evolution & PDE Regeneration.
+
+Implements the unified ALife × Physics × Mathematics framework in a single training lifetime:
+1. Master Equation: Non-Autonomous Damped-Wave Morphogenetic PDE (Perona-Malik Diffusion +
+   Mass-Action Low-Rank Reaction + Symplectic 2nd-Order Integrator + Multigrid + Top-K AMR)
+2. Online Ontogenetic Plasticity: Self-optimizes per-step epigenetic ranks r_t, developmental
+   depth (T_c, T_m), and AMR keep_ratio K within strict 0.5M / 1.0M / 2.0M budgets while
+   preserving function, AdamW state, and ModelEMA lockstep (crystallizes for final 40% epochs)
+3. Planarian PDE Regeneration: Training-only masked latent field completion (0 inference cost)
+4. Optional Fast Offline Top-K Logit Distillation (TinyViT recipe, 0% extra GPU compute)
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from morphodet.data.imagenet import (
+    ImageFolderDataset,
+    SyntheticImageNetDataset,
+    mixup_cutmix_batch,
+    offline_topk_kl_loss,
+    soft_target_cross_entropy,
+)
+from morphodet.pde import (
+    MorphoPDEConfig,
+    MorphoPDENet,
+    OntogeneticPlasticityController,
+    PDERegenerationHead,
+)
+from morphodet.utils.ema import ModelEMA
+from morphodet.utils.metrics import count_parameters
+
+
+def select_device(requested: str) -> torch.device:
+    if requested != "auto":
+        return torch.device(requested)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def format_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m > 0:
+        return f"{m:02d}m{s:02d}s"
+    return f"{s:02d}s"
+
+
+def render_bar(current: int, total: int, width: int = 20) -> str:
+    ratio = min(1.0, max(0.0, current / max(total, 1)))
+    filled = int(round(ratio * width))
+    return "[" + "█" * filled + "░" * (width - filled) + f"] {current:02d}/{total:02d}"
+
+
+def build_lr_lambda(warmup_steps: int, total_steps: int, min_lr_ratio: float = 0.005):
+    def _lr_scale(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = min(1.0, max(0.0, progress))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    return _lr_scale
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train MorphoPDENet (ALife × Physics × Math) on ImageNet-1K.")
+    parser.add_argument("--dataset", type=str, choices=["imagenet", "synthetic"], default="imagenet")
+    parser.add_argument("--imagenet-root", type=str, default="", help="Path containing train/ and val/")
+    parser.add_argument("--subset-classes", type=int, default=0, help="Optional class subset (0 = all 1000)")
+    parser.add_argument("--tier", type=str, choices=["micro", "pico", "nano"], default="micro")
+    parser.add_argument("--config-json", type=str, default="", help="Optional custom MorphoPDEConfig JSON")
+    parser.add_argument("--img-size", type=int, default=224)
+    parser.add_argument("--neck-dim", type=int, default=768)
+    parser.add_argument("--epochs", type=int, default=150)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--grad-accum", type=int, default=1)
+    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument("--warmup-epochs", type=int, default=5)
+    parser.add_argument("--mixup", type=float, default=0.4)
+    parser.add_argument("--cutmix", type=float, default=1.0)
+    parser.add_argument("--label-smoothing", type=float, default=0.1)
+    parser.add_argument("--drop-rate", type=float, default=0.15)
+    parser.add_argument("--ema-decay", type=float, default=0.9995)
+    parser.add_argument("--no-ema", action="store_true")
+
+    # First-principles ALife controls (all independently toggleable for CVPR ablations)
+    parser.add_argument("--no-plasticity", action="store_true", help="Disable Online Ontogenetic Self-Evolution (ablation)")
+    parser.add_argument("--regen-weight", type=float, default=0.20, help="Planarian PDE Regeneration loss weight (0 = OFF)")
+    parser.add_argument("--regen-mask-ratio", type=float, default=0.40)
+    parser.add_argument("--regen-subsample", type=float, default=0.50)
+
+    # Optional Fast Offline Top-K Teacher Logits (TinyViT recipe)
+    parser.add_argument("--offline-logits-dir", type=str, default="")
+    parser.add_argument("--distill-alpha", type=float, default=0.5)
+    parser.add_argument("--distill-temp", type=float, default=2.0)
+
+    parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--amp-dtype", type=str, choices=["bf16", "fp16"], default="bf16")
+    parser.add_argument("--num-workers", type=int, default=12)
+    parser.add_argument("--resume", type=str, default="")
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--save-dir", type=str, default="outputs/morphopde_imagenet_micro")
+    args = parser.parse_args()
+
+    device = select_device(args.device)
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+
+    use_amp = args.amp and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
+    grad_accum = max(1, args.grad_accum)
+    eff_bs = args.batch_size * grad_accum
+
+    # Dataset
+    if args.dataset == "synthetic":
+        num_classes = 10
+        train_ds = SyntheticImageNetDataset(num_samples=256, img_size=args.img_size, num_classes=num_classes, seed=42)
+        val_ds = SyntheticImageNetDataset(num_samples=64, img_size=args.img_size, num_classes=num_classes, seed=777)
+    else:
+        if not args.imagenet_root:
+            raise ValueError("--imagenet-root is required when --dataset imagenet")
+        root = Path(args.imagenet_root)
+        t_idx = time.perf_counter()
+        print(f"Indexing ImageNet dataset at {root}...", flush=True)
+        train_ds = ImageFolderDataset(
+            root / "train",
+            img_size=args.img_size,
+            is_train=True,
+            subset_classes=args.subset_classes,
+            offline_logits_dir=args.offline_logits_dir or None,
+        )
+        val_ds = ImageFolderDataset(
+            root / "val",
+            img_size=args.img_size,
+            is_train=False,
+            subset_classes=args.subset_classes,
+        )
+        num_classes = train_ds.num_classes
+        print(
+            f"Loaded {len(train_ds):,d} train + {len(val_ds):,d} val ({num_classes} classes) "
+            f"in {time.perf_counter() - t_idx:.1f}s.",
+            flush=True,
+        )
+
+    nw = args.num_workers if device.type == "cuda" else 0
+    pin = device.type == "cuda"
+    loader_kw = {"persistent_workers": True, "prefetch_factor": 4} if nw > 0 else {}
+    train_loader = DataLoader(
+        train_ds, batch_size=args.batch_size, shuffle=True, num_workers=nw, pin_memory=pin, drop_last=True, **loader_kw
+    )
+    val_loader = DataLoader(
+        val_ds, batch_size=args.batch_size, shuffle=False, num_workers=nw, pin_memory=pin, **loader_kw
+    )
+
+    # Resolve MorphoPDEConfig (resume checkpoint overrides tier/config if present)
+    resume_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
+    if resume_ckpt is not None and "pde_config" in resume_ckpt:
+        cfg = MorphoPDEConfig.from_dict(resume_ckpt["pde_config"])
+    elif args.config_json:
+        cfg = MorphoPDEConfig.from_json(Path(args.config_json).read_text(encoding="utf-8"))
+    else:
+        cfg = MorphoPDEConfig.preset(args.tier)
+
+    model = MorphoPDENet(config=cfg, num_classes=num_classes, neck_dim=args.neck_dim, drop_rate=args.drop_rate).to(device)
+    regen_head: Optional[PDERegenerationHead] = (
+        PDERegenerationHead(
+            channels=cfg.channels, mask_ratio=args.regen_mask_ratio, subsample_ratio=args.regen_subsample
+        ).to(device)
+        if args.regen_weight > 0.0
+        else None
+    )
+
+    # Optimizer with clean decay / no-decay separation
+    all_named = list(model.named_parameters()) + (
+        [(f"regen.{n}", p) for n, p in regen_head.named_parameters()] if regen_head is not None else []
+    )
+    decay_params = [p for _, p in all_named if p.requires_grad and p.ndim >= 2]
+    no_decay_params = [p for _, p in all_named if p.requires_grad and p.ndim < 2]
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": decay_params, "weight_decay": args.weight_decay},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
+        lr=args.lr,
+    )
+
+    num_batches = max(len(train_loader), 1)
+    opt_steps_per_epoch = max(1, math.ceil(num_batches / grad_accum))
+    total_steps = args.epochs * opt_steps_per_epoch
+    warmup_steps = min(args.warmup_epochs * opt_steps_per_epoch, max(0, total_steps // 4))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lr_lambda=build_lr_lambda(warmup_steps, total_steps, min_lr_ratio=0.005)
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+    ema = (
+        ModelEMA(model, decay=args.ema_decay, tau=max(50.0, opt_steps_per_epoch * 3.0))
+        if not args.no_ema
+        else None
+    )
+
+    plasticity: Optional[OntogeneticPlasticityController] = (
+        OntogeneticPlasticityController(
+            total_epochs=args.epochs,
+            max_detector_params=cfg.max_detector_params,
+        )
+        if not args.no_plasticity
+        else None
+    )
+
+    start_epoch = 1
+    best_top1 = -1.0
+    if resume_ckpt is not None:
+        model.load_state_dict(resume_ckpt["model_state_dict"])
+        if "optimizer_state_dict" in resume_ckpt:
+            optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
+        if "scheduler_state_dict" in resume_ckpt:
+            scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
+        if ema is not None and "ema_state_dict" in resume_ckpt:
+            ema.ema.load_state_dict(resume_ckpt["ema_state_dict"])
+        start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
+        best_top1 = float(resume_ckpt.get("val_top1", -1.0))
+        print(f"Resumed MorphoPDENet from {args.resume} at epoch {start_epoch} (best_top1={best_top1*100:.2f}%)", flush=True)
+
+    has_offline_kd = isinstance(train_ds, ImageFolderDataset) and train_ds.has_offline_logits
+    bs_str = f"{args.batch_size}x{grad_accum}={eff_bs}" if grad_accum > 1 else f"{args.batch_size}"
+    print(
+        f"Training MorphoPDENet ({args.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"| det_equiv={model.estimated_detector_params():,d}/{cfg.max_detector_params:,d} "
+        f"| img={args.img_size} | bs={bs_str} | classes={num_classes} "
+        f"| Plasticity={'ON' if plasticity else 'OFF'} | Regen={'ON:' + str(args.regen_weight) if regen_head else 'OFF'} "
+        f"| OfflineKD={'ON' if has_offline_kd else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
+        f"| {cfg.summary()}",
+        flush=True,
+    )
+
+    save_dir = Path(args.save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    is_tty = sys.stdout.isatty()
+    t_train_start = time.perf_counter()
+
+    for epoch in range(start_epoch, args.epochs + 1):
+        t0 = time.perf_counter()
+        model.train()
+        if regen_head is not None:
+            regen_head.train()
+        if plasticity is not None:
+            plasticity.reset_epoch_telemetry()
+
+        running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+        running_regen_t = torch.zeros((), device=device, dtype=torch.float32)
+        log_interval = 20 if num_batches >= 100 else 1
+        # Only sample telemetry on the final ~20 batches of milestone epochs -> ZERO hot-loop GPU sync!
+        want_telemetry = plasticity is not None and (epoch in plasticity.milestones)
+        tel_start_step = max(1, num_batches - 20)
+
+        optimizer.zero_grad(set_to_none=True)
+        for step, batch in enumerate(train_loader, start=1):
+            images = batch[0].to(device, non_blocking=pin)
+            targets = batch[1].to(device, non_blocking=pin)
+            t_idx = batch[2].to(device, non_blocking=pin) if len(batch) == 4 else None
+            t_val = batch[3].to(device, non_blocking=pin) if len(batch) == 4 else None
+
+            if t_idx is not None:
+                images_in = images
+                used_mix = False
+                off_val = args.label_smoothing / max(num_classes, 1)
+                soft_targets = torch.full((images.shape[0], num_classes), off_val, device=device, dtype=torch.float32)
+                soft_targets.scatter_(1, targets.unsqueeze(1), 1.0 - args.label_smoothing + off_val)
+            else:
+                images_in, soft_targets, used_mix = mixup_cutmix_batch(
+                    images,
+                    targets,
+                    num_classes=num_classes,
+                    mixup_alpha=args.mixup,
+                    cutmix_alpha=args.cutmix,
+                    label_smoothing=args.label_smoothing,
+                )
+
+            window_start = ((step - 1) // grad_accum) * grad_accum
+            window_size = min(grad_accum, num_batches - window_start)
+            do_tel = want_telemetry and step >= tel_start_step
+
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                if do_tel:
+                    logits, tel = model(images_in, collect_telemetry=True)
+                    if plasticity is not None:
+                        plasticity.record_telemetry(tel)
+                else:
+                    logits = model(images_in, collect_telemetry=False)
+
+                loss_ce = soft_target_cross_entropy(logits, soft_targets)
+                if t_idx is not None and t_val is not None and not used_mix:
+                    loss_kd = offline_topk_kl_loss(logits, t_idx, t_val, temperature=args.distill_temp)
+                    loss = (1.0 - args.distill_alpha) * loss_ce + args.distill_alpha * loss_kd
+                else:
+                    loss = loss_ce
+
+                if regen_head is not None:
+                    loss_reg = regen_head(images, student=model, target=(ema.ema if ema is not None else model))
+                    loss = loss + args.regen_weight * loss_reg
+                    running_regen_t = running_regen_t + loss_reg.detach().float()
+
+                loss_to_backward = loss / float(window_size)
+
+            scaler.scale(loss_to_backward).backward()
+            if (step % grad_accum == 0) or (step == num_batches):
+                scaler.unscale_(optimizer)
+                live_params = [p for g in optimizer.param_groups for p in g["params"]]
+                torch.nn.utils.clip_grad_norm_(live_params, max_norm=2.0)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                scheduler.step()
+                if ema is not None:
+                    ema.update(model)
+
+            running_loss_t = running_loss_t + loss.detach().float()
+
+            if is_tty and (step == 1 or step % log_interval == 0 or step == num_batches):
+                elapsed = time.perf_counter() - t0
+                rate = step / max(elapsed, 1e-6)
+                eta = (num_batches - step) / max(rate, 1e-6)
+                bar = render_bar(step, num_batches, width=20)
+                cur_lr = optimizer.param_groups[0]["lr"]
+                avg_l = float(running_loss_t.item()) / step
+                reg_str = f" reg={float(running_regen_t.item()) / step:.3f}" if regen_head else ""
+                print(
+                    f"\rEpoch {epoch:03d}/{args.epochs:03d} {bar} {rate:.1f}it/s "
+                    f"eta={format_duration(eta)} lr={cur_lr:.2e} loss={avg_l:.4f}{reg_str}\033[K",
+                    end="",
+                    flush=True,
+                )
+
+        train_loss = float(running_loss_t.item()) / num_batches
+
+        # Validation Top-1 & Top-5
+        eval_model = ema.ema if ema is not None else model
+        eval_model.eval()
+        top1_c, top5_c, tot_v, vloss_sum = 0, 0, 0, 0.0
+        k5 = min(5, num_classes)
+        with torch.no_grad():
+            for batch in val_loader:
+                images = batch[0].to(device, non_blocking=pin)
+                targets = batch[1].to(device, non_blocking=pin)
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                    logits = eval_model(images)
+                    vloss = F.cross_entropy(logits.float(), targets)
+                vloss_sum += float(vloss.item()) * images.shape[0]
+                _, topk_pred = logits.topk(k5, dim=1, largest=True, sorted=True)
+                ck = topk_pred.eq(targets.unsqueeze(1))
+                top1_c += int(ck[:, 0].sum().item())
+                top5_c += int(ck.any(dim=1).sum().item())
+                tot_v += int(targets.numel())
+
+        val_top1 = top1_c / max(tot_v, 1)
+        val_top5 = top5_c / max(tot_v, 1)
+        val_loss = vloss_sum / max(tot_v, 1)
+
+        dt = time.perf_counter() - t0
+        done_ep = max(1, epoch - start_epoch + 1)
+        rem_eta = ((time.perf_counter() - t_train_start) / done_ep) * max(0, args.epochs - epoch)
+        prefix = "\r" if is_tty else ""
+        eol = "\033[K" if is_tty else ""
+        print(
+            f"{prefix}Epoch {epoch:03d}/{args.epochs:03d} ({format_duration(dt)}, rem={format_duration(rem_eta)}) | "
+            f"loss={train_loss:.4f} | val_loss={val_loss:.4f} | Top1={val_top1*100:.2f}% | Top5={val_top5*100:.2f}%{eol}",
+            flush=True,
+        )
+
+        # Save checkpoints BEFORE ontogenetic mutation so best_morphopde.pt matches evaluated weights!
+        last_ckpt = {
+            "epoch": epoch,
+            "pde_config": model.config.to_dict(),
+            "num_classes": num_classes,
+            "val_top1": val_top1,
+            "val_top5": val_top5,
+            "model_state_dict": model.state_dict(),
+            "ema_state_dict": eval_model.state_dict(),
+            "backbone_state_dict": eval_model.backbone_state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+        }
+        torch.save(last_ckpt, save_dir / "last_morphopde.pt")
+
+        if val_top1 >= best_top1:
+            best_top1 = val_top1
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "pde_config": model.config.to_dict(),
+                    "num_classes": num_classes,
+                    "val_top1": val_top1,
+                    "val_top5": val_top5,
+                    "model_state_dict": eval_model.state_dict(),
+                    "backbone_state_dict": eval_model.backbone_state_dict(),
+                },
+                save_dir / "best_morphopde.pt",
+            )
+
+        # Online Ontogenetic Self-Evolution milestone (function- & AdamW-preserving!)
+        if plasticity is not None:
+            event = plasticity.maybe_evolve(epoch, model=model, optimizer=optimizer, ema=ema)
+            if event is not None:
+                plasticity.save_history(save_dir / "plasticity_history.json")
+                print(
+                    f"  [Ontogenetic Plasticity @ Ep {epoch:03d} | {event.phase.upper()}] "
+                    f"actions={', '.join(event.actions)} | det_params={event.est_detector_params:,d}/{cfg.max_detector_params:,d} "
+                    f"| {model.config.summary()}",
+                    flush=True,
+                )
+
+    (save_dir / "final_pde_config.json").write_text(model.config.to_json(), encoding="utf-8")
+    print(
+        f"\nMorphoPDENet training complete! Best Val Top-1 = {best_top1*100:.2f}% | "
+        f"Final DNA: {model.config.summary()} | Saved: {save_dir / 'best_morphopde.pt'}",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
