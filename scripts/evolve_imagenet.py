@@ -428,14 +428,21 @@ def main() -> None:
         (out_dir / "best_genome.json").write_text(best.genome.to_json(), encoding="utf-8")
 
     all_entries = list(archive.grid.values())
-    for t_name, limit in tier_budgets.items():
-        in_tier = [e for e in all_entries if e.params <= limit]
+    tier_ranges = {
+        "micro": (0, 500_000),
+        "pico": (500_000, 1_000_000),
+        "nano": (1_000_000, 2_000_000),
+    }
+    for t_name, (lo, hi) in tier_ranges.items():
+        in_tier = [e for e in all_entries if lo < e.params <= hi]
+        if not in_tier:
+            in_tier = [e for e in all_entries if e.params <= hi]
         if in_tier:
             t_best = max(in_tier, key=lambda e: e.accuracy_score)
             p_out = out_dir / f"best_{t_name}.json"
             p_out.write_text(t_best.genome.to_json(), encoding="utf-8")
             print(
-                f"Saved best {t_name.upper():5s} (<= {limit/1e6:.1f}M): {p_out} "
+                f"Saved best {t_name.upper():5s} ({lo/1e6:.1f}M-{hi/1e6:.1f}M): {p_out} "
                 f"| det_params={t_best.params:,d} | proxy Top1={t_best.accuracy_score*100:.2f}% | {t_best.genome.summary()}",
                 flush=True,
             )
