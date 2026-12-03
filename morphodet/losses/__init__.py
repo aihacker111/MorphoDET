@@ -20,6 +20,7 @@ from morphodet.losses.distillation import (
     TimmTeacher,
     build_teacher,
 )
+from morphodet.losses.jepa import MorphoJEPARegenerator
 from morphodet.losses.matcher import HungarianMatcher
 
 __all__ = [
@@ -31,6 +32,7 @@ __all__ = [
     "HungarianMatcher",
     "MorphoDetCriterion",
     "DenseO2MAuxHead",
+    "MorphoJEPARegenerator",
     "BaseFrozenTeacher",
     "DINOv2Teacher",
     "DINOv3Teacher",

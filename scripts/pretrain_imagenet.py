@@ -35,8 +35,10 @@ from morphodet.data.imagenet import (
     soft_target_cross_entropy,
 )
 from morphodet.genome import MorphoGenome
+from morphodet.losses.jepa import MorphoJEPARegenerator
 from morphodet.models.classifier import MorphoClassifier
 from morphodet.models.detector import MorphoDet
+from morphodet.models.growth import grow_from_checkpoint
 from morphodet.utils.ema import ModelEMA
 from morphodet.utils.metrics import count_parameters
 
@@ -104,6 +106,21 @@ def main() -> None:
     parser.add_argument("--offline-logits-dir", type=str, default="", help="Optional TinyViT offline Top-K logits dir")
     parser.add_argument("--distill-alpha", type=float, default=0.5, help="Blend weight for offline Top-K KL loss")
     parser.add_argument("--distill-temp", type=float, default=2.0)
+    # World Model Pillar #2 (Mitosis Growth) & Pillar #3 (Morpho-JEPA Regeneration)
+    parser.add_argument(
+        "--grow-from",
+        type=str,
+        default="",
+        help="Optional smaller checkpoint (.pt) for Weight-Preserving Mitosis Growth (e.g. Micro -> Pico -> Nano)",
+    )
+    parser.add_argument(
+        "--jepa-weight",
+        type=float,
+        default=0.0,
+        help="Morpho-JEPA Latent Visual World Model weight (0 = OFF; 0.15-0.25 recommended, 0 inference cost)",
+    )
+    parser.add_argument("--jepa-mask-ratio", type=float, default=0.40, help="Fraction of 2x2 macro-tiles masked for JEPA regeneration")
+    parser.add_argument("--jepa-subsample", type=float, default=0.50, help="Fraction of batch used for JEPA pass (0.5 keeps overhead ~10%%)")
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--amp-dtype", type=str, choices=["bf16", "fp16"], default="bf16")
     parser.add_argument("--num-workers", type=int, default=12)
@@ -169,6 +186,23 @@ def main() -> None:
         drop_rate=args.drop_rate,
     ).to(device)
 
+    if args.grow_from:
+        exact_n, grown_n, fresh_n, parent_g = grow_from_checkpoint(args.grow_from, model, map_location=device)
+        p_info = f" from ({parent_g.summary()})" if parent_g is not None else ""
+        print(
+            f"Online Mitosis Growth: EXPANDED {args.grow_from}{p_info} -> "
+            f"{exact_n} exact, {grown_n} grown, {fresh_n} fresh tensors",
+            flush=True,
+        )
+
+    jepa_head: MorphoJEPARegenerator | None = None
+    if args.jepa_weight > 0.0:
+        jepa_head = MorphoJEPARegenerator(
+            channels=genome.channels,
+            mask_ratio=args.jepa_mask_ratio,
+            subsample_ratio=args.jepa_subsample,
+        ).to(device)
+
     bb_params = model.backbone_parameter_count()
     det_params, _ = count_parameters(MorphoDet(genome=genome, num_classes=80))
     total_clf_params, _ = count_parameters(model)
@@ -179,13 +213,18 @@ def main() -> None:
         f"Pretraining MorphoClassifier v2 (id={genome.genome_id()}) | backbone={bb_params:,d} "
         f"| det_equiv={det_params:,d} | clf_total={total_clf_params:,d} | img={args.img_size} | bs={bs_str} "
         f"| classes={num_classes} | offline_KD={'ON' if has_offline_kd else 'OFF'} "
+        f"| JEPA={'ON:' + str(args.jepa_weight) if jepa_head is not None else 'OFF'} "
         f"| AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} | {genome.summary()}",
         flush=True,
     )
 
     # Separate weight decay: no decay on norms / biases / 1D params
-    decay_params = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim >= 2]
-    no_decay_params = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim < 2]
+    all_named = list(model.named_parameters()) + (
+        [(f"jepa.{n}", p) for n, p in jepa_head.named_parameters()] if jepa_head is not None else []
+    )
+    decay_params = [p for _, p in all_named if p.requires_grad and p.ndim >= 2]
+    no_decay_params = [p for _, p in all_named if p.requires_grad and p.ndim < 2]
+    all_opt_params = decay_params + no_decay_params
     optimizer = torch.optim.AdamW(
         [
             {"params": decay_params, "weight_decay": args.weight_decay},
@@ -231,7 +270,10 @@ def main() -> None:
     for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.perf_counter()
         model.train()
+        if jepa_head is not None:
+            jepa_head.train()
         running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+        running_jepa_t = torch.zeros((), device=device, dtype=torch.float32)
         log_interval = 20 if num_batches >= 100 else 1
 
         optimizer.zero_grad(set_to_none=True)
@@ -270,12 +312,20 @@ def main() -> None:
                     loss = (1.0 - args.distill_alpha) * loss_ce + args.distill_alpha * loss_kd
                 else:
                     loss = loss_ce
+
+                if jepa_head is not None:
+                    jepa_out = jepa_head(
+                        images, student_model=model, target_model=(ema.ema if ema is not None else model)
+                    )
+                    loss = loss + args.jepa_weight * jepa_out["loss_jepa"]
+                    running_jepa_t = running_jepa_t + jepa_out["loss_jepa"].detach().float()
+
                 loss_to_backward = loss / float(window_size)
 
             scaler.scale(loss_to_backward).backward()
             if (step % grad_accum == 0) or (step == num_batches):
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
+                torch.nn.utils.clip_grad_norm_(all_opt_params, max_norm=2.0)
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -292,9 +342,10 @@ def main() -> None:
                 bar = render_progress_bar(step, num_batches, width=20)
                 cur_lr = optimizer.param_groups[0]["lr"]
                 avg_loss = float(running_loss_t.item()) / step
+                jepa_str = f" jepa={float(running_jepa_t.item()) / step:.3f}" if jepa_head is not None else ""
                 print(
                     f"\rEpoch {epoch:03d}/{args.epochs:03d} {bar} {rate:.1f}it/s "
-                    f"eta={format_duration(eta)} lr={cur_lr:.2e} loss={avg_loss:.4f}\033[K",
+                    f"eta={format_duration(eta)} lr={cur_lr:.2e} loss={avg_loss:.4f}{jepa_str}\033[K",
                     end="",
                     flush=True,
                 )

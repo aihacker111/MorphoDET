@@ -33,6 +33,11 @@ if str(ROOT) not in sys.path:
 from morphodet.data.imagenet import ImageFolderDataset, SyntheticImageNetDataset
 from morphodet.evolution.archive import ArchiveEntry, MAPElitesArchive
 from morphodet.evolution.surrogate import BOPElitesSurrogate
+from morphodet.evolution.world_model import (
+    ArchitecturalWorldModel,
+    EvolutionTrajectory,
+    compute_asymptotic_score,
+)
 from morphodet.genome import TIER_SEARCH_BOUNDS, MorphoGenome
 from morphodet.models.classifier import MorphoClassifier
 from morphodet.models.detector import MorphoDet
@@ -123,6 +128,11 @@ def evaluate_imagenet_genome(
     gid = genome.genome_id()
     t_eval = time.perf_counter()
     running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+    early_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+    late_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+    q_steps = max(1, train_steps // 4)
+    early_cnt = 0
+    late_cnt = 0
     log_every = 10 if train_steps >= 20 else 1
 
     train_iter = iter(train_loader)
@@ -148,7 +158,14 @@ def evaluate_imagenet_genome(
         scaler.update()
         scheduler.step()
 
-        running_loss_t = running_loss_t + loss.detach().float()
+        loss_det = loss.detach().float()
+        running_loss_t = running_loss_t + loss_det
+        if step <= q_steps:
+            early_loss_t = early_loss_t + loss_det
+            early_cnt += 1
+        if step > train_steps - q_steps:
+            late_loss_t = late_loss_t + loss_det
+            late_cnt += 1
         if is_tty and (step == 1 or step % log_every == 0 or step == train_steps):
             dt = time.perf_counter() - t_eval
             rate = step / max(dt, 1e-6)
@@ -187,15 +204,25 @@ def evaluate_imagenet_genome(
 
     top1 = correct / max(total, 1)
     val_loss = val_loss_sum / max(total, 1)
+    loss_early = float(early_loss_t.item()) / max(early_cnt, 1)
+    loss_late = float(late_loss_t.item()) / max(late_cnt, 1)
     latency_ms = measure_latency_ms(model, img_size=img_size, device=device, warmup=2, runs=6)
 
-    # Smooth penalty only if full MorphoDet exceeds target tier param budget
-    over_ratio = max(0.0, (det_params - max_det_params) / float(max(max_det_params, 1)))
-    fitness = top1 - 0.5 * over_ratio
+    # Long-horizon asymptotic score (prevents shallow 200-step sprint bias)
+    fitness = compute_asymptotic_score(
+        val_top1=top1,
+        loss_early=loss_early,
+        loss_late=loss_late,
+        genome=genome,
+        params=det_params,
+        max_params=max_det_params,
+    )
 
     return {
         "accuracy_score": top1,
         "val_loss": val_loss,
+        "loss_early": loss_early,
+        "loss_late": loss_late,
         "params": det_params,
         "gflops": gflops,
         "latency_ms": latency_ms,
@@ -227,6 +254,9 @@ def main() -> None:
     parser.add_argument("--train-steps", type=int, default=200)
     parser.add_argument("--val-batches", type=int, default=25)
     parser.add_argument("--lr", type=float, default=3e-3)
+    parser.add_argument("--no-world-model", action="store_true", help="Disable Architectural World Model imagination rollouts (ablation)")
+    parser.add_argument("--imagination-horizon", type=int, default=3, help="Multi-step mutation rollout horizon in World Model")
+    parser.add_argument("--imagination-beams", type=int, default=6, help="Beam width for World Model imagination")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--output-dir", type=str, default="outputs/evolve_imagenet")
@@ -286,6 +316,8 @@ def main() -> None:
     latency_bins = (3.0, 6.0, 12.0, 25.0, 50.0)
     archive = MAPElitesArchive(param_bins=param_bins, latency_bins_ms=latency_bins)
     surrogate = BOPElitesSurrogate(ucb_beta=1.5)
+    use_wm = not args.no_world_model
+    world_model = ArchitecturalWorldModel(seed=args.seed) if use_wm else None
     obs_genomes: List[MorphoGenome] = []
     obs_fitnesses: List[float] = []
 
@@ -295,7 +327,8 @@ def main() -> None:
 
     print(
         f"Evolving MorphoCell v2 Bio-DNA on {args.dataset} (classes={num_classes}, img={args.img_size}) "
-        f"| tier={args.tier} (max_det_params={max_det_params:,d}) | device={device}",
+        f"| tier={args.tier} (max_det_params={max_det_params:,d}) "
+        f"| WorldModel={'ON(h=' + str(args.imagination_horizon) + ')' if use_wm else 'OFF'} | device={device}",
         flush=True,
     )
 
@@ -344,6 +377,19 @@ def main() -> None:
         )
         obs_genomes.append(g)
         obs_fitnesses.append(float(res["fitness"]))
+        if world_model is not None:
+            world_model.observe(
+                EvolutionTrajectory(
+                    genome=g,
+                    parent_genome=None,
+                    params=int(res["params"]),
+                    gflops=float(res["gflops"]),
+                    loss_early=float(res["loss_early"]),
+                    loss_late=float(res["loss_late"]),
+                    val_top1=float(res["accuracy_score"]),
+                    asymptotic_score=float(res["fitness"]),
+                )
+            )
         mark = "★" if added else "·"
         print(
             f"{prefix}  {mark} [{eval_done:03d}/{total_planned_evals:03d} rem={format_duration(rem_sec)}] {gid} "
@@ -353,41 +399,80 @@ def main() -> None:
         )
     archive.save(archive_path)
 
-    # Generations 1..G: BOP-Elites Surrogate + Zero-Cost filtered evolution
+    # Generations 1..G: Architectural World Model Imagination Rollouts + BOP-Elites Surrogate
     for gen in range(1, args.generations + 1):
         surrogate.fit(obs_genomes, obs_fitnesses)
-        pool_size = max(args.children, args.children * args.pool_mult)
-        candidates: List[MorphoGenome] = []
-        attempts = 0
-        while len(candidates) < pool_size and attempts < pool_size * 8:
-            attempts += 1
-            t_choice = rng.choice(tiers_to_seed) if args.tier == "all" else args.tier
-            if rng.random() < 0.70 and len(archive.grid) > 0:
-                parent = archive.sample_parent(rng)
-                child = parent.mutate(mutation_rate=0.30, rng=rng, tier=t_choice if args.tier != "all" else None)
-            elif len(archive.grid) >= 2:
-                pa = archive.sample_parent(rng)
-                pb = archive.sample_parent(rng)
-                child = MorphoGenome.crossover(pa, pb, rng=rng).mutate(mutation_rate=0.20, rng=rng)
-            else:
-                child = MorphoGenome.random(rng, tier=t_choice, v2_dna=True)
-            if child.genome_id() not in seen_ids:
-                candidates.append(child)
+        if world_model is not None:
+            world_model.fit(epochs=50)
 
-        # Rank candidate pool via Bayesian Surrogate UCB + Zero-Cost filter
-        scored: List[Tuple[float, MorphoGenome]] = []
-        for c in candidates:
-            _, det_p, _ = compute_classifier_zero_cost(c, num_classes, args.img_size, device)
-            if det_p > int(max_det_params * 1.15):
-                continue
-            _, _, ucb = surrogate.predict(c)
-            scored.append((ucb, c))
-        scored.sort(key=lambda item: item[0], reverse=True)
-        selected = [c for _, c in scored[: args.children]]
+        selected_with_parent: List[Tuple[MorphoGenome, Optional[MorphoGenome]]] = []
+        pool_count = 0
+
+        if world_model is not None and world_model.is_fitted and len(archive.grid) > 0:
+            # Dream multi-step mutation trajectories starting from top Pareto elites
+            elites = sorted(archive.grid.values(), key=lambda e: e.fitness, reverse=True)
+            seeds = [(e.genome, e.params, e.gflops) for e in elites[: args.imagination_beams]]
+            imagined = world_model.imagine_rollouts(
+                seeds=seeds,
+                seen_ids=seen_ids,
+                rng=rng,
+                horizon=args.imagination_horizon,
+                beam_width=args.imagination_beams,
+                branch_factor=max(4, args.pool_mult),
+                tier=args.tier if args.tier != "all" else None,
+            )
+            pool_count = len(imagined)
+            for cand_g, root_p, _ in imagined:
+                if len(selected_with_parent) >= args.children:
+                    break
+                _, det_p, _ = compute_classifier_zero_cost(cand_g, num_classes, args.img_size, device)
+                if det_p > int(max_det_params * 1.15):
+                    continue
+                selected_with_parent.append((cand_g, root_p))
+
+        # Top up with standard BOP-Elites mutation/crossover if needed (or when --no-world-model)
+        if len(selected_with_parent) < args.children:
+            pool_size = max(args.children, args.children * args.pool_mult)
+            candidates: List[Tuple[MorphoGenome, Optional[MorphoGenome]]] = []
+            attempts = 0
+            local_seen = set(seen_ids) | {g.genome_id() for g, _ in selected_with_parent}
+            while len(candidates) < pool_size and attempts < pool_size * 8:
+                attempts += 1
+                t_choice = rng.choice(tiers_to_seed) if args.tier == "all" else args.tier
+                parent_ref: Optional[MorphoGenome] = None
+                if rng.random() < 0.70 and len(archive.grid) > 0:
+                    parent_ref = archive.sample_parent(rng)
+                    child = parent_ref.mutate(mutation_rate=0.30, rng=rng, tier=t_choice if args.tier != "all" else None)
+                elif len(archive.grid) >= 2:
+                    pa = archive.sample_parent(rng)
+                    pb = archive.sample_parent(rng)
+                    parent_ref = pa
+                    child = MorphoGenome.crossover(pa, pb, rng=rng).mutate(mutation_rate=0.20, rng=rng)
+                else:
+                    child = MorphoGenome.random(rng, tier=t_choice, v2_dna=True)
+                if child.genome_id() not in local_seen:
+                    local_seen.add(child.genome_id())
+                    candidates.append((child, parent_ref))
+
+            pool_count += len(candidates)
+            scored: List[Tuple[float, MorphoGenome, Optional[MorphoGenome]]] = []
+            for c, p_ref in candidates:
+                _, det_p, _ = compute_classifier_zero_cost(c, num_classes, args.img_size, device)
+                if det_p > int(max_det_params * 1.15):
+                    continue
+                _, _, ucb = surrogate.predict(c)
+                scored.append((ucb, c, p_ref))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            need = args.children - len(selected_with_parent)
+            selected_with_parent.extend([(c, p_ref) for _, c, p_ref in scored[:need]])
 
         gen_bar = render_progress_bar(gen, args.generations, width=16)
-        print(f"\n[Gen {gen:02d}/{args.generations:02d}] {gen_bar} Evaluating top {len(selected)}/{len(candidates)} BOP-Elites offspring...", flush=True)
-        for child in selected:
+        mode_tag = "WorldModel-Dream" if (world_model is not None and world_model.is_fitted) else "BOP-Elites"
+        print(
+            f"\n[Gen {gen:02d}/{args.generations:02d}] {gen_bar} Evaluating top {len(selected_with_parent)}/{pool_count} {mode_tag} offspring...",
+            flush=True,
+        )
+        for child, parent_ref in selected_with_parent:
             gid = child.genome_id()
             if gid in seen_ids:
                 continue
@@ -412,6 +497,19 @@ def main() -> None:
             )
             obs_genomes.append(child)
             obs_fitnesses.append(float(res["fitness"]))
+            if world_model is not None:
+                world_model.observe(
+                    EvolutionTrajectory(
+                        genome=child,
+                        parent_genome=parent_ref,
+                        params=int(res["params"]),
+                        gflops=float(res["gflops"]),
+                        loss_early=float(res["loss_early"]),
+                        loss_late=float(res["loss_late"]),
+                        val_top1=float(res["accuracy_score"]),
+                        asymptotic_score=float(res["fitness"]),
+                    )
+                )
             mark = "★" if added else "·"
             print(
                 f"{prefix}  {mark} [{eval_done:03d}/{total_planned_evals:03d} rem={format_duration(rem_sec)}] {gid} "

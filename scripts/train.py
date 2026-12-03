@@ -32,10 +32,12 @@ from morphodet.losses import (
     DenseO2MAuxHead,
     FrozenTeacherDistiller,
     MorphoDetCriterion,
+    MorphoJEPARegenerator,
     build_teacher,
 )
 from morphodet.losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from morphodet.models.detector import MorphoDet
+from morphodet.models.growth import grow_from_checkpoint
 from morphodet.utils.coco_eval import COCOEvaluator
 from morphodet.utils.config import load_config
 from morphodet.utils.ema import ModelEMA
@@ -92,6 +94,12 @@ def main() -> None:
         type=str,
         default="",
         help="Optional ImageNet-1K pretrained checkpoint (.pt) from scripts/pretrain_imagenet.py",
+    )
+    parser.add_argument(
+        "--grow-from",
+        type=str,
+        default="",
+        help="Optional smaller MorphoDet checkpoint (.pt) for Weight-Preserving Mitosis Growth",
     )
     parser.add_argument(
         "--backbone-lr-mult",
@@ -154,6 +162,14 @@ def main() -> None:
     parser.add_argument("--o2m-weight", type=float, default=0.0, help="Dense O2M loss weight (0 = use config)")
     parser.add_argument("--no-ema", action="store_true", help="Disable Model EMA")
     parser.add_argument("--ema-decay", type=float, default=0.0, help="Target EMA decay (0 = use config)")
+    parser.add_argument(
+        "--jepa-weight",
+        type=float,
+        default=0.0,
+        help="Morpho-JEPA Latent Visual World Model weight during COCO training (0 = OFF; 0.1-0.2 recommended)",
+    )
+    parser.add_argument("--jepa-mask-ratio", type=float, default=0.40)
+    parser.add_argument("--jepa-subsample", type=float, default=0.50)
     parser.add_argument(
         "--teacher",
         type=str,
@@ -287,7 +303,13 @@ def main() -> None:
         genome = MorphoGenome.from_dict(model_cfg.get("genome", {}))
 
     model = MorphoDet(genome=genome, num_classes=num_classes).to(device)
-    if args.pretrained_backbone:
+    if args.grow_from:
+        exact_n, grown_n, fresh_n, parent_g = grow_from_checkpoint(args.grow_from, model, map_location=device)
+        print(
+            f"Online Mitosis Growth: EXPANDED {args.grow_from} -> {exact_n} exact, {grown_n} grown, {fresh_n} fresh tensors",
+            flush=True,
+        )
+    elif args.pretrained_backbone:
         loaded_keys, skipped_keys = model.load_pretrained_backbone(args.pretrained_backbone, map_location=device)
         in_top1 = pretrained_ckpt_meta.get("val_top1", -1.0) if isinstance(pretrained_ckpt_meta, dict) else -1.0
         top1_str = f", ImageNet Top1={in_top1*100:.2f}%" if in_top1 >= 0.0 else ""
@@ -297,13 +319,21 @@ def main() -> None:
             flush=True,
         )
 
+    jepa_head: Optional[MorphoJEPARegenerator] = None
+    if args.jepa_weight > 0.0:
+        jepa_head = MorphoJEPARegenerator(
+            channels=genome.channels,
+            mask_ratio=args.jepa_mask_ratio,
+            subsample_ratio=args.jepa_subsample,
+        ).to(device)
+
     total_params, _ = count_parameters(model)
     bs_str = f"{batch_size}x{grad_accum}={eff_batch_size}" if grad_accum > 1 else f"{batch_size}"
     print(
         f"Training MorphoDet v2 (id={genome.genome_id()}) | params={total_params:,d} "
         f"| img={img_size} | bs={bs_str} | classes={num_classes} | aug={aug_preset} (warmup={warmup_epochs}, close={close_mosaic_epochs}) "
-        f"| CDN={'ON' if use_cdn else 'OFF'} | O2M={'ON' if use_o2m else 'OFF'} | EMA={'ON' if use_ema else 'OFF'} "
-        f"| AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} | device={device} | {genome.summary()}",
+        f"| CDN={'ON' if use_cdn else 'OFF'} | O2M={'ON' if use_o2m else 'OFF'} | JEPA={'ON:' + str(args.jepa_weight) if jepa_head is not None else 'OFF'} "
+        f"| EMA={'ON' if use_ema else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} | device={device} | {genome.summary()}",
         flush=True,
     )
 
@@ -326,6 +356,9 @@ def main() -> None:
     if use_o2m:
         o2m_head = DenseO2MAuxHead(in_channels=genome.channels, num_classes=num_classes).to(device)
         extra_head_params += list(o2m_head.parameters())
+
+    if jepa_head is not None:
+        extra_head_params += list(jepa_head.parameters())
 
     distiller: Optional[FrozenTeacherDistiller] = None
     teacher_spec = args.teacher.strip() or ("synthetic" if args.distill else "")
@@ -404,9 +437,12 @@ def main() -> None:
         model.train()
         if o2m_head is not None:
             o2m_head.train()
+        if jepa_head is not None:
+            jepa_head.train()
         running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
         running_vit_t = torch.zeros((), device=device, dtype=torch.float32)
         running_o2m_t = torch.zeros((), device=device, dtype=torch.float32)
+        running_jepa_t = torch.zeros((), device=device, dtype=torch.float32)
         log_interval = 10 if num_batches >= 50 else 1
 
         optimizer.zero_grad(set_to_none=True)
@@ -437,6 +473,13 @@ def main() -> None:
                 if distiller is not None:
                     loss = loss + distiller(images, outputs)["loss_distill"]
 
+                if jepa_head is not None:
+                    jepa_out = jepa_head(
+                        images, student_model=model, target_model=(ema.ema if ema is not None else model)
+                    )
+                    loss = loss + args.jepa_weight * jepa_out["loss_jepa"]
+                    running_jepa_t = running_jepa_t + jepa_out["loss_jepa"].detach().float()
+
                 loss_to_backward = loss / float(window_size)
 
             scaler.scale(loss_to_backward).backward()
@@ -463,10 +506,11 @@ def main() -> None:
                 avg_loss = float(running_loss_t.item()) / step
                 avg_vit = float(running_vit_t.item()) / step
                 avg_o2m = float(running_o2m_t.item()) / step
+                jepa_str = f" jepa={float(running_jepa_t.item()) / step:.3f}" if jepa_head is not None else ""
                 print(
                     f"\rEpoch {epoch:03d}/{epochs:03d} [{stage:8s}] {bar} "
                     f"{steps_per_sec:.1f}it/s eta={format_duration(eta_sec)} "
-                    f"lr={cur_lr:.2e} loss={avg_loss:.3f} vit={avg_vit:.3f} o2m={avg_o2m:.3f}\033[K",
+                    f"lr={cur_lr:.2e} loss={avg_loss:.3f} vit={avg_vit:.3f} o2m={avg_o2m:.3f}{jepa_str}\033[K",
                     end="",
                     flush=True,
                 )
