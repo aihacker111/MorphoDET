@@ -170,7 +170,7 @@ def main() -> None:
 
     nw = args.num_workers if device.type == "cuda" else 0
     pin = device.type == "cuda"
-    loader_kw = {"persistent_workers": True, "prefetch_factor": 4} if nw > 0 else {}
+    loader_kw = {"persistent_workers": True, "prefetch_factor": 2} if nw > 0 else {}
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=True, num_workers=nw, pin_memory=pin, drop_last=True, **loader_kw
     )
@@ -280,6 +280,13 @@ def main() -> None:
         tel_start_step = max(1, num_batches - 20)
 
         optimizer.zero_grad(set_to_none=True)
+        if is_tty:
+            print(
+                f"\rEpoch {epoch:03d}/{args.epochs:03d} | loading first batch"
+                f"{' & warming up cuDNN' if epoch == start_epoch else ''}...\033[K",
+                end="",
+                flush=True,
+            )
         for step, batch in enumerate(train_loader, start=1):
             images = batch[0].to(device, non_blocking=pin)
             targets = batch[1].to(device, non_blocking=pin)
@@ -356,6 +363,16 @@ def main() -> None:
                     end="",
                     flush=True,
                 )
+            elif (not is_tty) and (step == 1 or step % max(100, log_interval * 5) == 0 or step == num_batches):
+                elapsed = time.perf_counter() - t0
+                rate = step / max(elapsed, 1e-6)
+                eta = (num_batches - step) / max(rate, 1e-6)
+                avg_l = float(running_loss_t.item()) / step
+                print(
+                    f"Epoch {epoch:03d}/{args.epochs:03d} [{step}/{num_batches}] {rate:.1f}it/s "
+                    f"eta={format_duration(eta)} loss={avg_l:.4f}",
+                    flush=True,
+                )
 
         train_loss = float(running_loss_t.item()) / num_batches
 
@@ -364,8 +381,10 @@ def main() -> None:
         eval_model.eval()
         top1_c, top5_c, tot_v, vloss_sum = 0, 0, 0, 0.0
         k5 = min(5, num_classes)
+        num_val_batches = max(1, len(val_loader))
+        val_log_interval = 10 if num_val_batches >= 50 else 1
         with torch.no_grad():
-            for batch in val_loader:
+            for vstep, batch in enumerate(val_loader, start=1):
                 images = batch[0].to(device, non_blocking=pin)
                 targets = batch[1].to(device, non_blocking=pin)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
@@ -377,6 +396,13 @@ def main() -> None:
                 top1_c += int(ck[:, 0].sum().item())
                 top5_c += int(ck.any(dim=1).sum().item())
                 tot_v += int(targets.numel())
+                if is_tty and (vstep == 1 or vstep % val_log_interval == 0 or vstep == num_val_batches):
+                    vbar = render_bar(vstep, num_val_batches, width=16)
+                    print(
+                        f"\rEpoch {epoch:03d}/{args.epochs:03d} Val {vbar} Top1={100.0 * top1_c / max(tot_v, 1):.2f}%\033[K",
+                        end="",
+                        flush=True,
+                    )
 
         val_top1 = top1_c / max(tot_v, 1)
         val_top5 = top5_c / max(tot_v, 1)

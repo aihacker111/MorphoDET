@@ -150,7 +150,7 @@ class ImageFolderDataset(Dataset):
                     self.classes = list(cached["classes"])
                     self.class_to_idx = {name: i for i, name in enumerate(self.classes)}
                     self.num_classes = len(self.classes)
-                    self.samples = [(Path(p), int(c)) for p, c in cached["samples"]]
+                    self.samples = [(str(p), int(c)) for p, c in cached["samples"]]
                     loaded_from_cache = len(self.samples) > 0
                 except Exception:
                     loaded_from_cache = False
@@ -191,7 +191,7 @@ class ImageFolderDataset(Dataset):
                 self.classes.append(dir_name)
                 self.class_to_idx[dir_name] = cls_idx
                 for fp in files:
-                    self.samples.append((Path(fp), cls_idx))
+                    self.samples.append((fp, cls_idx))
 
             self.num_classes = len(self.classes)
             if not self.samples:
@@ -214,7 +214,7 @@ class ImageFolderDataset(Dataset):
         # Optional compressed JPEG byte cache in RAM (eliminates HDD seek latency during evolution)
         self._ram_bytes: Optional[List[bytes]] = None
         if self.cache_in_ram:
-            self._ram_bytes = [p.read_bytes() for p, _ in self.samples]
+            self._ram_bytes = [Path(p).read_bytes() for p, _ in self.samples]
 
         # Optional memory-mapped Fast Offline Top-K teacher logits (TinyViT recipe)
         self.topk_indices: Optional[np.ndarray] = None
