@@ -59,6 +59,17 @@ def render_progress_bar(current: int, total: int, width: int = 22) -> str:
     return "[" + "█" * filled + "░" * (width - filled) + f"] {current:02d}/{total:02d}"
 
 
+def format_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m > 0:
+        return f"{m:02d}m{s:02d}s"
+    return f"{s:02d}s"
+
+
 def build_lr_lambda(warmup_steps: int, total_steps: int, min_lr_ratio: float = 0.01):
     def _lr_scale(step: int) -> float:
         if warmup_steps > 0 and step < warmup_steps:
@@ -323,6 +334,7 @@ def main() -> None:
     save_dir.mkdir(parents=True, exist_ok=True)
     is_tty = sys.stdout.isatty()
     need_traj = (o2m_head is not None) or (distiller is not None)
+    t_train_start = time.perf_counter()
 
     for epoch in range(start_epoch, epochs + 1):
         # DEIM 3-Stage Augmentation Schedule: Warmup -> Dense O2O -> Clean Fine-Tune
@@ -391,11 +403,15 @@ def main() -> None:
             running_vit += float(losses["loss_vitality"].item())
 
             if is_tty:
+                elapsed = time.perf_counter() - t0
+                steps_per_sec = step / max(elapsed, 1e-6)
+                eta_sec = (num_batches - step) / max(steps_per_sec, 1e-6)
                 bar = render_progress_bar(step, num_batches, width=20)
                 cur_lr = optimizer.param_groups[0]["lr"]
                 print(
                     f"\rEpoch {epoch:03d}/{epochs:03d} [{stage:8s}] {bar} "
-                    f"lr={cur_lr:.2e} loss={running_loss/step:.3f} vit={running_vit/step:.3f} o2m={running_o2m/step:.3f}",
+                    f"{steps_per_sec:.1f}it/s eta={format_duration(eta_sec)} "
+                    f"lr={cur_lr:.2e} loss={running_loss/step:.3f} vit={running_vit/step:.3f} o2m={running_o2m/step:.3f}\033[K",
                     end="",
                     flush=True,
                 )
@@ -420,8 +436,10 @@ def main() -> None:
             val_loss_sum = 0.0
             matched_50 = 0
             total_gt = 0
+            t_val = time.perf_counter()
+            num_val_batches = max(len(val_loader), 1)
             with torch.no_grad():
-                for images, targets in val_loader:
+                for vstep, (images, targets) in enumerate(val_loader, start=1):
                     images = images.to(device, non_blocking=pin_memory)
                     targets_dev = [{k: v.to(device, non_blocking=pin_memory) for k, v in t.items()} for t in targets]
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
@@ -439,27 +457,42 @@ def main() -> None:
                             matched_50 += int((ious.max(dim=1)[0] >= 0.5).sum().item())
                             total_gt += int(tgt["boxes"].shape[0])
 
-            val_loss = val_loss_sum / max(len(val_loader), 1)
+                    if is_tty:
+                        v_elapsed = time.perf_counter() - t_val
+                        v_rate = vstep / max(v_elapsed, 1e-6)
+                        v_eta = (num_val_batches - vstep) / max(v_rate, 1e-6)
+                        vbar = render_progress_bar(vstep, num_val_batches, width=20)
+                        print(
+                            f"\rEpoch {epoch:03d}/{epochs:03d} [val     ] {vbar} "
+                            f"{v_rate:.1f}it/s eta={format_duration(v_eta)}\033[K",
+                            end="",
+                            flush=True,
+                        )
+
+            val_loss = val_loss_sum / num_val_batches
             coco_stats, coco_table = coco_evaluator.summarize()
             ap_5095 = max(0.0, float(coco_stats.get("AP", 0.0)))
             map50 = max(0.0, float(coco_stats.get("AP50", 0.0)))
             recall50 = matched_50 / max(total_gt, 1)
 
         dt = time.perf_counter() - t0
+        done_epochs = max(1, epoch - start_epoch + 1)
+        rem_eta = ((time.perf_counter() - t_train_start) / done_epochs) * max(0, epochs - epoch)
         ep_bar = render_progress_bar(epoch, epochs, width=20)
         prefix = "\r" if is_tty else ""
+        eol = "\033[K" if is_tty else ""
         if should_eval:
             print(
-                f"{prefix}Epoch {epoch:03d}/{epochs:03d} [{stage:8s}] {ep_bar} ({dt:.1f}s) | "
+                f"{prefix}Epoch {epoch:03d}/{epochs:03d} [{stage:8s}] {ep_bar} ({format_duration(dt)}, rem={format_duration(rem_eta)}) | "
                 f"loss={train_loss:.3f} (vit={train_vit:.3f}, o2m={train_o2m:.3f}) | "
-                f"val_loss={val_loss:.3f} | AP={ap_5095:.4f} | AP50={map50:.4f} | R@50={recall50:.3f}",
+                f"val_loss={val_loss:.3f} | AP={ap_5095:.4f} | AP50={map50:.4f} | R@50={recall50:.3f}{eol}",
                 flush=True,
             )
             print(coco_table, flush=True)
         else:
             print(
-                f"{prefix}Epoch {epoch:03d}/{epochs:03d} [{stage:8s}] {ep_bar} ({dt:.1f}s) | "
-                f"loss={train_loss:.3f} (vit={train_vit:.3f}, o2m={train_o2m:.3f})",
+                f"{prefix}Epoch {epoch:03d}/{epochs:03d} [{stage:8s}] {ep_bar} ({format_duration(dt)}, rem={format_duration(rem_eta)}) | "
+                f"loss={train_loss:.3f} (vit={train_vit:.3f}, o2m={train_o2m:.3f}){eol}",
                 flush=True,
             )
 
