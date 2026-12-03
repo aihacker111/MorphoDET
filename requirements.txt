@@ -1,10 +1,11 @@
 torch>=2.1.0
 numpy>=1.24.0
-pyyaml>=6.0
 scipy>=1.10.0
-# Optional for COCO / visualization / export:
-# torchvision>=0.16.0
+# Optional for ImageNet / COCO / Teacher Logits / Visualization / Export:
 # Pillow>=10.0.0
+# pycocotools>=2.0.7
+# timm>=1.0.0
+# tqdm>=4.66.0
 # matplotlib>=3.7.0
 # onnx>=1.15.0
 # onnxruntime>=1.17.0

@@ -1,4 +1,4 @@
-"""Loss functions, Hungarian matcher, box utilities, and pretrained teacher distillation."""
+"""Detection loss functions, Hungarian matcher, box utilities, and O2M auxiliary supervision."""
 
 from morphodet.losses.aux_o2m import DenseO2MAuxHead
 from morphodet.losses.box_ops import (
@@ -9,18 +9,6 @@ from morphodet.losses.box_ops import (
     generalized_box_iou,
 )
 from morphodet.losses.criterion import MorphoDetCriterion
-from morphodet.losses.distillation import (
-    BaseFrozenTeacher,
-    DINOv2Teacher,
-    DINOv3Teacher,
-    FrozenTeacherDistiller,
-    HuggingFaceTeacher,
-    PretrainedBackboneTeacher,
-    SyntheticTeacher,
-    TimmTeacher,
-    build_teacher,
-)
-from morphodet.losses.jepa import MorphoJEPARegenerator
 from morphodet.losses.matcher import HungarianMatcher
 
 __all__ = [
@@ -32,14 +20,4 @@ __all__ = [
     "HungarianMatcher",
     "MorphoDetCriterion",
     "DenseO2MAuxHead",
-    "MorphoJEPARegenerator",
-    "BaseFrozenTeacher",
-    "DINOv2Teacher",
-    "DINOv3Teacher",
-    "HuggingFaceTeacher",
-    "TimmTeacher",
-    "FrozenTeacherDistiller",
-    "PretrainedBackboneTeacher",
-    "SyntheticTeacher",
-    "build_teacher",
 ]

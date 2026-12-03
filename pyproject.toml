@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "morphodet"
-version = "1.0.0"
-description = "MorphoDet: Ultra-Tiny Sparse Morphogenetic & Evolutionary Object Detection for Edge AI"
+version = "2.0.0"
+description = "MorphoPDE: First-Principles ALife x Physics x Math Self-Evolving Vision & Ultra-Tiny Object Detection"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -16,16 +16,15 @@ keywords = [
     "computer-vision",
     "object-detection",
     "artificial-life",
-    "neural-cellular-automata",
-    "evolutionary-ai",
-    "map-elites",
+    "morphogenesis",
+    "reaction-diffusion-pde",
+    "ontogenetic-plasticity",
     "edge-ai",
     "tinyml",
 ]
 dependencies = [
     "torch>=2.1.0",
     "numpy>=1.24.0",
-    "pyyaml>=6.0",
     "scipy>=1.10.0",
 ]
 

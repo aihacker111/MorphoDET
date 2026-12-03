@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export static-shape MorphoDet to ONNX for Edge / NPU / TensorRT / CoreML deployment."""
+"""Export static-shape MorphoPDEDetector to ONNX for Edge / NPU / TensorRT / CoreML deployment."""
 
 from __future__ import annotations
 
@@ -15,43 +15,49 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from morphodet.models.detector import MorphoDet
-from morphodet.utils.config import load_config
+from morphodet.pde import MorphoPDEConfig, MorphoPDEDetector
 
 
-class MorphoDetExportWrapper(nn.Module):
+class MorphoPDEExportWrapper(nn.Module):
     """Thin tensor-only wrapper returning ``(pred_logits, pred_boxes, vitality_logits)``."""
 
-    def __init__(self, model: MorphoDet) -> None:
+    def __init__(self, model: MorphoPDEDetector) -> None:
         super().__init__()
         self.model = model
 
     def forward(self, images: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        out = self.model(images, return_trajectory=False)
+        out = self.model(images, return_trajectory=False, use_cdn=False)
         return out["pred_logits"], out["pred_boxes"], out["vitality_logits"]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export MorphoDet to static-shape ONNX.")
-    parser.add_argument("--config", type=str, default=str(ROOT / "configs" / "morphodet_tiny.yaml"))
-    parser.add_argument("--checkpoint", type=str, default="", help="Optional trained .pt checkpoint")
-    parser.add_argument("--img-size", type=int, default=0, help="Override config img_size if > 0")
+    parser = argparse.ArgumentParser(description="Export MorphoPDEDetector to static-shape ONNX.")
+    parser.add_argument("--tier", type=str, choices=["micro", "pico", "nano"], default="micro")
+    parser.add_argument("--config-json", type=str, default="", help="Optional MorphoPDEConfig JSON")
+    parser.add_argument("--checkpoint", type=str, default="", help="Optional trained/evolved .pt checkpoint")
+    parser.add_argument("--num-classes", type=int, default=80)
+    parser.add_argument("--img-size", type=int, default=640)
     parser.add_argument("--opset", type=int, default=17)
-    parser.add_argument("--output", type=str, default=str(ROOT / "outputs" / "morphodet_tiny.onnx"))
+    parser.add_argument("--output", type=str, default=str(ROOT / "outputs" / "morphopde_micro.onnx"))
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
-    model_cfg = cfg.get("model", cfg)
-    img_size = args.img_size if args.img_size > 0 else int(model_cfg.get("img_size", 640))
-
-    model = MorphoDet.from_config(model_cfg)
+    ckpt = None
     if args.checkpoint:
-        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-        model.load_state_dict(ckpt["model_state_dict"])
+        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        cfg = MorphoPDEConfig.from_dict(ckpt["config"]) if "config" in ckpt else MorphoPDEConfig.preset(args.tier)
+    elif args.config_json:
+        cfg = MorphoPDEConfig.from_json(args.config_json)
+    else:
+        cfg = MorphoPDEConfig.preset(args.tier)
+
+    model = MorphoPDEDetector(config=cfg, num_classes=args.num_classes)
+    if ckpt is not None:
+        sd = ckpt.get("ema_state_dict") or ckpt.get("model_state_dict") or ckpt
+        model.load_state_dict(sd, strict=True)
     model.eval()
 
-    wrapper = MorphoDetExportWrapper(model)
-    dummy = torch.randn(1, 3, img_size, img_size)
+    wrapper = MorphoPDEExportWrapper(model)
+    dummy = torch.randn(1, 3, args.img_size, args.img_size)
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -65,7 +71,7 @@ def main() -> None:
         do_constant_folding=True,
     )
     size_mb = out_path.stat().st_size / (1024.0 * 1024.0)
-    print(f"Exported ONNX model to {out_path} ({size_mb:.3f} MB FP32, opset={args.opset})")
+    print(f"Exported MorphoPDE ONNX model to {out_path} ({size_mb:.3f} MB FP32, opset={args.opset})")
 
 
 if __name__ == "__main__":

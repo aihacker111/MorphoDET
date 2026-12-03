@@ -4,7 +4,7 @@
 Runs a strong frozen ``timm`` classifier teacher ONCE over ``train/`` and saves
 ``topk_indices.npy`` (int16, [N, K]) + ``topk_values.npy`` (float16, [N, K]) to disk
 (~512MB for 1.28M images at K=100). Subsequent 150-300 epoch pretraining of Micro/Pico/Nano
-MorphoClassifier models gains **+3% to +5% Top-1 with 0% extra GPU teacher compute**.
+MorphoPDENet models gains **+3% to +5% Top-1 with 0% extra GPU teacher compute**.
 """
 
 from __future__ import annotations
