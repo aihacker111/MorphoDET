@@ -99,7 +99,9 @@ class _MorphoPDEFieldBase(nn.Module):
         )
 
         # Broadcast mean-field coarse hormone to refined fine cells
-        coarse_hormone = self.pde.compute_global_hormone(u_16)
+        coarse_hormone = self.pde.compute_global_hormone(
+            u_16, step_idx=max(0, cfg.coarse_steps + cfg.macro_steps - 1)
+        )
         b, k, c, ph, pw = amr_out.fine_patches.shape
         patch_hormone = coarse_hormone.unsqueeze(1).expand(b, k, c, 1, 1).reshape(b * k, c, 1, 1)
 
@@ -224,7 +226,7 @@ class MorphoPDENet(_MorphoPDEFieldBase):
         super().__init__(cfg)
         self.num_classes = num_classes
         self.head_neck = nn.Sequential(
-            nn.Linear(cfg.channels * 2, neck_dim, bias=False),
+            nn.Linear(cfg.channels * 3, neck_dim, bias=False),
             nn.BatchNorm1d(neck_dim),
             nn.SiLU(inplace=True),
         )
@@ -256,10 +258,17 @@ class MorphoPDENet(_MorphoPDEFieldBase):
         solved = self.solve_field(
             images, collect_telemetry=collect_telemetry, extra_fine_steps=extra_fine_steps
         )
-        # Spatial field integral over both macro & foveated manifolds
+        # Multi-scale spatial integrals + Vitality-Weighted Foveated Integral (0 extra backbone params!)
+        # Directly supervises amr.vitality_head to lock onto foreground objects even during ImageNet pretraining.
         macro_int = solved["macro_field"].mean(dim=(-2, -1))
-        fovea_int = solved["foveated_field"].mean(dim=(-2, -1))
-        feat = self.head_neck(torch.cat([macro_int, fovea_int], dim=1))
+        coarse_int = solved["coarse_field"].mean(dim=(-2, -1))
+        fov = solved["foveated_field"]
+        vit_16 = torch.sigmoid(solved["amr_out"].vitality_logits.float())
+        vit_8 = F.interpolate(vit_16, size=fov.shape[-2:], mode="bilinear", align_corners=False)
+        w_vit = (vit_8 + 0.05).to(dtype=fov.dtype)
+        fovea_int = (fov * w_vit).sum(dim=(-2, -1)) / w_vit.sum(dim=(-2, -1)).clamp(min=1e-4)
+
+        feat = self.head_neck(torch.cat([macro_int, coarse_int, fovea_int], dim=1))
         logits = self.head_fc(self.head_drop(feat))
         if collect_telemetry:
             return logits, solved["telemetry"]

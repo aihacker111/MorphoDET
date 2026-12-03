@@ -120,8 +120,9 @@ class ImageFolderDataset(Dataset):
         is_train: bool = True,
         subset_classes: int = 0,
         max_samples_per_class: int = 0,
-        color_jitter: float = 0.3,
-        random_erase_prob: float = 0.20,
+        color_jitter: float = 0.2,
+        random_erase_prob: float = 0.05,
+        crop_min_scale: float = 0.20,
         offline_logits_dir: Optional[str | Path] = None,
         cache_in_ram: bool = False,
         use_index_cache: bool = True,
@@ -132,6 +133,7 @@ class ImageFolderDataset(Dataset):
         self.is_train = is_train
         self.color_jitter = color_jitter
         self.random_erase_prob = random_erase_prob
+        self.crop_min_scale = float(crop_min_scale)
         self.cache_in_ram = cache_in_ram
 
         if not self.root.is_dir():
@@ -243,6 +245,13 @@ class ImageFolderDataset(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
+    def set_augment(
+        self, color_jitter: float, random_erase_prob: float, crop_min_scale: float
+    ) -> None:
+        self.color_jitter = float(color_jitter)
+        self.random_erase_prob = float(random_erase_prob)
+        self.crop_min_scale = float(crop_min_scale)
+
     def __getitem__(self, idx: int):
         path, label = self.samples[idx]
         src = io.BytesIO(self._ram_bytes[idx]) if self._ram_bytes is not None else path
@@ -252,6 +261,7 @@ class ImageFolderDataset(Dataset):
             is_train=self.is_train,
             color_jitter=self.color_jitter,
             random_erase_prob=self.random_erase_prob,
+            crop_min_scale=self.crop_min_scale,
         )
 
         if self.topk_indices is not None and self.topk_values is not None:
@@ -266,14 +276,15 @@ def _decode_and_transform_pil(
     src,
     img_size: int,
     is_train: bool,
-    color_jitter: float = 0.3,
-    random_erase_prob: float = 0.20,
+    color_jitter: float = 0.2,
+    random_erase_prob: float = 0.05,
+    crop_min_scale: float = 0.20,
 ) -> torch.Tensor:
     """Decode JPEG path or BytesIO and apply standard ImageNet train/val transforms."""
     with Image.open(src) as im:
         img = im.convert("RGB")
         if is_train:
-            img = _random_resized_crop_pil(img, img_size)
+            img = _random_resized_crop_pil(img, img_size, scale=(max(0.05, float(crop_min_scale)), 1.0))
             if random.random() < 0.5:
                 img = img.transpose(Image.FLIP_LEFT_RIGHT)
         else:
@@ -310,8 +321,9 @@ class ShardedImageNetDataset(IterableDataset):
         split: str = "train",
         img_size: int = 224,
         is_train: bool = True,
-        color_jitter: float = 0.3,
-        random_erase_prob: float = 0.20,
+        color_jitter: float = 0.2,
+        random_erase_prob: float = 0.05,
+        crop_min_scale: float = 0.20,
         shuffle_buffer: int = 2048,
         seed: int = 42,
     ) -> None:
@@ -332,6 +344,7 @@ class ShardedImageNetDataset(IterableDataset):
         self.is_train = is_train
         self.color_jitter = color_jitter
         self.random_erase_prob = random_erase_prob
+        self.crop_min_scale = float(crop_min_scale)
         self.shuffle_buffer = int(shuffle_buffer) if is_train else 0
         self.seed = int(seed)
         self.epoch = 0
@@ -342,6 +355,13 @@ class ShardedImageNetDataset(IterableDataset):
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
+
+    def set_augment(
+        self, color_jitter: float, random_erase_prob: float, crop_min_scale: float
+    ) -> None:
+        self.color_jitter = float(color_jitter)
+        self.random_erase_prob = float(random_erase_prob)
+        self.crop_min_scale = float(crop_min_scale)
 
     def __len__(self) -> int:
         return self.num_samples
@@ -408,6 +428,7 @@ class ShardedImageNetDataset(IterableDataset):
             is_train=self.is_train,
             color_jitter=self.color_jitter,
             random_erase_prob=self.random_erase_prob,
+            crop_min_scale=self.crop_min_scale,
         )
         if t_idx_b is not None and t_val_b is not None:
             t_idx = torch.from_numpy(np.frombuffer(t_idx_b, dtype=np.int16).astype(np.int64))

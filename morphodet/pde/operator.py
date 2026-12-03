@@ -234,7 +234,15 @@ class DampedWaveMorphoPDE(nn.Module):
         self.diffusion_kernel = diffusion_kernel
 
         num_groups = 8 if channels % 8 == 0 else 4
-        self.norm = nn.GroupNorm(num_groups=num_groups, num_channels=channels)
+        # Time-conditioned AdaGN: parameter-free GroupNorm + per-step affine (gamma_t, beta_t)
+        # Allows early steps (edge detection) and late steps (high-level semantics) distinct scales!
+        self.norm = nn.GroupNorm(num_groups=num_groups, num_channels=channels, affine=False)
+        self.norm_gammas = nn.ParameterList(
+            [nn.Parameter(torch.ones(1, channels, 1, 1)) for _ in step_ranks]
+        )
+        self.norm_betas = nn.ParameterList(
+            [nn.Parameter(torch.zeros(1, channels, 1, 1)) for _ in step_ranks]
+        )
         self.diffusion = PeronaMalikDiffusion(channels, kernel_size=diffusion_kernel, total_steps=len(step_ranks))
         self.reaction = MassActionReaction(channels, expand_ratio=expand_ratio, step_ranks=step_ranks)
 
@@ -255,8 +263,14 @@ class DampedWaveMorphoPDE(nn.Module):
     def current_step_ranks(self) -> List[int]:
         return [int(m.rank) for m in self.reaction.epi_in]
 
-    def compute_global_hormone(self, coarse_state: torch.Tensor) -> torch.Tensor:
-        return self.reaction.extract_hormone(self.norm(coarse_state))
+    def _norm_at(self, x: torch.Tensor, step_idx: int) -> torch.Tensor:
+        idx = min(step_idx, len(self.norm_gammas) - 1)
+        g = self.norm_gammas[idx].to(dtype=x.dtype)
+        b = self.norm_betas[idx].to(dtype=x.dtype)
+        return self.norm(x) * g + b
+
+    def compute_global_hormone(self, coarse_state: torch.Tensor, step_idx: int = 0) -> torch.Tensor:
+        return self.reaction.extract_hormone(self._norm_at(coarse_state, step_idx))
 
     def insert_developmental_step(
         self,
@@ -267,6 +281,16 @@ class DampedWaveMorphoPDE(nn.Module):
         """Dynamically insert one new developmental step at ``insert_idx`` without shifting later stages."""
         ref = next(self.parameters())
         new_params: List[nn.Parameter] = []
+        p_ng = nn.Parameter(torch.ones(1, self.channels, 1, 1, device=ref.device, dtype=ref.dtype))
+        p_nb = nn.Parameter(torch.zeros(1, self.channels, 1, 1, device=ref.device, dtype=ref.dtype))
+        ngs = list(self.norm_gammas)
+        nbs = list(self.norm_betas)
+        ngs.insert(insert_idx, p_ng)
+        nbs.insert(insert_idx, p_nb)
+        self.norm_gammas = nn.ParameterList(ngs)
+        self.norm_betas = nn.ParameterList(nbs)
+        new_params.extend([p_ng, p_nb])
+
         new_params.append(self.diffusion.insert_step(insert_idx, ref.device, ref.dtype))
         new_params.extend(self.reaction.insert_step(insert_idx, rank, ref.device, ref.dtype))
         p_damp = nn.Parameter(torch.tensor(0.0, device=ref.device, dtype=ref.dtype))
@@ -286,8 +310,8 @@ class DampedWaveMorphoPDE(nn.Module):
         step_idx: int,
         global_hormone: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Evaluate PDE right-hand side ``F_t(u) = D_t(Norm(u)) + R_t(Norm(u) + D_t)``."""
-        u_norm = self.norm(u)
+        """Evaluate PDE right-hand side ``F_t(u) = D_t(AdaGN_t(u)) + R_t(AdaGN_t(u) + D_t)``."""
+        u_norm = self._norm_at(u, step_idx)
         diff = self.diffusion(u_norm, step_idx=step_idx)
         return self.reaction(u_norm + diff, step_idx=step_idx, global_hormone=global_hormone)
 

@@ -105,12 +105,16 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-3)
-    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument("--weight-decay", type=float, default=0.015, help="Tuned for sub-1M backbones (avoid crushing tiny weights)")
     parser.add_argument("--warmup-epochs", type=int, default=5)
+    parser.add_argument("--cooldown-epochs", type=int, default=15, help="Final epochs with clean aug cool-down (+1% Top-1)")
     parser.add_argument("--mixup", type=float, default=0.4)
     parser.add_argument("--cutmix", type=float, default=1.0)
+    parser.add_argument("--color-jitter", type=float, default=0.20)
+    parser.add_argument("--random-erase", type=float, default=0.05)
+    parser.add_argument("--crop-min-scale", type=float, default=0.20, help="Min crop scale (0.20 matches CenterCrop teacher KD cleanly)")
     parser.add_argument("--label-smoothing", type=float, default=0.1)
-    parser.add_argument("--drop-rate", type=float, default=0.15)
+    parser.add_argument("--drop-rate", type=float, default=0.05)
     parser.add_argument("--ema-decay", type=float, default=0.9995)
     parser.add_argument("--no-ema", action="store_true")
 
@@ -118,12 +122,12 @@ def main() -> None:
     parser.add_argument("--no-plasticity", action="store_true", help="Disable Online Ontogenetic Self-Evolution (ablation)")
     parser.add_argument("--regen-weight", type=float, default=0.20, help="Planarian PDE Regeneration loss weight (0 = OFF)")
     parser.add_argument("--regen-mask-ratio", type=float, default=0.40)
-    parser.add_argument("--regen-subsample", type=float, default=0.50)
+    parser.add_argument("--regen-subsample", type=float, default=0.25)
 
-    # Optional Fast Offline Top-K Teacher Logits (TinyViT recipe)
+    # Optional Fast Offline Top-K Teacher Logits (TinyViT recipe tuned for ultra-tiny students)
     parser.add_argument("--offline-logits-dir", type=str, default="")
-    parser.add_argument("--distill-alpha", type=float, default=0.5)
-    parser.add_argument("--distill-temp", type=float, default=2.0)
+    parser.add_argument("--distill-alpha", type=float, default=0.75)
+    parser.add_argument("--distill-temp", type=float, default=1.5)
 
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--amp-dtype", type=str, choices=["bf16", "fp16"], default="bf16")
@@ -159,6 +163,9 @@ def main() -> None:
             split="train",
             img_size=args.img_size,
             is_train=True,
+            color_jitter=args.color_jitter,
+            random_erase_prob=args.random_erase,
+            crop_min_scale=args.crop_min_scale,
             shuffle_buffer=args.shuffle_buffer,
         )
         val_ds = ShardedImageNetDataset(
@@ -183,6 +190,9 @@ def main() -> None:
             root / "train",
             img_size=args.img_size,
             is_train=True,
+            color_jitter=args.color_jitter,
+            random_erase_prob=args.random_erase,
+            crop_min_scale=args.crop_min_scale,
             subset_classes=args.subset_classes,
             offline_logits_dir=args.offline_logits_dir or None,
         )
@@ -325,9 +335,21 @@ def main() -> None:
     is_tty = sys.stdout.isatty()
     t_train_start = time.perf_counter()
 
+    cooldown_start = max(1, args.epochs - max(0, args.cooldown_epochs) + 1)
+    cooldown_announced = False
+
     for epoch in range(start_epoch, args.epochs + 1):
         if isinstance(train_ds, ShardedImageNetDataset):
             train_ds.set_epoch(epoch)
+        if args.cooldown_epochs > 0 and epoch >= cooldown_start and hasattr(train_ds, "set_augment"):
+            train_ds.set_augment(color_jitter=0.0, random_erase_prob=0.0, crop_min_scale=0.50)
+            if not cooldown_announced:
+                cooldown_announced = True
+                print(
+                    f"  [Cool-Down Phase @ Ep {epoch:03d}] Clean aug enabled "
+                    f"(color_jitter=0, random_erase=0, crop_min_scale=0.50)",
+                    flush=True,
+                )
         t0 = time.perf_counter()
         model.train()
         if regen_head is not None:

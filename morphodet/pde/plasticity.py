@@ -247,7 +247,8 @@ class OntogeneticPlasticityController:
 
     def _estimate_step_params(self, pde: DampedWaveMorphoPDE, rank: int) -> int:
         # diff_scale (C) + epi_in + epi_out + 2 scalar integrator params
-        return pde.channels + self._estimate_rank_delta_params(pde, rank) + 2
+        # diff_scale (C) + AdaGN gamma/beta (2C) + epi_in/out + damping + dt
+        return 3 * pde.channels + self._estimate_rank_delta_params(pde, rank) + 2
 
     def maybe_evolve(
         self,
