@@ -4,6 +4,7 @@ from morphodet.data.augmentations import AugmentConfig, DetectionAugmenter
 from morphodet.data.coco import COCOFormatDataset, detection_collate_fn
 from morphodet.data.imagenet import (
     ImageFolderDataset,
+    ShardedImageNetDataset,
     SyntheticImageNetDataset,
     mixup_cutmix_batch,
     offline_topk_kl_loss,
@@ -18,6 +19,7 @@ __all__ = [
     "COCOFormatDataset",
     "detection_collate_fn",
     "ImageFolderDataset",
+    "ShardedImageNetDataset",
     "SyntheticImageNetDataset",
     "mixup_cutmix_batch",
     "soft_target_cross_entropy",

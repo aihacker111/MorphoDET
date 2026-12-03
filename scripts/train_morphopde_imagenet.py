@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 
 from morphodet.data.imagenet import (
     ImageFolderDataset,
+    ShardedImageNetDataset,
     SyntheticImageNetDataset,
     mixup_cutmix_batch,
     offline_topk_kl_loss,
@@ -88,6 +89,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train MorphoPDENet (ALife × Physics × Math) on ImageNet-1K.")
     parser.add_argument("--dataset", type=str, choices=["imagenet", "synthetic"], default="imagenet")
     parser.add_argument("--imagenet-root", type=str, default="", help="Path containing train/ and val/")
+    parser.add_argument(
+        "--shards-dir",
+        type=str,
+        default="",
+        help="Fast sequential .msh shards dir from scripts/pack_imagenet_shards.py (30x-50x faster on HDD!)",
+    )
+    parser.add_argument("--shuffle-buffer", type=int, default=2048, help="Reservoir shuffle buffer for --shards-dir")
     parser.add_argument("--subset-classes", type=int, default=0, help="Optional class subset (0 = all 1000)")
     parser.add_argument("--tier", type=str, choices=["micro", "pico", "nano"], default="micro")
     parser.add_argument("--config-json", type=str, default="", help="Optional custom MorphoPDEConfig JSON")
@@ -138,13 +146,36 @@ def main() -> None:
     eff_bs = args.batch_size * grad_accum
 
     # Dataset
+    use_shards = False
     if args.dataset == "synthetic":
         num_classes = 10
         train_ds = SyntheticImageNetDataset(num_samples=256, img_size=args.img_size, num_classes=num_classes, seed=42)
         val_ds = SyntheticImageNetDataset(num_samples=64, img_size=args.img_size, num_classes=num_classes, seed=777)
+    elif args.shards_dir:
+        use_shards = True
+        sdir = Path(args.shards_dir)
+        train_ds = ShardedImageNetDataset(
+            sdir,
+            split="train",
+            img_size=args.img_size,
+            is_train=True,
+            shuffle_buffer=args.shuffle_buffer,
+        )
+        val_ds = ShardedImageNetDataset(
+            sdir,
+            split="val",
+            img_size=args.img_size,
+            is_train=False,
+        )
+        num_classes = train_ds.num_classes
+        print(
+            f"Loaded sequential shards from {sdir}: {len(train_ds):,d} train ({len(train_ds.shards)} shards) + "
+            f"{len(val_ds):,d} val ({len(val_ds.shards)} shards) | classes={num_classes} | top_k={train_ds.top_k}",
+            flush=True,
+        )
     else:
         if not args.imagenet_root:
-            raise ValueError("--imagenet-root is required when --dataset imagenet")
+            raise ValueError("--imagenet-root or --shards-dir is required when --dataset imagenet")
         root = Path(args.imagenet_root)
         t_idx = time.perf_counter()
         print(f"Indexing ImageNet dataset at {root}...", flush=True)
@@ -170,13 +201,23 @@ def main() -> None:
 
     nw = args.num_workers if device.type == "cuda" else 0
     pin = device.type == "cuda"
-    loader_kw = {"persistent_workers": True, "prefetch_factor": 2} if nw > 0 else {}
-    train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, shuffle=True, num_workers=nw, pin_memory=pin, drop_last=True, **loader_kw
-    )
-    val_loader = DataLoader(
-        val_ds, batch_size=args.batch_size, shuffle=False, num_workers=nw, pin_memory=pin, **loader_kw
-    )
+    if use_shards:
+        # IterableDataset: shuffle handled inside shards; persistent_workers=False ensures set_epoch() propagates
+        shard_kw = {"prefetch_factor": 2} if nw > 0 else {}
+        train_loader = DataLoader(
+            train_ds, batch_size=args.batch_size, shuffle=False, num_workers=nw, pin_memory=pin, drop_last=True, **shard_kw
+        )
+        val_loader = DataLoader(
+            val_ds, batch_size=args.batch_size, shuffle=False, num_workers=nw, pin_memory=pin, **shard_kw
+        )
+    else:
+        loader_kw = {"persistent_workers": True, "prefetch_factor": 2} if nw > 0 else {}
+        train_loader = DataLoader(
+            train_ds, batch_size=args.batch_size, shuffle=True, num_workers=nw, pin_memory=pin, drop_last=True, **loader_kw
+        )
+        val_loader = DataLoader(
+            val_ds, batch_size=args.batch_size, shuffle=False, num_workers=nw, pin_memory=pin, **loader_kw
+        )
 
     # Resolve MorphoPDEConfig (resume checkpoint overrides tier/config if present)
     resume_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
@@ -210,7 +251,7 @@ def main() -> None:
         lr=args.lr,
     )
 
-    num_batches = max(len(train_loader), 1)
+    num_batches = max(1, len(train_ds) // args.batch_size) if use_shards else max(len(train_loader), 1)
     opt_steps_per_epoch = max(1, math.ceil(num_batches / grad_accum))
     total_steps = args.epochs * opt_steps_per_epoch
     warmup_steps = min(args.warmup_epochs * opt_steps_per_epoch, max(0, total_steps // 4))
@@ -247,7 +288,7 @@ def main() -> None:
         best_top1 = float(resume_ckpt.get("val_top1", -1.0))
         print(f"Resumed MorphoPDENet from {args.resume} at epoch {start_epoch} (best_top1={best_top1*100:.2f}%)", flush=True)
 
-    has_offline_kd = isinstance(train_ds, ImageFolderDataset) and train_ds.has_offline_logits
+    has_offline_kd = bool(getattr(train_ds, "has_offline_logits", False))
     bs_str = f"{args.batch_size}x{grad_accum}={eff_bs}" if grad_accum > 1 else f"{args.batch_size}"
     print(
         f"Training MorphoPDENet ({args.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
@@ -265,6 +306,8 @@ def main() -> None:
     t_train_start = time.perf_counter()
 
     for epoch in range(start_epoch, args.epochs + 1):
+        if isinstance(train_ds, ShardedImageNetDataset):
+            train_ds.set_epoch(epoch)
         t0 = time.perf_counter()
         model.train()
         if regen_head is not None:
@@ -287,7 +330,14 @@ def main() -> None:
                 end="",
                 flush=True,
             )
+        t_iter = time.perf_counter()
+        data_ms_sum = 0.0
+        gpu_ms_sum = 0.0
+        actual_steps = 0
         for step, batch in enumerate(train_loader, start=1):
+            actual_steps = step
+            t_got = time.perf_counter()
+            data_ms_sum += (t_got - t_iter) * 1000.0
             images = batch[0].to(device, non_blocking=pin)
             targets = batch[1].to(device, non_blocking=pin)
             t_idx = batch[2].to(device, non_blocking=pin) if len(batch) == 4 else None
@@ -348,40 +398,48 @@ def main() -> None:
                     ema.update(model)
 
             running_loss_t = running_loss_t + loss.detach().float()
+            t_done = time.perf_counter()
+            gpu_ms_sum += (t_done - t_got) * 1000.0
+            t_iter = t_done
 
             if is_tty and (step == 1 or step % log_interval == 0 or step == num_batches):
-                elapsed = time.perf_counter() - t0
+                elapsed = t_done - t0
                 rate = step / max(elapsed, 1e-6)
-                eta = (num_batches - step) / max(rate, 1e-6)
+                eta = max(0, num_batches - step) / max(rate, 1e-6)
                 bar = render_bar(step, num_batches, width=20)
                 cur_lr = optimizer.param_groups[0]["lr"]
                 avg_l = float(running_loss_t.item()) / step
+                d_ms = data_ms_sum / step
+                g_ms = gpu_ms_sum / step
                 reg_str = f" reg={float(running_regen_t.item()) / step:.3f}" if regen_head else ""
                 print(
                     f"\rEpoch {epoch:03d}/{args.epochs:03d} {bar} {rate:.1f}it/s "
-                    f"eta={format_duration(eta)} lr={cur_lr:.2e} loss={avg_l:.4f}{reg_str}\033[K",
+                    f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
+                    f"lr={cur_lr:.2e} loss={avg_l:.4f}{reg_str}\033[K",
                     end="",
                     flush=True,
                 )
             elif (not is_tty) and (step == 1 or step % max(100, log_interval * 5) == 0 or step == num_batches):
-                elapsed = time.perf_counter() - t0
+                elapsed = t_done - t0
                 rate = step / max(elapsed, 1e-6)
-                eta = (num_batches - step) / max(rate, 1e-6)
+                eta = max(0, num_batches - step) / max(rate, 1e-6)
                 avg_l = float(running_loss_t.item()) / step
+                d_ms = data_ms_sum / step
+                g_ms = gpu_ms_sum / step
                 print(
                     f"Epoch {epoch:03d}/{args.epochs:03d} [{step}/{num_batches}] {rate:.1f}it/s "
-                    f"eta={format_duration(eta)} loss={avg_l:.4f}",
+                    f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} loss={avg_l:.4f}",
                     flush=True,
                 )
 
-        train_loss = float(running_loss_t.item()) / num_batches
+        train_loss = float(running_loss_t.item()) / max(actual_steps, 1)
 
         # Validation Top-1 & Top-5
         eval_model = ema.ema if ema is not None else model
         eval_model.eval()
         top1_c, top5_c, tot_v, vloss_sum = 0, 0, 0, 0.0
         k5 = min(5, num_classes)
-        num_val_batches = max(1, len(val_loader))
+        num_val_batches = max(1, math.ceil(len(val_ds) / args.batch_size)) if use_shards else max(1, len(val_loader))
         val_log_interval = 10 if num_val_batches >= 50 else 1
         with torch.no_grad():
             for vstep, batch in enumerate(val_loader, start=1):

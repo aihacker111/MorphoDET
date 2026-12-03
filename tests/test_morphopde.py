@@ -168,3 +168,75 @@ def test_planarian_regeneration_and_bf16_amp_safety():
     assert clf.pde.reaction.w_in.weight.grad is not None
     assert regen.mask_token.grad is not None
     assert all(p.grad is None for p in ema.ema.parameters())
+
+
+def test_sequential_imagenet_shards_roundtrip_and_topk_kd(tmp_path):
+    """Verify sequential .msh shard packing + streaming ShardedImageNetDataset + embedded Top-K KD."""
+    import numpy as np
+    from PIL import Image
+    from torch.utils.data import DataLoader
+
+    from morphodet.data.imagenet import ShardedImageNetDataset
+    from scripts.pack_imagenet_shards import pack_split
+
+    # Create tiny synthetic ImageFolder (4 classes x 5 images = 20 samples) + matching Top-K logits
+    raw_train = tmp_path / "raw" / "train"
+    for cls_idx in range(4):
+        cdir = raw_train / f"n000{cls_idx}"
+        cdir.mkdir(parents=True)
+        for j in range(5):
+            arr = np.full((64, 48, 3), fill_value=(cls_idx * 50 + j * 5) % 255, dtype=np.uint8)
+            Image.fromarray(arr).save(cdir / f"img_{j:02d}.jpg", quality=90)
+
+    logits_dir = tmp_path / "logits"
+    logits_dir.mkdir()
+    rng = np.random.default_rng(7)
+    idx_arr = rng.integers(0, 4, size=(20, 3), dtype=np.int16)
+    val_arr = rng.normal(size=(20, 3)).astype(np.float16)
+    np.save(logits_dir / "topk_indices.npy", idx_arr)
+    np.save(logits_dir / "topk_values.npy", val_arr)
+
+    shards_root = tmp_path / "shards"
+    manifest = pack_split(
+        split_dir=raw_train,
+        out_split_dir=shards_root / "train",
+        num_shards=4,
+        max_short_side=32,
+        jpeg_quality=90,
+        offline_logits_dir=logits_dir,
+        shuffle_records=True,
+        workers=2,
+        seed=42,
+    )
+    assert manifest["num_samples"] == 20
+    assert manifest["num_classes"] == 4
+    assert manifest["top_k"] == 3
+
+    ds = ShardedImageNetDataset(
+        shards_root,
+        split="train",
+        img_size=32,
+        is_train=True,
+        shuffle_buffer=8,
+        seed=123,
+    )
+    assert len(ds) == 20
+    assert ds.has_offline_logits
+
+    loader = DataLoader(ds, batch_size=5, shuffle=False, num_workers=0)
+    ds.set_epoch(1)
+    labels_ep1 = []
+    for imgs, labels, t_idx, t_val in loader:
+        assert imgs.shape == (5, 3, 32, 32)
+        assert t_idx.shape == (5, 3) and t_idx.dtype == torch.int64
+        assert t_val.shape == (5, 3) and t_val.dtype == torch.float32
+        assert torch.isfinite(imgs).all() and torch.isfinite(t_val).all()
+        labels_ep1.extend(labels.tolist())
+
+    assert len(labels_ep1) == 20
+    assert sorted(labels_ep1) == [c for c in range(4) for _ in range(5)]
+
+    ds.set_epoch(2)
+    labels_ep2 = [int(lbl) for _, lbls, _, _ in loader for lbl in lbls]
+    assert sorted(labels_ep2) == sorted(labels_ep1)
+    assert labels_ep2 != labels_ep1  # Fresh per-epoch shuffle!
