@@ -36,6 +36,13 @@ def format_duration(seconds: float) -> str:
     return f"{s:02d}s"
 
 
+def render_progress_bar(current: int, total: int, width: int = 24) -> str:
+    ratio = min(1.0, max(0.0, current / max(total, 1)))
+    filled = int(round(ratio * width))
+    pct = ratio * 100.0
+    return "[" + "█" * filled + "░" * (width - filled) + f"] {pct:5.1f}% ({current}/{total})"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Extract Top-K teacher logits once for Fast Offline ImageNet Distillation.")
     parser.add_argument("--imagenet-root", type=str, required=True, help="ImageNet root containing train/")
@@ -62,12 +69,18 @@ def main() -> None:
         torch.backends.cuda.matmul.allow_tf32 = True
 
     train_dir = Path(args.imagenet_root) / "train"
+    t_idx = time.perf_counter()
+    print(f"Indexing ImageNet train directory: {train_dir}...", flush=True)
     # Deterministic non-random eval crop so saved logits align cleanly with dataset sample index
     ds = ImageFolderDataset(
         train_dir,
         img_size=args.img_size,
         is_train=False,
         subset_classes=args.subset_classes,
+    )
+    print(
+        f"Indexed {len(ds):,d} images ({ds.num_classes} classes) in {time.perf_counter() - t_idx:.1f}s.",
+        flush=True,
     )
     loader = DataLoader(
         ds,
@@ -112,15 +125,28 @@ def main() -> None:
             val_mm[offset : offset + bs] = vals.cpu().numpy().astype(np.float16)
             offset += bs
 
-            if is_tty and (step == 1 or step % 20 == 0 or step == num_batches):
+            should_print = (
+                (step == 1 or step % 5 == 0 or step == num_batches)
+                if is_tty
+                else (step == 1 or step % 100 == 0 or step == num_batches)
+            )
+            if should_print:
                 elapsed = time.perf_counter() - t0
                 rate = step / max(elapsed, 1e-6)
+                img_rate = offset / max(elapsed, 1e-6)
                 eta = (num_batches - step) / max(rate, 1e-6)
-                print(
-                    f"\rExtracting Top-{k} logits: {step}/{num_batches} ({rate:.1f}it/s, eta={format_duration(eta)})\033[K",
-                    end="",
-                    flush=True,
-                )
+                bar = render_progress_bar(step, num_batches, width=24)
+                if is_tty:
+                    print(
+                        f"\rExtracting Top-{k} {bar} {rate:.1f}it/s ({img_rate:.0f} img/s) eta={format_duration(eta)}\033[K",
+                        end="",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"Extracting Top-{k} {bar} {rate:.1f}it/s ({img_rate:.0f} img/s) eta={format_duration(eta)}",
+                        flush=True,
+                    )
 
     idx_mm.flush()
     val_mm.flush()
