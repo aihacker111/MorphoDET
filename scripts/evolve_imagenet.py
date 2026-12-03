@@ -49,6 +49,23 @@ def select_device(requested: str) -> torch.device:
     return torch.device("cpu")
 
 
+def render_progress_bar(current: int, total: int, width: int = 16) -> str:
+    ratio = min(1.0, max(0.0, current / max(total, 1)))
+    filled = int(round(ratio * width))
+    return "[" + "█" * filled + "░" * (width - filled) + f"] {current:03d}/{total:03d}"
+
+
+def format_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m > 0:
+        return f"{m:02d}m{s:02d}s"
+    return f"{s:02d}s"
+
+
 def compute_classifier_zero_cost(
     genome: MorphoGenome,
     num_classes: int,
@@ -87,6 +104,7 @@ def evaluate_imagenet_genome(
     max_det_params: int,
     device: torch.device,
     use_amp: bool,
+    eval_label: str = "",
 ) -> Dict[str, float | int]:
     """Fast proxy training + Top-1 validation of a Bio-DNA genome on ImageNet."""
     det = MorphoDet(genome=genome, num_classes=80)
@@ -101,8 +119,14 @@ def evaluate_imagenet_genome(
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
+    is_tty = sys.stdout.isatty()
+    gid = genome.genome_id()
+    t_eval = time.perf_counter()
+    running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+    log_every = 10 if train_steps >= 20 else 1
+
     train_iter = iter(train_loader)
-    for _ in range(train_steps):
+    for step in range(1, train_steps + 1):
         try:
             batch = next(train_iter)
         except StopIteration:
@@ -123,6 +147,24 @@ def evaluate_imagenet_genome(
         scaler.step(optimizer)
         scaler.update()
         scheduler.step()
+
+        running_loss_t = running_loss_t + loss.detach().float()
+        if is_tty and (step == 1 or step % log_every == 0 or step == train_steps):
+            dt = time.perf_counter() - t_eval
+            rate = step / max(dt, 1e-6)
+            eta = (train_steps - step) / max(rate, 1e-6)
+            bar = render_progress_bar(step, train_steps, width=16)
+            avg_l = float(running_loss_t.item()) / step
+            lbl = f"{eval_label} " if eval_label else ""
+            print(
+                f"\r  {lbl}{gid} {bar} {rate:.1f}it/s eta={format_duration(eta)} loss={avg_l:.3f}\033[K",
+                end="",
+                flush=True,
+            )
+
+    if is_tty:
+        lbl = f"{eval_label} " if eval_label else ""
+        print(f"\r  {lbl}{gid} validating...\033[K", end="", flush=True)
 
     # Validate Top-1 Accuracy & val loss
     model.eval()
@@ -174,7 +216,7 @@ def main() -> None:
     )
     parser.add_argument("--subset-classes", type=int, default=100, help="Number of ImageNet classes for fast evolution (0 = all 1000)")
     parser.add_argument("--max-per-class", type=int, default=300, help="Max train images per class during evolution (0 = all)")
-    parser.add_argument("--img-size", type=int, default=160, help="Proxy resolution divisible by 32 (160 or 224)")
+    parser.add_argument("--img-size", type=int, default=224, help="Image resolution divisible by 32 (224 recommended)")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--init-pop", type=int, default=12)
@@ -259,18 +301,27 @@ def main() -> None:
 
     seen_ids: set[str] = set()
     t_start = time.perf_counter()
+    is_tty = sys.stdout.isatty()
+    prefix = "\r" if is_tty else ""
+    eol = "\033[K" if is_tty else ""
+    total_planned_evals = len(seed_genomes) + args.generations * args.children
+    eval_done = 0
 
     # Generation 0: evaluate seed population
-    print(f"\n[Gen 00] Evaluating {len(seed_genomes)} initial Bio-DNA organisms...", flush=True)
+    print(f"\n[Gen 00/{args.generations:02d}] Evaluating {len(seed_genomes)} initial Bio-DNA organisms...", flush=True)
     for g in seed_genomes:
         gid = g.genome_id()
         if gid in seen_ids:
             continue
         seen_ids.add(gid)
+        eval_lbl = f"[{eval_done + 1:03d}/{total_planned_evals:03d}]"
         res = evaluate_imagenet_genome(
             g, train_loader, val_loader, num_classes, args.img_size,
             args.train_steps, args.val_batches, args.lr, max_det_params, device, use_amp,
+            eval_label=eval_lbl,
         )
+        eval_done += 1
+        rem_sec = ((time.perf_counter() - t_start) / max(eval_done, 1)) * max(0, total_planned_evals - eval_done)
         added = archive.try_add(
             genome=g,
             fitness=float(res["fitness"]),
@@ -285,8 +336,9 @@ def main() -> None:
         obs_fitnesses.append(float(res["fitness"]))
         mark = "★" if added else "·"
         print(
-            f"  {mark} {gid} | det_params={int(res['params']):>9,d} | GFLOPs={float(res['gflops']):.2f} "
-            f"| Top1={float(res['accuracy_score'])*100:5.2f}% | Fit={float(res['fitness']):.4f} | {g.summary()}",
+            f"{prefix}  {mark} [{eval_done:03d}/{total_planned_evals:03d} rem={format_duration(rem_sec)}] {gid} "
+            f"| det_params={int(res['params']):>9,d} | GFLOPs={float(res['gflops']):.2f} "
+            f"| Top1={float(res['accuracy_score'])*100:5.2f}% | Fit={float(res['fitness']):.4f} | {g.summary()}{eol}",
             flush=True,
         )
     archive.save(archive_path)
@@ -323,16 +375,21 @@ def main() -> None:
         scored.sort(key=lambda item: item[0], reverse=True)
         selected = [c for _, c in scored[: args.children]]
 
-        print(f"\n[Gen {gen:02d}/{args.generations:02d}] Evaluating top {len(selected)}/{len(candidates)} BOP-Elites offspring...", flush=True)
+        gen_bar = render_progress_bar(gen, args.generations, width=16)
+        print(f"\n[Gen {gen:02d}/{args.generations:02d}] {gen_bar} Evaluating top {len(selected)}/{len(candidates)} BOP-Elites offspring...", flush=True)
         for child in selected:
             gid = child.genome_id()
             if gid in seen_ids:
                 continue
             seen_ids.add(gid)
+            eval_lbl = f"[{eval_done + 1:03d}/{total_planned_evals:03d}]"
             res = evaluate_imagenet_genome(
                 child, train_loader, val_loader, num_classes, args.img_size,
                 args.train_steps, args.val_batches, args.lr, max_det_params, device, use_amp,
+                eval_label=eval_lbl,
             )
+            eval_done += 1
+            rem_sec = ((time.perf_counter() - t_start) / max(eval_done, 1)) * max(0, total_planned_evals - eval_done)
             added = archive.try_add(
                 genome=child,
                 fitness=float(res["fitness"]),
@@ -347,8 +404,9 @@ def main() -> None:
             obs_fitnesses.append(float(res["fitness"]))
             mark = "★" if added else "·"
             print(
-                f"  {mark} {gid} | det_params={int(res['params']):>9,d} | GFLOPs={float(res['gflops']):.2f} "
-                f"| Top1={float(res['accuracy_score'])*100:5.2f}% | Fit={float(res['fitness']):.4f} | {child.summary()}",
+                f"{prefix}  {mark} [{eval_done:03d}/{total_planned_evals:03d} rem={format_duration(rem_sec)}] {gid} "
+                f"| det_params={int(res['params']):>9,d} | GFLOPs={float(res['gflops']):.2f} "
+                f"| Top1={float(res['accuracy_score'])*100:5.2f}% | Fit={float(res['fitness']):.4f} | {child.summary()}{eol}",
                 flush=True,
             )
         archive.save(archive_path)
