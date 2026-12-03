@@ -63,11 +63,20 @@ def estimate_gflops(
         num_elements = output.numel() // module.out_features
         macs[0] += num_elements * module.in_features * module.out_features
 
+    def reaction_hook(module: nn.Module, inputs: Tuple[torch.Tensor, ...], output: torch.Tensor) -> None:
+        # Count fused 1x1 convs (w_in + w_out) inside MassActionReaction
+        b, _, h, w = output.shape
+        c = module.channels
+        hid = module.hidden
+        macs[0] += b * h * w * (c * (hid * 2) + hid * c)
+
     for m in model.modules():
         if isinstance(m, nn.Conv2d):
             handles.append(m.register_forward_hook(conv_hook))
         elif isinstance(m, nn.Linear):
             handles.append(m.register_forward_hook(linear_hook))
+        elif m.__class__.__name__ == "MassActionReaction":
+            handles.append(m.register_forward_hook(reaction_hook))
 
     was_training = model.training
     model.eval()

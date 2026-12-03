@@ -228,7 +228,10 @@ def main() -> None:
     else:
         cfg = MorphoPDEConfig.preset(args.tier)
 
+    use_channels_last = device.type == "cuda"
     model = MorphoPDENet(config=cfg, num_classes=num_classes, neck_dim=args.neck_dim, drop_rate=args.drop_rate).to(device)
+    if use_channels_last:
+        model = model.to(memory_format=torch.channels_last)
     regen_head: Optional[PDERegenerationHead] = (
         PDERegenerationHead(
             channels=cfg.channels, mask_ratio=args.regen_mask_ratio, subsample_ratio=args.regen_subsample
@@ -236,20 +239,34 @@ def main() -> None:
         if args.regen_weight > 0.0
         else None
     )
+    if regen_head is not None and use_channels_last:
+        regen_head = regen_head.to(memory_format=torch.channels_last)
 
-    # Optimizer with clean decay / no-decay separation
+    # Optimizer with clean decay / no-decay separation (+ fused CUDA AdamW kernel)
     all_named = list(model.named_parameters()) + (
         [(f"regen.{n}", p) for n, p in regen_head.named_parameters()] if regen_head is not None else []
     )
     decay_params = [p for _, p in all_named if p.requires_grad and p.ndim >= 2]
     no_decay_params = [p for _, p in all_named if p.requires_grad and p.ndim < 2]
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": decay_params, "weight_decay": args.weight_decay},
-            {"params": no_decay_params, "weight_decay": 0.0},
-        ],
-        lr=args.lr,
-    )
+    use_fused = device.type == "cuda"
+    try:
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": decay_params, "weight_decay": args.weight_decay},
+                {"params": no_decay_params, "weight_decay": 0.0},
+            ],
+            lr=args.lr,
+            fused=use_fused,
+        )
+    except (TypeError, RuntimeError):
+        use_fused = False
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": decay_params, "weight_decay": args.weight_decay},
+                {"params": no_decay_params, "weight_decay": 0.0},
+            ],
+            lr=args.lr,
+        )
 
     num_batches = max(1, len(train_ds) // args.batch_size) if use_shards else max(len(train_loader), 1)
     opt_steps_per_epoch = max(1, math.ceil(num_batches / grad_accum))
@@ -280,6 +297,9 @@ def main() -> None:
         model.load_state_dict(resume_ckpt["model_state_dict"])
         if "optimizer_state_dict" in resume_ckpt:
             optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
+            if use_fused:
+                for g in optimizer.param_groups:
+                    g["fused"] = True
         if "scheduler_state_dict" in resume_ckpt:
             scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
         if ema is not None and "ema_state_dict" in resume_ckpt:
@@ -339,6 +359,8 @@ def main() -> None:
             t_got = time.perf_counter()
             data_ms_sum += (t_got - t_iter) * 1000.0
             images = batch[0].to(device, non_blocking=pin)
+            if use_channels_last:
+                images = images.to(memory_format=torch.channels_last)
             targets = batch[1].to(device, non_blocking=pin)
             t_idx = batch[2].to(device, non_blocking=pin) if len(batch) == 4 else None
             t_val = batch[3].to(device, non_blocking=pin) if len(batch) == 4 else None
@@ -444,6 +466,8 @@ def main() -> None:
         with torch.no_grad():
             for vstep, batch in enumerate(val_loader, start=1):
                 images = batch[0].to(device, non_blocking=pin)
+                if use_channels_last:
+                    images = images.to(memory_format=torch.channels_last)
                 targets = batch[1].to(device, non_blocking=pin)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     logits = eval_model(images)

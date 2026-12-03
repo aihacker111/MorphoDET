@@ -346,26 +346,59 @@ class ShardedImageNetDataset(IterableDataset):
     def __len__(self) -> int:
         return self.num_samples
 
+    def _read_shard_serialized(self, shard_path: Path) -> bytes:
+        """Read one whole ~180MB shard sequentially under a cross-process lock.
+
+        Guarantees at most ONE DataLoader worker touches the mechanical HDD head at any
+        instant, eliminating multi-worker seek thrashing while workers decode 100% from RAM.
+        """
+        lock_path = self.split_dir / ".hdd_read.lock"
+        try:
+            import fcntl
+
+            with lock_path.open("wb") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    with shard_path.open("rb") as f:
+                        raw = f.read()
+                        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                            try:
+                                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                            except OSError:
+                                pass
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            return raw
+        except ImportError:
+            return shard_path.read_bytes()
+
     def _iter_shard_records(self, shard_path: Path):
-        with shard_path.open("rb", buffering=1024 * 1024) as f:
-            hdr = f.read(MSH_HEADER_STRUCT.size)
-            magic, n_rec, top_k, _ = MSH_HEADER_STRUCT.unpack(hdr)
-            if magic != MSH_MAGIC:
-                raise ValueError(f"Invalid shard magic in {shard_path}: {magic!r}")
-            idx_bytes_len = top_k * 2  # int16
-            val_bytes_len = top_k * 2  # float16
-            for _ in range(n_rec):
-                rec_hdr = f.read(MSH_RECORD_STRUCT.size)
-                if len(rec_hdr) < MSH_RECORD_STRUCT.size:
-                    break
-                label, jpg_len = MSH_RECORD_STRUCT.unpack(rec_hdr)
-                jpg_bytes = f.read(jpg_len)
-                if top_k > 0:
-                    t_idx_b = f.read(idx_bytes_len)
-                    t_val_b = f.read(val_bytes_len)
-                    yield label, jpg_bytes, t_idx_b, t_val_b
-                else:
-                    yield label, jpg_bytes, None, None
+        raw = self._read_shard_serialized(shard_path)
+        pos = 0
+        total_len = len(raw)
+        hdr_size = MSH_HEADER_STRUCT.size
+        rec_size = MSH_RECORD_STRUCT.size
+        magic, n_rec, top_k, _ = MSH_HEADER_STRUCT.unpack_from(raw, pos)
+        pos += hdr_size
+        if magic != MSH_MAGIC:
+            raise ValueError(f"Invalid shard magic in {shard_path}: {magic!r}")
+        idx_bytes_len = top_k * 2  # int16
+        val_bytes_len = top_k * 2  # float16
+        for _ in range(n_rec):
+            if pos + rec_size > total_len:
+                break
+            label, jpg_len = MSH_RECORD_STRUCT.unpack_from(raw, pos)
+            pos += rec_size
+            jpg_bytes = raw[pos : pos + jpg_len]
+            pos += jpg_len
+            if top_k > 0:
+                t_idx_b = raw[pos : pos + idx_bytes_len]
+                pos += idx_bytes_len
+                t_val_b = raw[pos : pos + val_bytes_len]
+                pos += val_bytes_len
+                yield label, jpg_bytes, t_idx_b, t_val_b
+            else:
+                yield label, jpg_bytes, None, None
 
     def _decode_record(self, rec):
         label, jpg_bytes, t_idx_b, t_val_b = rec

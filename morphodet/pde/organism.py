@@ -104,7 +104,7 @@ class _MorphoPDEFieldBase(nn.Module):
         patch_hormone = coarse_hormone.unsqueeze(1).expand(b, k, c, 1, 1).reshape(b * k, c, 1, 1)
 
         # 4. Fine mesh Omega_8 integration (SAME PDE operator + optional homeostatic extra steps!)
-        patch_state = amr_out.fine_patches.view(b * k, c, ph, pw)
+        patch_state = amr_out.fine_patches.reshape(b * k, c, ph, pw)
         fine_offset = cfg.coarse_steps + cfg.macro_steps
         patch_state, eq_fine, _, _ = self.pde.integrate(
             patch_state,
@@ -113,7 +113,7 @@ class _MorphoPDEFieldBase(nn.Module):
             global_hormone=patch_hormone,
             collect_telemetry=collect_telemetry,
         )
-        refined_patches = patch_state.view(b, k, c, ph, pw)
+        refined_patches = patch_state.reshape(b, k, c, ph, pw)
 
         foveated_field = self.amr.assemble_foveated_field(u_16, refined_patches, amr_out)
         eq_total = (eq_coarse + eq_macro + eq_fine) / 3.0

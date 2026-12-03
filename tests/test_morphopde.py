@@ -169,6 +169,14 @@ def test_planarian_regeneration_and_bf16_amp_safety():
     assert regen.mask_token.grad is not None
     assert all(p.grad is None for p in ema.ema.parameters())
 
+    # Verify channels_last memory format produces numerically identical outputs
+    clf.eval()
+    with torch.no_grad():
+        y_nchw = clf(x)
+        clf_cl = clf.to(memory_format=torch.channels_last)
+        y_nhwc = clf_cl(x.to(memory_format=torch.channels_last))
+        assert (y_nchw - y_nhwc).abs().max().item() < 1e-4
+
 
 def test_sequential_imagenet_shards_roundtrip_and_topk_kd(tmp_path):
     """Verify sequential .msh shard packing + streaming ShardedImageNetDataset + embedded Top-K KD."""
