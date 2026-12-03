@@ -22,9 +22,10 @@ from morphodet.genome import (
 def encode_genome_vector(genome: MorphoGenome) -> np.ndarray:
     """Encode a ``MorphoGenome`` into a fixed-length normalized numerical vector."""
     feats: List[float] = [
-        genome.channels / 128.0,
-        genome.fine_stem_channels / 48.0,
+        genome.channels / 256.0,
+        genome.fine_stem_channels / 64.0,
         genome.coarse_steps / 6.0,
+        genome.macro_steps / 4.0,
         genome.fine_steps / 6.0,
         genome.keep_ratio,
         genome.num_agents / 128.0,
@@ -35,6 +36,12 @@ def encode_genome_vector(genome: MorphoGenome) -> np.ndarray:
         genome.forage_points / 8.0,
         1.0 if genome.lateral_inhibition else 0.0,
         genome.num_heads / 8.0,
+        genome.epigenetic_rank / 32.0,
+        genome.warehouse_cells / 8.0,
+        genome.hyper_streams / 2.0,
+        1.0 if genome.use_rep_perception else 0.0,
+        1.0 if genome.use_macro_sh_attn else 0.0,
+        1.0 if genome.use_soft_recursion else 0.0,
     ]
     # Multi-hot perception ops
     for op in VALID_PERCEPTION_OPS:

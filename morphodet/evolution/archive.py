@@ -169,7 +169,7 @@ class MAPElitesArchive:
         ]
         for e in frontier:
             g = e.genome
-            dna = f"C={g.channels} T={g.coarse_steps}+{g.fine_steps} K={g.keep_ratio:.2f} N={g.num_agents} {g.mixing_op}"
+            dna = g.summary()
             lines.append(
                 f"{g.genome_id():<12} | {e.params:>9,d} | {e.gflops:>7.3f} | "
                 f"{e.latency_ms:>8.2f} | {e.accuracy_score:>6.3f} | {e.fitness:>7.3f} | {dna}"

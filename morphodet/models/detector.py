@@ -1,16 +1,18 @@
-"""Full MorphoDet Organism: Assembling Stages 0-4 from a MorphoGenome.
+"""Full MorphoDet Organism: Assembling Stages 0-4 from a MorphoGenome (v1.0 & v2 Bio-DNA).
 
 Pipeline:
-    Stage 0: RetinaStem -> (coarse_grid [stride 16], fine_cache [stride 8])
-    Stage 1: Shared MorphoCell DNA (T_coarse steps on coarse_grid)
-    Stage 2: Apoptosis Gate (Top-K structured sparsity) + Mitosis (1->4) + Retina Injection
-    Stage 3: Shared MorphoCell DNA (T_fine steps on surviving K 4x4 fine patches) -> Foveated Canvas
-    Stage 4: Competitive Hunter Agents (Active Foraging + Lateral Inhibition) -> NMS-free Detections
+    Stage 0:  RetinaStem -> (coarse_grid [stride 16], fine_cache [stride 8])
+    Stage 1:  Shared MorphoCell DNA (T_coarse steps on coarse_grid + optional Hyper-Connections/SoftMoR)
+    Stage 1b: Optional MacroMorphoStage (T_macro steps on stride-32 + SHViT Single-Head Attention)
+    Stage 2:  Apoptosis Gate (Top-K structured sparsity) + Mitosis (1->4) + Retina Injection
+    Stage 3:  Shared MorphoCell DNA (T_fine steps on surviving K 4x4 fine patches) -> Foveated Canvas
+    Stage 4:  Competitive Hunter Agents (Active Foraging + Lateral Inhibition) -> NMS-free Detections
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -18,12 +20,14 @@ import torch.nn as nn
 from morphodet.genome import MorphoGenome
 from morphodet.models.agents import CompetitiveHunterAgents
 from morphodet.models.apoptosis import ApoptosisMitosisModule
-from morphodet.models.morpho_cell import MorphoCell
+from morphodet.models.morpho_cell import MacroMorphoStage, MorphoCell
 from morphodet.models.retina_stem import RetinaStem
 
 
 class MorphoDet(nn.Module):
     """Ultra-Tiny Sparse Morphogenetic Object Detector built from a ``MorphoGenome``."""
+
+    BACKBONE_PREFIXES = ("retina.", "morpho_cell.", "macro_stage.", "apoptosis.")
 
     def __init__(
         self,
@@ -42,7 +46,7 @@ class MorphoDet(nn.Module):
             coarse_channels=g.channels,
         )
 
-        # Stage 1 & Stage 3: Single Weight-Shared MorphoCell DNA
+        # Stage 1, 1b & Stage 3: Single Weight-Shared MorphoCell Bio-DNA
         self.morpho_cell = MorphoCell(
             channels=g.channels,
             total_steps=g.total_morpho_steps,
@@ -51,6 +55,22 @@ class MorphoDet(nn.Module):
             expand_ratio=g.expand_ratio,
             use_step_film=g.use_step_film,
             use_hormonal_context=g.use_hormonal_context,
+            epigenetic_rank=g.epigenetic_rank,
+            warehouse_cells=g.warehouse_cells,
+            hyper_streams=g.hyper_streams,
+            use_rep_perception=g.use_rep_perception,
+            use_soft_recursion=g.use_soft_recursion,
+        )
+
+        # Stage 1b: Optional Stride-32 Macro Stage + SHViT Single-Head Attention
+        self.macro_stage: Optional[MacroMorphoStage] = (
+            MacroMorphoStage(
+                channels=g.channels,
+                macro_steps=g.macro_steps,
+                use_sh_attn=g.use_macro_sh_attn,
+            )
+            if g.macro_steps > 0
+            else None
         )
 
         # Stage 2: Apoptosis Gate + Mitosis (1->4) + Foveated Assembly
@@ -79,6 +99,63 @@ class MorphoDet(nn.Module):
         num_classes = int(model_cfg.get("num_classes", 80))
         return cls(genome=genome, num_classes=num_classes)
 
+    def deploy_reparameterize(self) -> None:
+        """Fuse RepDepthwiseConv training branches into single inference convs."""
+        self.morpho_cell.reparameterize()
+
+    def load_pretrained_backbone(
+        self,
+        checkpoint_path: str | Path,
+        map_location: str | torch.device = "cpu",
+    ) -> Tuple[List[str], List[str]]:
+        """Load ImageNet-1K pretrained Bio-DNA backbone weights (Stages 0-3) into MorphoDet.
+
+        Accepts checkpoints saved by ``scripts/pretrain_imagenet.py`` (either
+        ``backbone_state_dict``, ``ema_state_dict``, or ``model_state_dict``).
+
+        Returns:
+            ``(loaded_keys, skipped_keys)``
+        """
+        ckpt = torch.load(checkpoint_path, map_location=map_location, weights_only=False)
+        if "backbone_state_dict" in ckpt:
+            src_sd = ckpt["backbone_state_dict"]
+        elif "ema_state_dict" in ckpt:
+            src_sd = ckpt["ema_state_dict"]
+        elif "model_state_dict" in ckpt:
+            src_sd = ckpt["model_state_dict"]
+        else:
+            src_sd = ckpt
+
+        dst_sd = self.state_dict()
+        loaded: List[str] = []
+        skipped: List[str] = []
+        to_load: Dict[str, torch.Tensor] = {}
+
+        for k, v in src_sd.items():
+            if not k.startswith(self.BACKBONE_PREFIXES):
+                continue
+            if k in dst_sd and dst_sd[k].shape == v.shape:
+                to_load[k] = v
+                loaded.append(k)
+            else:
+                skipped.append(k)
+
+        self.load_state_dict(to_load, strict=False)
+        return loaded, skipped
+
+    def backbone_and_head_parameters(self) -> Tuple[List[nn.Parameter], List[nn.Parameter]]:
+        """Split parameters into ``(backbone_params, head_params)`` for differential LR fine-tuning."""
+        bb_params: List[nn.Parameter] = []
+        head_params: List[nn.Parameter] = []
+        for name, p in self.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name.startswith(self.BACKBONE_PREFIXES):
+                bb_params.append(p)
+            else:
+                head_params.append(p)
+        return bb_params, head_params
+
     def forward(
         self,
         images: torch.Tensor,
@@ -88,51 +165,29 @@ class MorphoDet(nn.Module):
         num_dn_groups: int = 3,
         extra_fine_steps: int = 0,
     ) -> Dict[str, Any]:
-        """Run full morphogenetic forward pass.
-
-        Args:
-            images: Normalized RGB batch ``[B, 3, H, W]`` (``H, W`` divisible by 32).
-            return_trajectory: If True, returns intermediate coarse/foveated features
-                for Frozen Teacher Feature Trajectory Distillation or visualization.
-            targets: Optional ground-truth target list; when provided during training
-                with ``use_cdn=True``, enables Contrastive Denoising (CDN) agents
-                (0 extra parameters at inference).
-            use_cdn: Enable Contrastive Denoising when ``self.training`` and ``targets`` given.
-            num_dn_groups: Number of positive+negative denoising groups during training.
-            extra_fine_steps: Optional adaptive test-time compute steps (DEQDet/CTM style)
-                executed using the exact same weight-shared ``MorphoCell`` DNA.
-
-        Returns:
-            Dictionary with keys:
-            - ``pred_logits``: ``[B, N, num_classes]``
-            - ``pred_boxes``: ``[B, N, 4]`` in normalized ``(cx, cy, w, h)``
-            - ``pred_dist_logits``: ``[B, N, 4, reg_max+1]`` D-FINE FDR box distributions
-            - ``vitality_logits``: ``[B, 1, H/16, W/16]``
-            - ``equilibrium_residual``: scalar DEQ fixed-point contraction residual
-            - ``top_indices``: ``[B, K]`` surviving macro-tile indices
-            - ``top_scores``: ``[B, K]`` survival scores
-            - ``aux_outputs``: intermediate agent step predictions
-            - ``dn_outputs``: optional CDN training outputs (None at inference)
-            - (optional) ``coarse_features``, ``foveated_features``, ``trajectory``
-        """
+        """Run full morphogenetic forward pass."""
         g = self.genome
 
         # Stage 0: Retina Stem
         coarse_state, fine_cache = self.retina(images)
 
-        trajectory: List[torch.Tensor] = []
-
         # Stage 1: Coarse Peripheral Morphogenesis (Weight-Shared DNA, t = 0..T_coarse-1)
-        coarse_prev = coarse_state
-        for t in range(g.coarse_steps):
-            coarse_prev = coarse_state
-            coarse_state = self.morpho_cell(coarse_state, step_idx=t)
-            if return_trajectory:
-                trajectory.append(coarse_state)
+        coarse_state, coarse_prev, trajectory = self.morpho_cell.run_sequence(
+            coarse_state,
+            num_steps=g.coarse_steps,
+            step_offset=0,
+            return_trajectory=return_trajectory,
+        )
 
         coarse_eq = (coarse_state.float() - coarse_prev.float()).pow(2).mean() / (
             coarse_prev.detach().float().pow(2).mean() + 1e-4
         )
+
+        # Stage 1b: Optional Stride-32 Macro Morphogenesis + SHViT Single-Head Attention
+        if self.macro_stage is not None:
+            coarse_state, _ = self.macro_stage(
+                coarse_state, self.morpho_cell, step_offset=g.coarse_steps
+            )
 
         # Stage 2: Diversity-Aware Apoptosis Gate (Top-K) + Mitosis (1->4) + Retina Cache Injection
         apoptosis_out = self.apoptosis(coarse_state, fine_cache)
@@ -148,13 +203,15 @@ class MorphoDet(nn.Module):
 
         # Stage 3: Fine Foveated Morphogenesis (SAME Weight-Shared DNA + optional adaptive steps)
         patch_state = apoptosis_out.fine_patches.view(b * k, c, ph, pw)
-        patch_prev = patch_state
         total_fine = g.fine_steps + max(0, int(extra_fine_steps))
-        for dt in range(total_fine):
-            patch_prev = patch_state
-            patch_state = self.morpho_cell(
-                patch_state, step_idx=g.coarse_steps + dt, global_hormone=patch_hormone
-            )
+        fine_offset = g.coarse_steps + g.macro_steps
+        patch_state, patch_prev, _ = self.morpho_cell.run_sequence(
+            patch_state,
+            num_steps=total_fine,
+            step_offset=fine_offset,
+            global_hormone=patch_hormone,
+            return_trajectory=False,
+        )
         refined_patches = patch_state.view(b, k, c, ph, pw)
 
         fine_eq = (patch_state.float() - patch_prev.float()).pow(2).mean() / (
@@ -250,12 +307,13 @@ class MorphoDet(nn.Module):
 
     def parameter_breakdown(self) -> Dict[str, int]:
         """Return exact parameter counts per biological stage."""
-        def _count(m: nn.Module) -> int:
-            return sum(p.numel() for p in m.parameters())
+        def _count(m: Optional[nn.Module]) -> int:
+            return 0 if m is None else sum(p.numel() for p in m.parameters())
 
         breakdown = {
             "stage0_retina": _count(self.retina),
             "stage1_3_shared_morphocell": _count(self.morpho_cell),
+            "stage1b_macro_stage": _count(self.macro_stage),
             "stage2_apoptosis_mitosis": _count(self.apoptosis),
             "stage4_competitive_agents": _count(self.agents),
         }

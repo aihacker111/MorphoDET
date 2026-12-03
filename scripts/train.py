@@ -85,7 +85,20 @@ def build_lr_lambda(warmup_steps: int, total_steps: int, min_lr_ratio: float = 0
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train a MorphoDet v1.0 organism.")
     parser.add_argument("--config", type=str, default=str(ROOT / "configs" / "morphodet_tiny.yaml"))
+    parser.add_argument("--tier", type=str, default="", choices=["", "micro", "pico", "nano"], help="Optional Bio-DNA v2 preset tier")
     parser.add_argument("--genome-json", type=str, default="", help="Optional evolved genome JSON file")
+    parser.add_argument(
+        "--pretrained-backbone",
+        type=str,
+        default="",
+        help="Optional ImageNet-1K pretrained checkpoint (.pt) from scripts/pretrain_imagenet.py",
+    )
+    parser.add_argument(
+        "--backbone-lr-mult",
+        type=float,
+        default=-1.0,
+        help="LR multiplier for pretrained backbone (-1 = auto: 0.2 with --pretrained-backbone, 1.0 otherwise)",
+    )
     parser.add_argument(
         "--dataset",
         type=str,
@@ -259,19 +272,38 @@ def main() -> None:
         **val_extra,
     )
 
+    # Resolve MorphoGenome: explicit --genome-json > --tier > --pretrained-backbone genome > YAML config
+    pretrained_ckpt_meta = None
+    if args.pretrained_backbone:
+        pretrained_ckpt_meta = torch.load(args.pretrained_backbone, map_location="cpu", weights_only=False)
+
     if args.genome_json:
         genome = MorphoGenome.from_json(Path(args.genome_json).read_text(encoding="utf-8"))
+    elif args.tier:
+        genome = MorphoGenome.preset(args.tier)
+    elif pretrained_ckpt_meta is not None and "genome" in pretrained_ckpt_meta:
+        genome = MorphoGenome.from_dict(pretrained_ckpt_meta["genome"])
     else:
         genome = MorphoGenome.from_dict(model_cfg.get("genome", {}))
 
     model = MorphoDet(genome=genome, num_classes=num_classes).to(device)
+    if args.pretrained_backbone:
+        loaded_keys, skipped_keys = model.load_pretrained_backbone(args.pretrained_backbone, map_location=device)
+        in_top1 = pretrained_ckpt_meta.get("val_top1", -1.0) if isinstance(pretrained_ckpt_meta, dict) else -1.0
+        top1_str = f", ImageNet Top1={in_top1*100:.2f}%" if in_top1 >= 0.0 else ""
+        print(
+            f"Pretrained Bio-DNA Backbone: LOADED {args.pretrained_backbone} "
+            f"({len(loaded_keys)} tensors loaded, {len(skipped_keys)} skipped{top1_str})",
+            flush=True,
+        )
+
     total_params, _ = count_parameters(model)
     bs_str = f"{batch_size}x{grad_accum}={eff_batch_size}" if grad_accum > 1 else f"{batch_size}"
     print(
-        f"Training MorphoDet v1.0 (id={genome.genome_id()}) | params={total_params:,d} "
+        f"Training MorphoDet v2 (id={genome.genome_id()}) | params={total_params:,d} "
         f"| img={img_size} | bs={bs_str} | classes={num_classes} | aug={aug_preset} (warmup={warmup_epochs}, close={close_mosaic_epochs}) "
         f"| CDN={'ON' if use_cdn else 'OFF'} | O2M={'ON' if use_o2m else 'OFF'} | EMA={'ON' if use_ema else 'OFF'} "
-        f"| AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} | device={device}",
+        f"| AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} | device={device} | {genome.summary()}",
         flush=True,
     )
 
@@ -287,12 +319,13 @@ def main() -> None:
         weight_eq=float(lw.get("eq", 0.05)),
     )
 
-    params_to_opt = list(model.parameters())
+    bb_params, head_params = model.backbone_and_head_parameters()
+    extra_head_params: list[torch.nn.Parameter] = []
 
     o2m_head: Optional[DenseO2MAuxHead] = None
     if use_o2m:
         o2m_head = DenseO2MAuxHead(in_channels=genome.channels, num_classes=num_classes).to(device)
-        params_to_opt += list(o2m_head.parameters())
+        extra_head_params += list(o2m_head.parameters())
 
     distiller: Optional[FrozenTeacherDistiller] = None
     teacher_spec = args.teacher.strip() or ("synthetic" if args.distill else "")
@@ -308,13 +341,20 @@ def main() -> None:
             weight_feature=float(lw.get("distill_feature", 1.0)),
             weight_vitality=float(lw.get("distill_vitality", 0.5)),
         ).to(device)
-        params_to_opt += [p for p in distiller.parameters() if p.requires_grad]
+        extra_head_params += [p for p in distiller.parameters() if p.requires_grad]
         print(
             f"Frozen Teacher Distillation: ENABLED ({teacher_spec}, teacher_dim={teacher.out_channels})",
             flush=True,
         )
 
-    optimizer = torch.optim.AdamW(params_to_opt, lr=lr, weight_decay=weight_decay)
+    bb_lr_mult = args.backbone_lr_mult if args.backbone_lr_mult > 0.0 else (0.2 if args.pretrained_backbone else 1.0)
+    params_to_opt = bb_params + head_params + extra_head_params
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": head_params + extra_head_params, "lr": lr, "weight_decay": weight_decay},
+            {"params": bb_params, "lr": lr * bb_lr_mult, "weight_decay": weight_decay},
+        ]
+    )
     num_batches = max(len(train_loader), 1)
     opt_steps_per_epoch = max(1, math.ceil(num_batches / grad_accum))
     total_steps = epochs * opt_steps_per_epoch
