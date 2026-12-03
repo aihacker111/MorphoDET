@@ -184,6 +184,11 @@ def main() -> None:
     ema_decay = args.ema_decay if args.ema_decay > 0.0 else float(train_cfg.get("ema_decay", 0.998))
 
     device = select_device(args.device)
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
     use_cdn = not args.no_cdn
     use_o2m = not args.no_o2m
     use_ema = not args.no_ema
@@ -230,6 +235,10 @@ def main() -> None:
 
     num_workers = args.num_workers if device.type == "cuda" else 0
     pin_memory = device.type == "cuda"
+    # Note: train_loader keeps persistent_workers=False so DEIM 3-stage aug switching
+    # (warmup -> dense -> finetune) propagates cleanly to worker processes every epoch.
+    train_extra = {"prefetch_factor": 4} if num_workers > 0 else {}
+    val_extra = {"persistent_workers": True, "prefetch_factor": 4} if num_workers > 0 else {}
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
@@ -238,6 +247,7 @@ def main() -> None:
         pin_memory=pin_memory,
         collate_fn=detection_collate_fn,
         drop_last=(len(train_ds) > batch_size),
+        **train_extra,
     )
     val_loader = DataLoader(
         val_ds,
@@ -246,6 +256,7 @@ def main() -> None:
         num_workers=num_workers,
         pin_memory=pin_memory,
         collate_fn=detection_collate_fn,
+        **val_extra,
     )
 
     if args.genome_json:
@@ -353,9 +364,10 @@ def main() -> None:
         model.train()
         if o2m_head is not None:
             o2m_head.train()
-        running_loss = 0.0
-        running_vit = 0.0
-        running_o2m = 0.0
+        running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+        running_vit_t = torch.zeros((), device=device, dtype=torch.float32)
+        running_o2m_t = torch.zeros((), device=device, dtype=torch.float32)
+        log_interval = 10 if num_batches >= 50 else 1
 
         optimizer.zero_grad(set_to_none=True)
         for step, (images, targets) in enumerate(train_loader, start=1):
@@ -380,7 +392,7 @@ def main() -> None:
                 if o2m_head is not None:
                     o2m_losses = o2m_head(outputs["foveated_features"], targets)
                     loss = loss + o2m_weight * o2m_losses["loss_o2m"]
-                    running_o2m += float(o2m_losses["loss_o2m"].item())
+                    running_o2m_t = running_o2m_t + o2m_losses["loss_o2m"].detach().float()
 
                 if distiller is not None:
                     loss = loss + distiller(images, outputs)["loss_distill"]
@@ -399,26 +411,29 @@ def main() -> None:
                 if ema is not None:
                     ema.update(model)
 
-            running_loss += float(loss.item())
-            running_vit += float(losses["loss_vitality"].item())
+            running_loss_t = running_loss_t + loss.detach().float()
+            running_vit_t = running_vit_t + losses["loss_vitality"].detach().float()
 
-            if is_tty:
+            if is_tty and (step == 1 or step % log_interval == 0 or step == num_batches):
                 elapsed = time.perf_counter() - t0
                 steps_per_sec = step / max(elapsed, 1e-6)
                 eta_sec = (num_batches - step) / max(steps_per_sec, 1e-6)
                 bar = render_progress_bar(step, num_batches, width=20)
                 cur_lr = optimizer.param_groups[0]["lr"]
+                avg_loss = float(running_loss_t.item()) / step
+                avg_vit = float(running_vit_t.item()) / step
+                avg_o2m = float(running_o2m_t.item()) / step
                 print(
                     f"\rEpoch {epoch:03d}/{epochs:03d} [{stage:8s}] {bar} "
                     f"{steps_per_sec:.1f}it/s eta={format_duration(eta_sec)} "
-                    f"lr={cur_lr:.2e} loss={running_loss/step:.3f} vit={running_vit/step:.3f} o2m={running_o2m/step:.3f}\033[K",
+                    f"lr={cur_lr:.2e} loss={avg_loss:.3f} vit={avg_vit:.3f} o2m={avg_o2m:.3f}\033[K",
                     end="",
                     flush=True,
                 )
 
-        train_loss = running_loss / num_batches
-        train_vit = running_vit / num_batches
-        train_o2m = running_o2m / num_batches
+        train_loss = float(running_loss_t.item()) / num_batches
+        train_vit = float(running_vit_t.item()) / num_batches
+        train_o2m = float(running_o2m_t.item()) / num_batches
 
         # Periodic validation with full 12-metric COCO Evaluator
         should_eval = (epoch % max(1, args.eval_interval) == 0) or (epoch == epochs)

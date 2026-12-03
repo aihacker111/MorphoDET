@@ -49,15 +49,18 @@ class HungarianMatcher(nn.Module):
             List of ``(pred_indices, target_indices)`` int64 tensor pairs per batch item.
         """
         batch_size = pred_logits.shape[0]
-        indices: List[Tuple[torch.Tensor, torch.Tensor]] = []
         eps = 1e-6
+
+        # Compute all per-image cost matrices on GPU first, then perform ONE single GPU->CPU sync
+        cost_mats: List[torch.Tensor] = []
+        sizes: List[int] = []
 
         for b in range(batch_size):
             tgt_ids = targets[b]["labels"]
             tgt_boxes = targets[b]["boxes"].float()
-            if tgt_ids.numel() == 0:
-                empty = torch.empty(0, dtype=torch.int64)
-                indices.append((empty, empty))
+            m = int(tgt_ids.numel())
+            sizes.append(m)
+            if m == 0:
                 continue
 
             out_prob = pred_logits[b].float().sigmoid()  # [N, C]
@@ -79,12 +82,28 @@ class HungarianMatcher(nn.Module):
                 box_cxcywh_to_xyxy(tgt_boxes),
             )
 
-            cost_matrix = (
+            cost_mats.append(
                 self.cost_class * cost_cls
                 + self.cost_bbox * cost_bbox
                 + self.cost_giou * cost_giou
             )
-            cost_np = cost_matrix.detach().cpu().numpy()
+
+        if not cost_mats:
+            empty = torch.empty(0, dtype=torch.int64)
+            return [(empty, empty) for _ in range(batch_size)]
+
+        # Single bulk GPU -> CPU transfer for the entire batch
+        all_costs_np = torch.cat(cost_mats, dim=1).detach().cpu().numpy()
+
+        indices: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        offset = 0
+        for m in sizes:
+            if m == 0:
+                empty = torch.empty(0, dtype=torch.int64)
+                indices.append((empty, empty))
+                continue
+            cost_np = all_costs_np[:, offset : offset + m]
+            offset += m
             row_ind, col_ind = linear_sum_assignment(cost_np)
             indices.append(
                 (

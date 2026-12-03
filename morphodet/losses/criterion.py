@@ -32,7 +32,7 @@ def matchability_aware_loss(
     inputs: torch.Tensor,
     target_score: torch.Tensor,
     pos_mask: torch.Tensor,
-    num_boxes: float,
+    num_boxes: float | torch.Tensor,
     alpha: float = 0.75,
     gamma: float = 1.5,
 ) -> torch.Tensor:
@@ -49,7 +49,8 @@ def matchability_aware_loss(
     scaled_target = torch.where(pos_mask, target_score.clamp(0.0, 1.0).pow(gamma), torch.zeros_like(target_score))
     weight = pos_f + alpha * (prob**gamma) * (1.0 - pos_f)
     bce = F.binary_cross_entropy_with_logits(inputs, scaled_target, reduction="none")
-    return (bce * weight).sum() / max(num_boxes, 1.0)
+    denom = num_boxes.clamp(min=1.0) if isinstance(num_boxes, torch.Tensor) else max(float(num_boxes), 1.0)
+    return (bce * weight).sum() / denom
 
 
 # Backward-compatible alias used by DenseO2MAuxHead
@@ -86,22 +87,26 @@ def build_vitality_target(
     xs = (torch.arange(grid_w, device=device, dtype=torch.float32) + 0.5) / float(grid_w)
     grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
 
+    gx = grid_x.unsqueeze(0)  # [1, gh, gw]
+    gy = grid_y.unsqueeze(0)
     for b, tgt in enumerate(targets):
-        boxes = tgt["boxes"]
+        boxes = tgt["boxes"].to(device=device, dtype=torch.float32)
         if boxes.numel() == 0:
             continue
-        xyxy = box_cxcywh_to_xyxy(boxes)
-        for m in range(xyxy.shape[0]):
-            x1, y1, x2, y2 = xyxy[m]
-            cx, cy, bw, bh = boxes[m]
-            inside = (grid_x >= x1) & (grid_x <= x2) & (grid_y >= y1) & (grid_y <= y2)
-            sigma_x = torch.clamp(bw * 0.5, min=1.0 / grid_w)
-            sigma_y = torch.clamp(bh * 0.5, min=1.0 / grid_h)
-            gauss = torch.exp(
-                -0.5 * (((grid_x - cx) / sigma_x) ** 2 + ((grid_y - cy) / sigma_y) ** 2)
-            )
-            obj_mask = torch.where(inside, torch.ones_like(gauss), gauss)
-            heatmap[b, 0] = torch.maximum(heatmap[b, 0], obj_mask)
+        xyxy = box_cxcywh_to_xyxy(boxes)  # [M, 4]
+        x1 = xyxy[:, 0:1, None]
+        y1 = xyxy[:, 1:2, None]
+        x2 = xyxy[:, 2:3, None]
+        y2 = xyxy[:, 3:4, None]
+        cx = boxes[:, 0:1, None]
+        cy = boxes[:, 1:2, None]
+        sigma_x = torch.clamp(boxes[:, 2:3, None] * 0.5, min=1.0 / grid_w)
+        sigma_y = torch.clamp(boxes[:, 3:4, None] * 0.5, min=1.0 / grid_h)
+
+        inside = (gx >= x1) & (gx <= x2) & (gy >= y1) & (gy <= y2)
+        gauss = torch.exp(-0.5 * (((gx - cx) / sigma_x) ** 2 + ((gy - cy) / sigma_y) ** 2))
+        obj_mask = torch.where(inside, torch.ones_like(gauss), gauss)  # [M, gh, gw]
+        heatmap[b, 0] = obj_mask.amax(dim=0)
 
     return heatmap
 
@@ -204,7 +209,7 @@ class MorphoDetCriterion(nn.Module):
             return dn_logits.sum() * 0.0
 
         pos_in_valid = dn_pos_mask[dn_valid_mask]
-        num_pos = max(float(pos_in_valid.sum().item()), 1.0)
+        num_pos = pos_in_valid.sum().to(torch.float32).clamp(min=1.0)
 
         target_scores = torch.zeros_like(valid_logits, dtype=torch.float32)
         pos_mask_cls = torch.zeros_like(valid_logits, dtype=torch.bool)

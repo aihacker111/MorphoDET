@@ -102,3 +102,25 @@ def elementwise_generalized_box_iou(
     wh = (rb - lt).clamp(min=0.0)
     enc_area = wh[:, 0] * wh[:, 1]
     return iou - (enc_area - union) / enc_area.clamp(min=eps)
+
+
+def batched_box_iou(
+    boxes1_xyxy: torch.Tensor,
+    boxes2_xyxy: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Compute batched pairwise IoU ``[B, N, M]`` for ``[B, N, 4]`` and ``[B, M, 4]`` xyxy boxes."""
+    area1 = (boxes1_xyxy[..., 2] - boxes1_xyxy[..., 0]).clamp(min=0.0) * (
+        boxes1_xyxy[..., 3] - boxes1_xyxy[..., 1]
+    ).clamp(min=0.0)  # [B, N]
+    area2 = (boxes2_xyxy[..., 2] - boxes2_xyxy[..., 0]).clamp(min=0.0) * (
+        boxes2_xyxy[..., 3] - boxes2_xyxy[..., 1]
+    ).clamp(min=0.0)  # [B, M]
+
+    lt = torch.max(boxes1_xyxy[:, :, None, :2], boxes2_xyxy[:, None, :, :2])  # [B, N, M, 2]
+    rb = torch.min(boxes1_xyxy[:, :, None, 2:], boxes2_xyxy[:, None, :, 2:])  # [B, N, M, 2]
+
+    wh = (rb - lt).clamp(min=0.0)
+    inter = wh[..., 0] * wh[..., 1]  # [B, N, M]
+    union = area1[:, :, None] + area2[:, None, :] - inter
+    return inter / union.clamp(min=eps)

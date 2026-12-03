@@ -91,8 +91,8 @@ class DenseO2MAuxHead(nn.Module):
 
         target_scores = torch.zeros_like(pred_cls)
         pos_mask = torch.zeros_like(pred_cls, dtype=torch.bool)
-        pos_pred_boxes = []
-        pos_tgt_boxes = []
+        pos_l1_sum = pred_cls.new_zeros(())
+        pos_giou_sum = pred_cls.new_zeros(())
 
         for bi, tgt in enumerate(targets):
             gt_boxes = tgt["boxes"].to(device=device, dtype=dtype)  # [M, 4] cxcywh
@@ -122,37 +122,30 @@ class DenseO2MAuxHead(nn.Module):
             )
             min_area, matched_gt = area_mat.min(dim=1)  # [HW]
             cell_pos = min_area < 1e8  # [HW]
+            cell_pos_f = cell_pos.to(dtype)
 
-            if not cell_pos.any():
-                continue
-
-            pos_cell_idx = torch.where(cell_pos)[0]
-            assigned_gt_idx = matched_gt[pos_cell_idx]
-            p_boxes = pred_xyxy[bi, pos_cell_idx]
-            t_boxes = gt_xyxy[assigned_gt_idx]
-            t_labels = gt_labels[assigned_gt_idx]
+            # Pure GPU masked ops (zero .any() / torch.where / .item() CUDA sync stalls)
+            p_boxes = pred_xyxy[bi]
+            t_boxes = gt_xyxy[matched_gt]
+            t_labels = gt_labels[matched_gt]
 
             with torch.no_grad():
                 ious, _ = elementwise_box_iou(p_boxes, t_boxes)
-                quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)).to(dtype)
+                quality = (0.25 + 0.75 * ious.clamp(0.0, 1.0)) * cell_pos_f
 
-            target_scores[bi, pos_cell_idx, t_labels] = quality
-            pos_mask[bi, pos_cell_idx, t_labels] = True
-            pos_pred_boxes.append(p_boxes)
-            pos_tgt_boxes.append(t_boxes)
+            lbl_idx = t_labels.unsqueeze(1)
+            target_scores[bi].scatter_(1, lbl_idx, quality.unsqueeze(1))
+            pos_mask[bi].scatter_(1, lbl_idx, cell_pos.unsqueeze(1))
 
-        num_pos = max(float(pos_mask.sum().item()), 1.0)
+            pos_l1_sum = pos_l1_sum + (
+                F.l1_loss(p_boxes, t_boxes, reduction="none").sum(dim=-1) * cell_pos_f
+            ).sum()
+            giou = elementwise_generalized_box_iou(p_boxes, t_boxes)
+            pos_giou_sum = pos_giou_sum + ((1.0 - giou) * cell_pos_f).sum()
+
+        num_pos = pos_mask.sum().to(dtype).clamp(min=1.0)
         loss_cls = varifocal_loss(pred_cls, target_scores, pos_mask, num_boxes=num_pos)
-
-        if pos_pred_boxes:
-            pb = torch.cat(pos_pred_boxes, dim=0)
-            tb = torch.cat(pos_tgt_boxes, dim=0)
-            loss_l1 = F.l1_loss(pb, tb, reduction="sum") / num_pos
-            giou = elementwise_generalized_box_iou(pb, tb)
-            loss_giou = (1.0 - giou).sum() / num_pos
-            loss_box = loss_l1 + loss_giou
-        else:
-            loss_box = pred_cls.sum() * 0.0
+        loss_box = (pos_l1_sum + pos_giou_sum) / num_pos
 
         loss_o2m = self.weight_cls * loss_cls + self.weight_box * loss_box
         return {

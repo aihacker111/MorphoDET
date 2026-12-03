@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from morphodet.losses.box_ops import box_cxcywh_to_xyxy, box_iou
+from morphodet.losses.box_ops import batched_box_iou, box_cxcywh_to_xyxy
 
 
 def inverse_sigmoid(x: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
@@ -55,7 +55,6 @@ class LateralInhibitionLayer(nn.Module):
 
     def _compute_geo_features(self, boxes: torch.Tensor) -> torch.Tensor:
         """Compute pairwise ``[dx, dy, log(wi/wj), log(hi/hj), IoU]`` for ``[B, N, 4]`` boxes."""
-        b = boxes.shape[0]
         cx, cy, w, h = boxes.unbind(-1)
         w_safe = w.clamp(min=1e-4)
         h_safe = h.clamp(min=1e-4)
@@ -66,11 +65,7 @@ class LateralInhibitionLayer(nn.Module):
         dh = torch.log(h_safe.unsqueeze(2) / h_safe.unsqueeze(1))
 
         xyxy = box_cxcywh_to_xyxy(boxes)  # [B, N, 4]
-        ious = []
-        for bi in range(b):
-            iou_mat, _ = box_iou(xyxy[bi], xyxy[bi])
-            ious.append(iou_mat)
-        iou_tensor = torch.stack(ious, dim=0)  # [B, N, N]
+        iou_tensor = batched_box_iou(xyxy, xyxy)  # [B, N, N]
 
         geo = torch.stack(
             [dx.clamp(-4, 4), dy.clamp(-4, 4), dw.clamp(-4, 4), dh.clamp(-4, 4), iou_tensor],
@@ -149,43 +144,33 @@ class WTALateralInhibition(nn.Module):
         boxes: torch.Tensor,
         attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Apply differentiable Winner-Take-All inhibition to ``[B, N, C]`` logits (AMP-safe FP32)."""
+        """Apply fully-batched differentiable WTA inhibition to ``[B, N, C]`` logits (zero GPU sync)."""
         orig_dtype = logits.dtype
         logits_f = logits.float()
-        b, n, _ = logits_f.shape
+        b, n, c = logits_f.shape
         tau = self.iou_thresh.float()
         temp = self.temp.float()
         lam = self.strength.float()
         xyxy = box_cxcywh_to_xyxy(boxes.detach().float())  # [B, N, 4]
 
-        eye = torch.eye(n, device=logits.device, dtype=torch.bool)
-        out_list: List[torch.Tensor] = []
+        iou_mat = batched_box_iou(xyxy, xyxy)  # [B, N, N]
+        eye = torch.eye(n, device=logits.device, dtype=torch.bool).unsqueeze(0)
+        iou_mat = iou_mat.masked_fill(eye, 0.0)
+        if attn_mask is not None:
+            iou_mat = iou_mat.masked_fill(attn_mask.unsqueeze(0), 0.0)
 
-        for bi in range(b):
-            iou_mat, _ = box_iou(xyxy[bi], xyxy[bi])  # [N, N]
-            iou_mat = iou_mat.masked_fill(eye, 0.0)
-            if attn_mask is not None:
-                iou_mat = iou_mat.masked_fill(attn_mask, 0.0)
+        overlap = F.relu(iou_mat - tau) / (1.0 - tau + 1e-6)  # [B, N, N]
 
-            overlap = F.relu(iou_mat - tau) / (1.0 - tau + 1e-6)  # [N, N]
-            max_deg = int((overlap > 0).sum(dim=1).max().item())
+        # Sparse top-K overlapping neighbors across entire batch: O(B*N*K*C), zero .item() GPU sync
+        k_nbr = min(16, n)
+        top_ov, top_j = torch.topk(overlap, k=k_nbr, dim=-1)  # [B, N, K]
+        flat_j = top_j.reshape(b, n * k_nbr, 1).expand(-1, -1, c)
+        s_nbr = torch.gather(logits_f, dim=1, index=flat_j).view(b, n, k_nbr, c)
+        diff = s_nbr - logits_f.unsqueeze(2)  # [B, N, K, C] = s[j, c] - s[i, c]
+        dominance = F.relu(torch.tanh(diff / temp))
 
-            s = logits_f[bi]  # [N, C]
-            if max_deg == 0:
-                out_list.append(s)
-                continue
-
-            # Sparse-neighbor dominance: O(N*K*C) memory instead of O(N^2*C)
-            k_nbr = min(max_deg, 32)
-            top_ov, top_j = torch.topk(overlap, k=k_nbr, dim=1)  # [N, K]
-            s_nbr = s[top_j]  # [N, K, C]
-            diff = s_nbr - s.unsqueeze(1)  # [N, K, C] = s[j, c] - s[i, c]
-            dominance = F.relu(torch.tanh(diff / temp))
-
-            inhib = (top_ov.unsqueeze(-1) * dominance).max(dim=1).values  # [N, C]
-            out_list.append(s - lam * inhib)
-
-        return torch.stack(out_list, dim=0).to(dtype=orig_dtype)
+        inhib = (top_ov.unsqueeze(-1) * dominance).max(dim=2).values  # [B, N, C]
+        return (logits_f - lam * inhib).to(dtype=orig_dtype)
 
 
 class ActiveForagingStep(nn.Module):
