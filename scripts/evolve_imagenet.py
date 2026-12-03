@@ -219,6 +219,7 @@ def main() -> None:
     parser.add_argument("--img-size", type=int, default=224, help="Image resolution divisible by 32 (224 recommended)")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--cache-ram", action="store_true", help="Cache compressed JPEGs in RAM (~1.5GB for 30k imgs) to eliminate HDD seek bottleneck")
     parser.add_argument("--init-pop", type=int, default=12)
     parser.add_argument("--generations", type=int, default=16)
     parser.add_argument("--children", type=int, default=6)
@@ -247,20 +248,29 @@ def main() -> None:
         if not args.imagenet_root:
             raise ValueError("--imagenet-root is required when --dataset imagenet")
         root = Path(args.imagenet_root)
+        t_scan = time.perf_counter()
+        print(f"Indexing ImageNet dataset at {root} (subset_classes={args.subset_classes}, max_per_class={args.max_per_class})...", flush=True)
         train_ds = ImageFolderDataset(
             root / "train",
             img_size=args.img_size,
             is_train=True,
             subset_classes=args.subset_classes,
             max_samples_per_class=args.max_per_class,
+            cache_in_ram=args.cache_ram,
         )
         val_ds = ImageFolderDataset(
             root / "val",
             img_size=args.img_size,
             is_train=False,
             subset_classes=args.subset_classes,
+            cache_in_ram=args.cache_ram,
         )
         num_classes = train_ds.num_classes
+        print(
+            f"Loaded {len(train_ds):,d} train + {len(val_ds):,d} val images ({num_classes} classes) "
+            f"in {time.perf_counter() - t_scan:.1f}s (cache_ram={'ON' if args.cache_ram else 'OFF'})",
+            flush=True,
+        )
 
     nw = args.num_workers if device.type == "cuda" else 0
     pin = device.type == "cuda"

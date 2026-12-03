@@ -11,8 +11,13 @@ Supports TinyViT-style **Fast Offline Top-K Logit Distillation**:
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import math
+import os
 import random
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -112,6 +117,8 @@ class ImageFolderDataset(Dataset):
         color_jitter: float = 0.3,
         random_erase_prob: float = 0.20,
         offline_logits_dir: Optional[str | Path] = None,
+        cache_in_ram: bool = False,
+        use_index_cache: bool = True,
     ) -> None:
         super().__init__()
         self.root = Path(root)
@@ -119,37 +126,95 @@ class ImageFolderDataset(Dataset):
         self.is_train = is_train
         self.color_jitter = color_jitter
         self.random_erase_prob = random_erase_prob
+        self.cache_in_ram = cache_in_ram
 
         if not self.root.is_dir():
             raise FileNotFoundError(f"ImageFolder directory not found: {self.root}")
 
-        raw_class_dirs = sorted([d for d in self.root.iterdir() if d.is_dir() and not d.name.startswith(".")])
-        # Only keep class folders that actually contain valid images (ignores stray dirs)
-        class_dirs_with_files: List[Tuple[Path, List[Path]]] = []
-        for cls_dir in raw_class_dirs:
-            files = sorted(
-                p for p in cls_dir.iterdir() if p.is_file() and p.suffix.lower() in VALID_IMG_EXTS
-            )
-            if files:
-                class_dirs_with_files.append((cls_dir, files))
+        # Try fast disk index cache first (avoids rescanning 1.28M files on HDD across runs)
+        cache_file: Optional[Path] = None
+        loaded_from_cache = False
+        if use_index_cache:
+            root_res = str(self.root.resolve())
+            try:
+                mtime = int(os.stat(root_res).st_mtime)
+            except OSError:
+                mtime = 0
+            key = hashlib.sha1(
+                f"{root_res}|sub={subset_classes}|max={max_samples_per_class}|mt={mtime}".encode("utf-8")
+            ).hexdigest()[:16]
+            cache_file = Path(tempfile.gettempdir()) / f"morphodet_imgfolder_{key}.json"
+            if cache_file.exists():
+                try:
+                    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                    self.classes = list(cached["classes"])
+                    self.class_to_idx = {name: i for i, name in enumerate(self.classes)}
+                    self.num_classes = len(self.classes)
+                    self.samples = [(Path(p), int(c)) for p, c in cached["samples"]]
+                    loaded_from_cache = len(self.samples) > 0
+                except Exception:
+                    loaded_from_cache = False
 
-        if subset_classes > 0:
-            class_dirs_with_files = class_dirs_with_files[:subset_classes]
+        if not loaded_from_cache:
+            # Ultra-fast os.scandir() (uses d_type without per-file stat() syscalls — ~50x faster on HDD)
+            with os.scandir(self.root) as it:
+                raw_dirs = sorted(
+                    (e.name, e.path)
+                    for e in it
+                    if e.is_dir(follow_symlinks=False) and not e.name.startswith(".")
+                )
 
-        self.classes = [d.name for d, _ in class_dirs_with_files]
-        self.class_to_idx: Dict[str, int] = {name: i for i, name in enumerate(self.classes)}
-        self.num_classes = len(self.classes)
+            self.classes = []
+            self.class_to_idx = {}
+            self.samples = []
 
-        self.samples: List[Tuple[Path, int]] = []
-        for cls_dir, files in class_dirs_with_files:
-            cls_idx = self.class_to_idx[cls_dir.name]
-            if max_samples_per_class > 0:
-                files = files[:max_samples_per_class]
-            for f in files:
-                self.samples.append((f, cls_idx))
+            for dir_name, dir_path in raw_dirs:
+                if subset_classes > 0 and len(self.classes) >= subset_classes:
+                    break  # Early stop: never touch remaining 900+ class dirs on HDD!
 
-        if not self.samples:
-            raise ValueError(f"No valid images found under {self.root}")
+                files: List[str] = []
+                with os.scandir(dir_path) as fit:
+                    for fe in fit:
+                        if not fe.is_file(follow_symlinks=False):
+                            continue
+                        ext = os.path.splitext(fe.name)[1].lower()
+                        if ext in VALID_IMG_EXTS:
+                            files.append(fe.path)
+
+                if not files:
+                    continue
+                files.sort()
+                if max_samples_per_class > 0:
+                    files = files[:max_samples_per_class]
+
+                cls_idx = len(self.classes)
+                self.classes.append(dir_name)
+                self.class_to_idx[dir_name] = cls_idx
+                for fp in files:
+                    self.samples.append((Path(fp), cls_idx))
+
+            self.num_classes = len(self.classes)
+            if not self.samples:
+                raise ValueError(f"No valid images found under {self.root}")
+
+            if cache_file is not None:
+                try:
+                    cache_file.write_text(
+                        json.dumps(
+                            {
+                                "classes": self.classes,
+                                "samples": [(str(p), c) for p, c in self.samples],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
+
+        # Optional compressed JPEG byte cache in RAM (eliminates HDD seek latency during evolution)
+        self._ram_bytes: Optional[List[bytes]] = None
+        if self.cache_in_ram:
+            self._ram_bytes = [p.read_bytes() for p, _ in self.samples]
 
         # Optional memory-mapped Fast Offline Top-K teacher logits (TinyViT recipe)
         self.topk_indices: Optional[np.ndarray] = None
@@ -174,7 +239,8 @@ class ImageFolderDataset(Dataset):
 
     def __getitem__(self, idx: int):
         path, label = self.samples[idx]
-        with Image.open(path) as im:
+        src = io.BytesIO(self._ram_bytes[idx]) if self._ram_bytes is not None else path
+        with Image.open(src) as im:
             img = im.convert("RGB")
             if self.is_train:
                 img = _random_resized_crop_pil(img, self.img_size)
