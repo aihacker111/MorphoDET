@@ -401,3 +401,51 @@ def test_continuous_intra_epoch_autopoietic_evolution(tmp_path: Path):
     det = MorphoPDEDetector(config=MorphoPDEConfig.from_dict(model.config.to_dict()), num_classes=80)
     loaded, skipped = det.load_pretrained_backbone(ckpt_p)
     assert len(loaded) > 20 and len(skipped) == 0
+
+
+def test_gpu_deit3_augmenter_and_uint8_progressive_res(tmp_path: Path):
+    """Verify uint8 fast-path, GPU DeiT-III 3-Augment, exact eval normalization, and set_img_size."""
+    import numpy as np
+    from PIL import Image
+
+    from morphodet.data.imagenet import (
+        GPUImageNetAugmenter,
+        IMAGENET_MEAN,
+        IMAGENET_STD,
+        ShardedImageNetDataset,
+    )
+    from scripts.pack_imagenet_shards import pack_split
+
+    raw_train = tmp_path / "raw" / "train"
+    for c in range(2):
+        (raw_train / f"c{c}").mkdir(parents=True)
+        for j in range(4):
+            arr = np.full((64, 64, 3), fill_value=80 + c * 60 + j * 10, dtype=np.uint8)
+            Image.fromarray(arr).save(raw_train / f"c{c}" / f"i{j}.jpg", quality=95)
+
+    shards_root = tmp_path / "shards"
+    pack_split(raw_train, shards_root / "train", num_shards=2, max_short_side=64, shuffle_records=False, workers=1)
+
+    ds = ShardedImageNetDataset(shards_root, split="train", img_size=32, is_train=False, return_uint8=True)
+    sample_u8, _ = next(iter(ds))
+    assert sample_u8.dtype == torch.uint8 and sample_u8.shape == (3, 32, 32)
+
+    # Progressive resolution switch works cleanly without recreating dataset
+    ds.set_img_size(48)
+    sample_48, _ = next(iter(ds))
+    assert sample_48.dtype == torch.uint8 and sample_48.shape == (3, 48, 48)
+
+    # GPUImageNetAugmenter eval normalization matches CPU exact float32 formula
+    aug = GPUImageNetAugmenter(color_jitter=0.25, three_aug_prob=0.90, random_erase_prob=0.50)
+    batch_u8 = torch.randint(0, 256, (16, 3, 32, 32), dtype=torch.uint8)
+    out_eval = aug(batch_u8, is_train=False)
+    expected = (batch_u8.float() / 255.0 - torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)) / torch.tensor(
+        IMAGENET_STD
+    ).view(1, 3, 1, 1)
+    assert torch.allclose(out_eval, expected, atol=1e-5)
+
+    # Train mode applies 3-Augment + ColorJitter + RandomErasing cleanly with finite values
+    out_train = aug(batch_u8, is_train=True)
+    assert out_train.shape == (16, 3, 32, 32) and out_train.dtype == torch.float32
+    assert torch.isfinite(out_train).all()
+    assert not torch.allclose(out_train, out_eval)

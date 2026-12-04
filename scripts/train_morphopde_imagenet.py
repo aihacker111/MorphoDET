@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Optional
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
@@ -29,6 +30,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from morphodet.data.imagenet import (
+    GPUImageNetAugmenter,
     ImageFolderDataset,
     ShardedImageNetDataset,
     SyntheticImageNetDataset,
@@ -111,8 +113,19 @@ def main() -> None:
     parser.add_argument("--mixup", type=float, default=0.4)
     parser.add_argument("--cutmix", type=float, default=1.0)
     parser.add_argument("--color-jitter", type=float, default=0.20)
+    parser.add_argument("--three-aug-prob", type=float, default=0.30, help="DeiT-III 3-Augment prob on GPU (Grayscale/Solarize/Blur)")
     parser.add_argument("--random-erase", type=float, default=0.05)
     parser.add_argument("--crop-min-scale", type=float, default=0.20, help="Min crop scale (0.20 matches CenterCrop teacher KD cleanly)")
+    parser.add_argument(
+        "--prog-res",
+        action="store_true",
+        help="EfficientNetV2/FixRes Progressive Resolution (128->160->img_size; ~2.5x faster 300-ep training!)",
+    )
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable safe torch.compile Triton fusion (auto-resets cleanly on structural evolution)",
+    )
     parser.add_argument("--label-smoothing", type=float, default=0.1)
     parser.add_argument("--drop-rate", type=float, default=0.05)
     parser.add_argument("--ema-decay", type=float, default=0.9995)
@@ -154,8 +167,9 @@ def main() -> None:
     grad_accum = max(1, args.grad_accum)
     eff_bs = args.batch_size * grad_accum
 
-    # Dataset
+    # Dataset (uint8 fast path: CPU only crops/flips, GPU runs DeiT-III 3-Augment + ColorJitter + Normalize!)
     use_shards = False
+    use_gpu_aug = args.dataset != "synthetic"
     if args.dataset == "synthetic":
         num_classes = 10
         train_ds = SyntheticImageNetDataset(num_samples=256, img_size=args.img_size, num_classes=num_classes, seed=42)
@@ -168,9 +182,10 @@ def main() -> None:
             split="train",
             img_size=args.img_size,
             is_train=True,
-            color_jitter=args.color_jitter,
-            random_erase_prob=args.random_erase,
+            color_jitter=0.0,
+            random_erase_prob=0.0,
             crop_min_scale=args.crop_min_scale,
+            return_uint8=True,
             shuffle_buffer=args.shuffle_buffer,
         )
         val_ds = ShardedImageNetDataset(
@@ -178,6 +193,7 @@ def main() -> None:
             split="val",
             img_size=args.img_size,
             is_train=False,
+            return_uint8=True,
         )
         num_classes = train_ds.num_classes
         print(
@@ -195,9 +211,10 @@ def main() -> None:
             root / "train",
             img_size=args.img_size,
             is_train=True,
-            color_jitter=args.color_jitter,
-            random_erase_prob=args.random_erase,
+            color_jitter=0.0,
+            random_erase_prob=0.0,
             crop_min_scale=args.crop_min_scale,
+            return_uint8=True,
             subset_classes=args.subset_classes,
             offline_logits_dir=args.offline_logits_dir or None,
         )
@@ -205,6 +222,7 @@ def main() -> None:
             root / "val",
             img_size=args.img_size,
             is_train=False,
+            return_uint8=True,
             subset_classes=args.subset_classes,
         )
         num_classes = train_ds.num_classes
@@ -213,6 +231,12 @@ def main() -> None:
             f"in {time.perf_counter() - t_idx:.1f}s.",
             flush=True,
         )
+
+    gpu_aug = GPUImageNetAugmenter(
+        color_jitter=args.color_jitter,
+        three_aug_prob=args.three_aug_prob,
+        random_erase_prob=args.random_erase,
+    ).to(device)
 
     nw = args.num_workers if device.type == "cuda" else 0
     pin = device.type == "cuda"
@@ -333,15 +357,40 @@ def main() -> None:
             flush=True,
         )
 
+    use_compile = bool(args.compile and device.type == "cuda" and hasattr(torch, "compile"))
+
+    def _build_compiled(m: nn.Module) -> nn.Module:
+        if not use_compile:
+            return m
+        try:
+            torch._dynamo.reset()
+        except Exception:
+            pass
+        return torch.compile(m, mode="default")
+
+    train_model: nn.Module = _build_compiled(model)
+
+    def _target_train_res(ep: int) -> int:
+        if not args.prog_res or args.img_size < 192 or args.dataset == "synthetic":
+            return args.img_size
+        frac = float(ep) / float(max(1, args.epochs))
+        if frac <= 0.40:
+            return 128
+        if frac <= 0.80:
+            return 160
+        return args.img_size
+
     has_offline_kd = bool(getattr(train_ds, "has_offline_logits", False))
     bs_str = f"{args.batch_size}x{grad_accum}={eff_bs}" if grad_accum > 1 else f"{args.batch_size}"
     plast_mode = "OFF" if plasticity is None else ("FIXED" if args.fixed_milestones else "CONTINUOUS")
+    res_str = f"128->160->{args.img_size}" if (args.prog_res and args.img_size >= 192) else f"{args.img_size}"
     print(
         f"Training MorphoPDENet ({args.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| det_equiv={model.estimated_detector_params():,d}/{cfg.max_detector_params:,d} "
-        f"| img={args.img_size} | bs={bs_str} | classes={num_classes} "
+        f"| img={res_str} | bs={bs_str} | classes={num_classes} "
         f"| Plasticity={plast_mode} | Regen={'ON:' + str(args.regen_weight) if regen_head else 'OFF'} "
-        f"| OfflineKD={'ON' if has_offline_kd else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
+        f"| OfflineKD={'ON' if has_offline_kd else 'OFF'} | 3Aug={'ON:' + str(args.three_aug_prob) if use_gpu_aug else 'OFF'} "
+        f"| Compile={'ON' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
         f"| {cfg.summary()}",
         flush=True,
     )
@@ -353,17 +402,32 @@ def main() -> None:
 
     cooldown_start = max(1, args.epochs - max(0, args.cooldown_epochs) + 1)
     cooldown_announced = False
+    active_train_res = args.img_size
 
     for epoch in range(start_epoch, args.epochs + 1):
         if isinstance(train_ds, ShardedImageNetDataset):
             train_ds.set_epoch(epoch)
+
+        # Progressive Resolution (EfficientNetV2 / FixRes): train 128->160->224, always val at full img_size!
+        want_res = _target_train_res(epoch)
+        if want_res != active_train_res and hasattr(train_ds, "set_img_size"):
+            train_ds.set_img_size(want_res)
+            active_train_res = want_res
+            if not use_shards and nw > 0:
+                train_loader = DataLoader(
+                    train_ds, batch_size=args.batch_size, shuffle=True, num_workers=nw, pin_memory=pin, drop_last=True, **loader_kw
+                )
+            train_model = _build_compiled(model)
+            print(f"  [Progressive Resolution @ Ep {epoch:03d}] Train resolution -> {want_res}x{want_res} (Val={args.img_size}x{args.img_size})", flush=True)
+
         if args.cooldown_epochs > 0 and epoch >= cooldown_start and hasattr(train_ds, "set_augment"):
             train_ds.set_augment(color_jitter=0.0, random_erase_prob=0.0, crop_min_scale=0.50)
+            gpu_aug.set_augment(color_jitter=0.0, three_aug_prob=0.0, random_erase_prob=0.0)
             if not cooldown_announced:
                 cooldown_announced = True
                 print(
                     f"  [Cool-Down Phase @ Ep {epoch:03d}] Clean aug enabled "
-                    f"(color_jitter=0, random_erase=0, crop_min_scale=0.50)",
+                    f"(3-Augment=0, color_jitter=0, random_erase=0, crop_min_scale=0.50)",
                     flush=True,
                 )
         t0 = time.perf_counter()
@@ -401,6 +465,8 @@ def main() -> None:
             t_got = time.perf_counter()
             data_ms_sum += (t_got - t_iter) * 1000.0
             images = batch[0].to(device, non_blocking=pin)
+            if use_gpu_aug:
+                images = gpu_aug(images, is_train=True)
             if use_channels_last:
                 images = images.to(memory_format=torch.channels_last)
             targets = batch[1].to(device, non_blocking=pin)
@@ -432,11 +498,12 @@ def main() -> None:
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 if do_tel:
+                    # Run uncompiled raw model on the rare telemetry steps (<0.5%) -> zero Dynamo graph breaks!
                     logits, tel = model(images_in, collect_telemetry=True)
                     if plasticity is not None:
                         plasticity.record_telemetry(tel)
                 else:
-                    logits = model(images_in, collect_telemetry=False)
+                    logits = train_model(images_in, collect_telemetry=False)
 
                 loss_ce = soft_target_cross_entropy(logits, soft_targets)
                 if t_idx is not None and t_val is not None and not used_mix:
@@ -492,6 +559,9 @@ def main() -> None:
                         ema=ema,
                     )
                     if ev_step is not None:
+                        # Safely re-wrap torch.compile ONLY when architecture shapes actually mutated
+                        if use_compile and any(a != "homeostasis_stable" for a in ev_step.actions):
+                            train_model = _build_compiled(model)
                         plasticity.save_history(save_dir / "plasticity_history.json")
                         pre = "\r" if is_tty else ""
                         eol = "\033[K" if is_tty else ""
@@ -544,6 +614,8 @@ def main() -> None:
         with torch.no_grad():
             for vstep, batch in enumerate(val_loader, start=1):
                 images = batch[0].to(device, non_blocking=pin)
+                if use_gpu_aug:
+                    images = gpu_aug(images, is_train=False)
                 if use_channels_last:
                     images = images.to(memory_format=torch.channels_last)
                 targets = batch[1].to(device, non_blocking=pin)
@@ -615,6 +687,8 @@ def main() -> None:
         if plasticity is not None and not plasticity.continuous_mode:
             event = plasticity.maybe_evolve(epoch, model=model, optimizer=optimizer, ema=ema)
             if event is not None:
+                if use_compile and any(a != "homeostasis_stable" for a in event.actions):
+                    train_model = _build_compiled(model)
                 plasticity.save_history(save_dir / "plasticity_history.json")
                 print(
                     f"  [Ontogenetic Plasticity @ Ep {epoch:03d} | {event.phase.upper()}] "

@@ -3,6 +3,7 @@
 from morphodet.data.augmentations import AugmentConfig, DetectionAugmenter
 from morphodet.data.coco import COCOFormatDataset, detection_collate_fn
 from morphodet.data.imagenet import (
+    GPUImageNetAugmenter,
     ImageFolderDataset,
     ShardedImageNetDataset,
     SyntheticImageNetDataset,
@@ -18,6 +19,7 @@ __all__ = [
     "SyntheticDetectionDataset",
     "COCOFormatDataset",
     "detection_collate_fn",
+    "GPUImageNetAugmenter",
     "ImageFolderDataset",
     "ShardedImageNetDataset",
     "SyntheticImageNetDataset",
