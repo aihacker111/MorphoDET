@@ -272,7 +272,12 @@ def main() -> None:
                     loss = loss + args.o2m_weight * o2m_l
                     run_o2m = run_o2m + o2m_l.detach().float()
                 if regen_head is not None:
-                    reg_l = regen_head(images, student=model, target=(ema.ema if ema is not None else model))
+                    reg_l = regen_head(
+                        images,
+                        student=model,
+                        target=(ema.ema if ema is not None else model),
+                        u0_16=outputs.get("u0_16"),
+                    )
                     loss = loss + args.regen_weight * reg_l
                     run_reg = run_reg + reg_l.detach().float()
                 loss_bw = loss / float(win_size)

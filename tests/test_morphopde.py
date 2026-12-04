@@ -180,8 +180,8 @@ def test_planarian_regeneration_and_bf16_amp_safety():
     regen = PDERegenerationHead(channels=cfg.channels, mask_ratio=0.40, subsample_ratio=0.50)
 
     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
-        logits = clf(x)
-        loss_reg = regen(x, student=clf, target=ema.ema)
+        logits, u0_16 = clf(x, return_u0_16=True)
+        loss_reg = regen(None, student=clf, target=ema.ema, u0_16=u0_16)
         total = logits.float().pow(2).mean() + 0.2 * loss_reg
 
     assert torch.isfinite(total) and loss_reg.item() > 0.0
@@ -192,6 +192,20 @@ def test_planarian_regeneration_and_bf16_amp_safety():
     assert clf.stages[2].reaction.w_in.weight.grad is not None
     assert regen.mask_token.grad is not None
     assert all(p.grad is None for p in ema.ema.parameters())
+
+    # Verify fused _foreach_lerp_ ModelEMA update runs cleanly and updates weights
+    before_w = ema.ema.head_fc.weight.clone()
+    with torch.no_grad():
+        clf.head_fc.weight.add_(0.5)
+    ema.update(clf)
+    assert not torch.equal(ema.ema.head_fc.weight, before_w)
+
+    # Also verify fallback images-only regen path still works cleanly
+    clf.zero_grad(set_to_none=True)
+    loss_reg_fb = regen(x, student=clf, target=ema.ema)
+    assert torch.isfinite(loss_reg_fb) and loss_reg_fb.item() > 0.0
+    loss_reg_fb.backward()
+    assert clf.stem.net[0].conv3x3.weight.grad is not None
 
     # Verify channels_last memory format produces numerically identical outputs
     clf.eval()

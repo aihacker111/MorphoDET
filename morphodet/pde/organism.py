@@ -125,6 +125,7 @@ class _MorphoPDEFieldBase(nn.Module):
         return {
             "fields": (u4, u8, u16, u32),
             "u8": u8,
+            "u0_16": u16_0,
             "u16": u16,
             "u32": u32,
             "equilibrium_residual": eq_total,
@@ -187,26 +188,43 @@ class PDERegenerationHead(nn.Module):
 
     def forward(
         self,
-        images: torch.Tensor,
+        images: Optional[torch.Tensor],
         student: _MorphoPDEFieldBase,
         target: Optional[_MorphoPDEFieldBase] = None,
+        u0_16: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        b = images.shape[0]
-        imgs = (
-            images[: max(1, int(round(b * self.subsample_ratio)))]
-            if (self.subsample_ratio < 1.0 and b >= 2)
-            else images
-        )
         tgt = target if target is not None else student
 
-        with torch.no_grad():
-            t0_16 = tgt.extract_omega16_input(imgs)
-            t_field = tgt.solve_omega16(t0_16)
-            bs, c, hc, wc = t_field.shape
-            t_norm = F.layer_norm(t_field.float().permute(0, 2, 3, 1), (c,)).permute(0, 3, 1, 2)
+        if u0_16 is not None:
+            # Zero-recompute fast path: reuse u0_16 directly from the main compiled forward pass!
+            # Only solves the compact Omega_16 PDE (14x14), avoiding 2x recomputation of Stem + Stage0 + Stage1.
+            b = u0_16.shape[0]
+            s0_16 = (
+                u0_16[: max(1, int(round(b * self.subsample_ratio)))]
+                if (self.subsample_ratio < 1.0 and b >= 2)
+                else u0_16
+            )
+            with torch.no_grad():
+                t_field = tgt.solve_omega16(s0_16.detach())
+                bs, c, hc, wc = t_field.shape
+                t_norm = F.layer_norm(t_field.float().permute(0, 2, 3, 1), (c,)).permute(0, 3, 1, 2)
+            mask = self._sample_mask(bs, hc, wc, s0_16.device)
+        else:
+            assert images is not None, "Either images or u0_16 must be provided to PDERegenerationHead."
+            b = images.shape[0]
+            imgs = (
+                images[: max(1, int(round(b * self.subsample_ratio)))]
+                if (self.subsample_ratio < 1.0 and b >= 2)
+                else images
+            )
+            with torch.no_grad():
+                t0_16 = tgt.extract_omega16_input(imgs)
+                t_field = tgt.solve_omega16(t0_16)
+                bs, c, hc, wc = t_field.shape
+                t_norm = F.layer_norm(t_field.float().permute(0, 2, 3, 1), (c,)).permute(0, 3, 1, 2)
+            s0_16 = student.extract_omega16_input(imgs)
+            mask = self._sample_mask(bs, hc, wc, imgs.device)
 
-        s0_16 = student.extract_omega16_input(imgs)
-        mask = self._sample_mask(bs, hc, wc, imgs.device)
         mask_d = mask.to(dtype=s0_16.dtype)
         s0_masked = s0_16 * (1.0 - mask_d) + self.mask_token.to(dtype=s0_16.dtype) * mask_d
         s_regen = student.solve_omega16(s0_masked)
@@ -240,15 +258,20 @@ class MorphoPDENet(_MorphoPDEFieldBase):
         images: torch.Tensor,
         collect_telemetry: bool = False,
         extra_steps: int = 0,
-    ) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, Any]]:
+        return_u0_16: bool = False,
+    ) -> torch.Tensor | Tuple[Any, ...]:
         solved = self.solve_field(
             images, collect_telemetry=collect_telemetry, extra_steps=extra_steps
         )
         # Global spatial integral of final Omega_32 manifold -> direct classifier
         feat = self.head_norm(solved["u32"].mean(dim=(-2, -1)))
         logits = self.head_fc(self.head_drop(feat))
+        if collect_telemetry and return_u0_16:
+            return logits, solved["telemetry"], solved["u0_16"]
         if collect_telemetry:
             return logits, solved["telemetry"]
+        if return_u0_16:
+            return logits, solved["u0_16"]
         return logits
 
     def parameter_breakdown(self) -> Dict[str, int]:
@@ -376,6 +399,8 @@ class MorphoPDEDetector(_MorphoPDEFieldBase):
             outputs["coarse_features"] = solved["u16"]
             outputs["foveated_features"] = foveated
             outputs["trajectory"] = solved["trajectory"]
+        if self.training:
+            outputs["u0_16"] = solved["u0_16"]
         if collect_telemetry:
             outputs["telemetry"] = solved["telemetry"]
         return outputs

@@ -24,8 +24,8 @@ class MorphoPDEConfig:
 
     # 4-Scale Renormalization-Group Hierarchy: Omega_4, Omega_8, Omega_16, Omega_32
     stage_channels: List[int] = field(default_factory=lambda: [32, 64, 128, 256])
-    stage_steps: List[int] = field(default_factory=lambda: [2, 3, 5, 4])
-    stage_base_ranks: List[int] = field(default_factory=lambda: [4, 6, 8, 8])
+    stage_steps: List[int] = field(default_factory=lambda: [1, 2, 6, 5])
+    stage_base_ranks: List[int] = field(default_factory=lambda: [8, 8, 8, 8])
     expand_ratio: float = 2.0
     diffusion_kernel: int = 7
 
@@ -123,8 +123,8 @@ class MorphoPDEConfig:
             return cls(
                 tier="micro",
                 stage_channels=[24, 48, 96, 192],
-                stage_steps=[2, 2, 4, 3],
-                stage_base_ranks=[4, 4, 6, 6],
+                stage_steps=[1, 2, 5, 3],
+                stage_base_ranks=[8, 8, 8, 8],
                 expand_ratio=1.8,
                 diffusion_kernel=7,
                 num_agents=100,
@@ -138,8 +138,8 @@ class MorphoPDEConfig:
             return cls(
                 tier="pico",
                 stage_channels=[32, 64, 128, 256],
-                stage_steps=[2, 3, 5, 4],
-                stage_base_ranks=[4, 6, 8, 8],
+                stage_steps=[1, 2, 6, 5],
+                stage_base_ranks=[8, 8, 8, 8],
                 expand_ratio=2.0,
                 diffusion_kernel=7,
                 num_agents=120,
@@ -153,8 +153,8 @@ class MorphoPDEConfig:
             return cls(
                 tier="nano",
                 stage_channels=[48, 96, 192, 384],
-                stage_steps=[2, 3, 6, 4],
-                stage_base_ranks=[6, 8, 10, 10],
+                stage_steps=[1, 2, 7, 5],
+                stage_base_ranks=[8, 8, 8, 8],
                 expand_ratio=2.0,
                 diffusion_kernel=7,
                 num_agents=150,

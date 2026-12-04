@@ -360,16 +360,34 @@ def main() -> None:
             flush=True,
         )
 
-    def _build_compiled(m: nn.Module) -> nn.Module:
+    class _RegenFastStep(nn.Module):
+        def __init__(self, head: PDERegenerationHead, student: MorphoPDENet, target: MorphoPDENet) -> None:
+            super().__init__()
+            self.head = head
+            self.student = student
+            self.target = target
+
+        def forward(self, u0_16: torch.Tensor) -> torch.Tensor:
+            return self.head(None, student=self.student, target=self.target, u0_16=u0_16)
+
+    regen_fast_mod: Optional[nn.Module] = (
+        _RegenFastStep(regen_head, model, ema.ema if ema is not None else model)
+        if regen_head is not None
+        else None
+    )
+
+    def _rebuild_compiled() -> Tuple[nn.Module, Optional[nn.Module]]:
         if not use_compile:
-            return m
+            return model, regen_fast_mod
         try:
             torch._dynamo.reset()
         except Exception:
             pass
-        return torch.compile(m, mode="default")
+        c_model = torch.compile(model, mode="default")
+        c_regen = torch.compile(regen_fast_mod, mode="default") if regen_fast_mod is not None else None
+        return c_model, c_regen
 
-    train_model: nn.Module = _build_compiled(model)
+    train_model, compiled_regen = _rebuild_compiled()
 
     def _target_train_res(ep: int) -> int:
         if not args.prog_res or args.img_size < 192 or args.dataset == "synthetic":
@@ -418,7 +436,7 @@ def main() -> None:
                 train_loader = DataLoader(
                     train_ds, batch_size=args.batch_size, shuffle=True, num_workers=nw, pin_memory=pin, drop_last=True, **loader_kw
                 )
-            train_model = _build_compiled(model)
+            train_model, compiled_regen = _rebuild_compiled()
             print(f"  [Progressive Resolution @ Ep {epoch:03d}] Train resolution -> {want_res}x{want_res} (Val={args.img_size}x{args.img_size})", flush=True)
 
         if args.cooldown_epochs > 0 and epoch >= cooldown_start and hasattr(train_ds, "set_augment"):
@@ -497,14 +515,22 @@ def main() -> None:
                 or (plasticity is not None and plasticity.should_collect_telemetry(global_step + 1))
             )
 
+            want_u0_16 = (regen_head is not None) and (not used_mix)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                u0_16_reuse: Optional[torch.Tensor] = None
                 if do_tel:
                     # Run uncompiled raw model on the rare telemetry steps (<0.5%) -> zero Dynamo graph breaks!
-                    logits, tel = model(images_in, collect_telemetry=True)
+                    if want_u0_16:
+                        logits, tel, u0_16_reuse = model(images_in, collect_telemetry=True, return_u0_16=True)
+                    else:
+                        logits, tel = model(images_in, collect_telemetry=True)
                     if plasticity is not None:
                         plasticity.record_telemetry(tel)
                 else:
-                    logits = train_model(images_in, collect_telemetry=False)
+                    if want_u0_16:
+                        logits, u0_16_reuse = train_model(images_in, collect_telemetry=False, return_u0_16=True)
+                    else:
+                        logits = train_model(images_in, collect_telemetry=False)
 
                 loss_ce = soft_target_cross_entropy(logits, soft_targets)
                 if t_idx is not None and t_val is not None and not used_mix:
@@ -514,7 +540,10 @@ def main() -> None:
                     loss = loss_ce
 
                 if regen_head is not None:
-                    loss_reg = regen_head(images, student=model, target=(ema.ema if ema is not None else model))
+                    if u0_16_reuse is not None and compiled_regen is not None:
+                        loss_reg = compiled_regen(u0_16_reuse)
+                    else:
+                        loss_reg = regen_head(images, student=model, target=(ema.ema if ema is not None else model))
                     loss = loss + args.regen_weight * loss_reg
                     running_regen_t = running_regen_t + loss_reg.detach().float()
 
@@ -562,7 +591,7 @@ def main() -> None:
                     if ev_step is not None:
                         # Safely re-wrap torch.compile ONLY when architecture shapes actually mutated
                         if use_compile and any(a != "homeostasis_stable" for a in ev_step.actions):
-                            train_model = _build_compiled(model)
+                            train_model, compiled_regen = _rebuild_compiled()
                         plasticity.save_history(save_dir / "plasticity_history.json")
                         pre = "\r" if is_tty else ""
                         eol = "\033[K" if is_tty else ""
@@ -689,7 +718,7 @@ def main() -> None:
             event = plasticity.maybe_evolve(epoch, model=model, optimizer=optimizer, ema=ema)
             if event is not None:
                 if use_compile and any(a != "homeostasis_stable" for a in event.actions):
-                    train_model = _build_compiled(model)
+                    train_model, compiled_regen = _rebuild_compiled()
                 plasticity.save_history(save_dir / "plasticity_history.json")
                 print(
                     f"  [Ontogenetic Plasticity @ Ep {epoch:03d} | {event.phase.upper()}] "
