@@ -1,26 +1,28 @@
-"""MorphoDet / MorphoPDE: First-Principles ALife x Physics x Math Vision & Object Detection."""
+"""MorphoDet / RG-MorphoPDE: First-Principles ALife x Physics x Math Vision & Object Detection."""
 
 from morphodet.pde import (
-    AdaptiveMeshRefinement,
-    AMROutput,
     DampedWaveMorphoPDE,
+    FoveaNeckOutput,
     MorphoPDEConfig,
     MorphoPDEDetector,
     MorphoPDENet,
-    MultigridBridge,
+    MultiscaleFoveaNeck,
     OntogeneticPlasticityController,
+    PatchStem,
     PDERegenerationHead,
     PlasticityEvent,
+    RGCoarseGrain,
 )
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 __all__ = [
     "MorphoPDEConfig",
+    "PatchStem",
+    "RGCoarseGrain",
     "DampedWaveMorphoPDE",
-    "MultigridBridge",
-    "AdaptiveMeshRefinement",
-    "AMROutput",
+    "MultiscaleFoveaNeck",
+    "FoveaNeckOutput",
     "MorphoPDENet",
     "MorphoPDEDetector",
     "PDERegenerationHead",

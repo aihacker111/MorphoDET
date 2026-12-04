@@ -1,174 +1,166 @@
-"""Configuration & First-Principles Scaling Laws for MorphoPDE (ALife × Physics × Math).
+"""Configuration for Renormalization-Group MorphoPDE (RG-MorphoPDE).
 
-Every MorphoPDE organism is uniquely defined by a compact set of physical PDE parameters:
-    - ``channels`` (C): dimensionality of the cellular morphogen field u(x, t)
-    - ``fine_stem_channels`` (C_f): photoreceptor boundary cache width at stride-8
-    - ``step_ranks`` (r_0..r_{T-1}): per-step low-rank epigenetic perturbation ranks
-    - ``expand_ratio`` (E): mass-action bilinear reaction width ratio
-    - ``coarse_steps`` (T_c), ``macro_steps`` (T_m), ``fine_steps`` (T_f): PDE integration horizons
-    - ``keep_ratio`` (K): Adaptive Mesh Refinement (AMR: Apoptosis/Mitosis) survival fraction
-    - ``diffusion_kernel`` (k): spatial radius of Perona-Malik anisotropic diffusion
+Defines ONE unified first-principles physical PDE equation deployed across a 4-scale
+Renormalization-Group hierarchy (Omega_4 -> Omega_8 -> Omega_16 -> Omega_32):
+    d^2 u / dt^2 + gamma(t) du / dt = D_t(u) + R_{theta(t, u_bar)}(u)
 
-Provides calibrated presets for ``micro`` (<= 0.5M), ``pico`` (<= 1.0M), and ``nano`` (<= 2.0M).
+Calibrated presets (strictly bounded TOTAL ImageNet-1K parameters including 1,000-class head,
+with built-in headroom for Continuous Intra-Epoch Self-Evolution):
+    - ``micro`` : <= 0.65M total ImageNet params (ultra-tiny edge tier)
+    - ``pico``  : <= 1.20M total ImageNet params (HERO 1.2M tier targeting RepNeXt 2.72M!)
+    - ``nano``  : <= 2.40M total ImageNet params (high-accuracy tier, still < RepNeXt 2.72M)
 """
 
 from __future__ import annotations
 
-import copy
-import hashlib
 import json
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
 class MorphoPDEConfig:
-    """Minimalist first-principles physical specification of a MorphoPDE organism."""
+    """Complete physical & developmental genome of an RG-MorphoPDE organism."""
 
-    # Field & stem geometry
-    channels: int = 112
-    fine_stem_channels: int = 32
+    # 4-Scale Renormalization-Group Hierarchy: Omega_4, Omega_8, Omega_16, Omega_32
+    stage_channels: List[int] = field(default_factory=lambda: [32, 64, 128, 256])
+    stage_steps: List[int] = field(default_factory=lambda: [2, 3, 5, 4])
+    stage_base_ranks: List[int] = field(default_factory=lambda: [4, 6, 8, 8])
     expand_ratio: float = 2.0
     diffusion_kernel: int = 7
 
-    # Multigrid & Adaptive Mesh Refinement (AMR) integration horizons
-    coarse_steps: int = 4
-    macro_steps: int = 2
-    fine_steps: int = 2
-    keep_ratio: float = 0.25
+    # Per-stage, per-step dynamic epigenetic ranks (mutated live by Continuous Self-Evolution!)
+    stage_step_ranks: Optional[List[List[int]]] = None
 
-    # Per-step epigenetic low-rank perturbation W(t) = W_0 + U_t V_t
-    base_rank: int = 12
-    step_ranks: Optional[List[int]] = None
-
-    # Detection readout (Lagrangian interacting particle probes; unused by classifier)
+    # COCO Object Detection Head (Interacting Particle Probes on stride-8 fused canvas)
     num_agents: int = 100
-    agent_steps: int = 2
+    agent_steps: int = 3
     forage_points: int = 4
     num_heads: int = 4
+    keep_ratio: float = 0.25  # Vitality top-K ratio for detector telemetry & visualization
 
-    # Metabolic resource cap for Online Ontogenetic Self-Evolution (full detector params)
-    max_detector_params: int = 500_000
+    # Strict Conservation Ceiling on TOTAL ImageNet-1K params (backbone + direct 1000-class head)
+    max_total_params: int = 1_200_000
+    tier: str = "pico"
 
     def __post_init__(self) -> None:
-        self.validate()
+        self.stage_channels = [int(c) for c in self.stage_channels]
+        self.stage_steps = [max(1, int(s)) for s in self.stage_steps]
+        self.stage_base_ranks = [max(2, int(r)) for r in self.stage_base_ranks]
+        if len(self.stage_channels) != 4 or len(self.stage_steps) != 4 or len(self.stage_base_ranks) != 4:
+            raise ValueError("RG-MorphoPDE requires exactly 4 Renormalization-Group scales (Omega_4..Omega_32).")
+        if self.stage_step_ranks is not None:
+            self.stage_step_ranks = [[int(r) for r in sr] for sr in self.stage_step_ranks]
+
+    @property
+    def num_scales(self) -> int:
+        return len(self.stage_channels)
 
     @property
     def total_steps(self) -> int:
-        return self.coarse_steps + self.macro_steps + self.fine_steps
+        return sum(self.stage_steps)
 
-    def resolved_step_ranks(self) -> List[int]:
-        """Return exact list of per-step low-rank dimensions of length ``total_steps``."""
-        if self.step_ranks is None or len(self.step_ranks) != self.total_steps:
-            return [self.base_rank] * self.total_steps
-        return [int(r) for r in self.step_ranks]
+    @property
+    def channels(self) -> int:
+        """Primary detection feature width (Omega_16 channel width, used by COCO detector & O2M)."""
+        return self.stage_channels[2]
 
-    def validate(self) -> None:
-        if self.channels <= 0 or self.channels % 8 != 0:
-            raise ValueError(f"channels must be positive and divisible by 8, got {self.channels}")
-        if self.fine_stem_channels <= 0 or self.fine_stem_channels % 4 != 0:
-            raise ValueError(f"fine_stem_channels must be divisible by 4, got {self.fine_stem_channels}")
-        if not (1 <= self.coarse_steps <= 8):
-            raise ValueError(f"coarse_steps must be in [1, 8], got {self.coarse_steps}")
-        if not (0 <= self.macro_steps <= 6):
-            raise ValueError(f"macro_steps must be in [0, 6], got {self.macro_steps}")
-        if not (1 <= self.fine_steps <= 6):
-            raise ValueError(f"fine_steps must be in [1, 6], got {self.fine_steps}")
-        if not (0.05 <= self.keep_ratio <= 1.0):
-            raise ValueError(f"keep_ratio must be in [0.05, 1.0], got {self.keep_ratio}")
-        if self.diffusion_kernel not in (3, 5, 7, 9):
-            raise ValueError(f"diffusion_kernel must be odd in {{3,5,7,9}}, got {self.diffusion_kernel}")
-        if self.base_rank < 0 or self.base_rank > 64:
-            raise ValueError(f"base_rank must be in [0, 64], got {self.base_rank}")
-        if self.step_ranks is None:
-            self.step_ranks = [self.base_rank] * self.total_steps
-        elif len(self.step_ranks) != self.total_steps:
-            # Pad or trim gracefully
-            ranks = list(self.step_ranks)
-            while len(ranks) < self.total_steps:
-                ranks.append(self.base_rank)
-            self.step_ranks = ranks[: self.total_steps]
-        if self.channels % self.num_heads != 0:
-            for h in (8, 4, 2, 1):
-                if self.channels % h == 0:
-                    self.num_heads = h
-                    break
+    @property
+    def out_channels(self) -> int:
+        """Final semantic representation width (Omega_32 channel width, direct classifier input)."""
+        return self.stage_channels[-1]
+
+    @property
+    def max_detector_params(self) -> int:
+        """Alias kept for clarity: conservation cap enforced by plasticity controller."""
+        return self.max_total_params
+
+    def resolved_stage_step_ranks(self) -> List[List[int]]:
+        """Return exact per-step dynamic gene ranks for each of the 4 scales."""
+        if self.stage_step_ranks is not None and len(self.stage_step_ranks) == 4:
+            out: List[List[int]] = []
+            for s, (t_s, base_r) in enumerate(zip(self.stage_steps, self.stage_base_ranks)):
+                ranks = list(self.stage_step_ranks[s])
+                if len(ranks) < t_s:
+                    ranks.extend([base_r] * (t_s - len(ranks)))
+                out.append(ranks[:t_s])
+            return out
+        return [[base_r] * t_s for t_s, base_r in zip(self.stage_steps, self.stage_base_ranks)]
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["stage_step_ranks"] = self.resolved_stage_step_ranks()
+        return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "MorphoPDEConfig":
-        valid = cls.__dataclass_fields__.keys()
-        return cls(**{k: copy.deepcopy(v) for k, v in data.items() if k in valid})
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), sort_keys=True, indent=2)
+        return json.dumps(self.to_dict(), indent=2)
 
     @classmethod
-    def from_json(cls, raw: str) -> "MorphoPDEConfig":
-        return cls.from_dict(json.loads(raw))
-
-    def config_id(self) -> str:
-        payload = json.dumps(self.to_dict(), sort_keys=True).encode("utf-8")
-        return hashlib.sha256(payload).hexdigest()[:12]
+    def from_json(cls, text: str) -> "MorphoPDEConfig":
+        return cls.from_dict(json.loads(text))
 
     def summary(self) -> str:
-        ranks = self.resolved_step_ranks()
-        r_str = (
-            f"r={ranks[0]}"
-            if len(set(ranks)) == 1
-            else f"r=[{','.join(str(x) for x in ranks)}]"
+        ranks = self.resolved_stage_step_ranks()
+        c_str = "/".join(str(c) for c in self.stage_channels)
+        t_str = ",".join(str(t) for t in self.stage_steps)
+        r_str = "|".join(
+            str(sr[0]) if len(set(sr)) == 1 else "[" + ",".join(str(x) for x in sr) + "]"
+            for sr in ranks
         )
-        return (
-            f"C={self.channels} T=({self.coarse_steps},{self.macro_steps},{self.fine_steps}) "
-            f"k={self.diffusion_kernel} K={self.keep_ratio:.2f} {r_str}"
-        )
+        return f"C=({c_str}) T=({t_str}) k={self.diffusion_kernel} r=({r_str})"
 
     @classmethod
     def preset(cls, tier: str) -> "MorphoPDEConfig":
-        """Return calibrated Micro (<=0.5M), Pico (<=1.0M), or Nano (<=2.0M) PDE configs."""
+        """Return calibrated RG-MorphoPDE presets with built-in self-evolution headroom."""
         t = tier.lower().strip()
         if t == "micro":
+            # Ultra-tiny edge tier: <= 0.65M TOTAL ImageNet params (incl. 1000-cls head!)
             return cls(
-                channels=112,
-                fine_stem_channels=32,
-                expand_ratio=2.0,
+                tier="micro",
+                stage_channels=[24, 48, 96, 192],
+                stage_steps=[2, 2, 4, 3],
+                stage_base_ranks=[4, 4, 6, 6],
+                expand_ratio=1.8,
                 diffusion_kernel=7,
-                coarse_steps=4,
-                macro_steps=2,
-                fine_steps=2,
-                keep_ratio=0.25,
-                base_rank=12,
                 num_agents=100,
-                max_detector_params=500_000,
+                agent_steps=3,
+                forage_points=4,
+                num_heads=4,
+                max_total_params=650_000,
             )
         if t == "pico":
+            # HERO 1.2M tier: <= 1.20M TOTAL ImageNet params (2.3x smaller than RepNeXt 2.72M!)
             return cls(
-                channels=160,
-                fine_stem_channels=48,
+                tier="pico",
+                stage_channels=[32, 64, 128, 256],
+                stage_steps=[2, 3, 5, 4],
+                stage_base_ranks=[4, 6, 8, 8],
                 expand_ratio=2.0,
                 diffusion_kernel=7,
-                coarse_steps=4,
-                macro_steps=2,
-                fine_steps=2,
-                keep_ratio=0.25,
-                base_rank=16,
-                num_agents=100,
-                max_detector_params=1_000_000,
+                num_agents=120,
+                agent_steps=3,
+                forage_points=4,
+                num_heads=4,
+                max_total_params=1_200_000,
             )
         if t == "nano":
+            # High-accuracy tier: <= 2.40M TOTAL ImageNet params (still < RepNeXt 2.72M!)
             return cls(
-                channels=224,
-                fine_stem_channels=48,
-                expand_ratio=2.5,
+                tier="nano",
+                stage_channels=[48, 96, 192, 384],
+                stage_steps=[2, 3, 6, 4],
+                stage_base_ranks=[6, 8, 10, 10],
+                expand_ratio=2.0,
                 diffusion_kernel=7,
-                coarse_steps=4,
-                macro_steps=3,
-                fine_steps=2,
-                keep_ratio=0.25,
-                base_rank=20,
-                num_agents=100,
-                max_detector_params=2_000_000,
+                num_agents=150,
+                agent_steps=3,
+                forage_points=4,
+                num_heads=6,
+                max_total_params=2_400_000,
             )
-        raise ValueError(f"Unknown MorphoPDE tier '{tier}'. Choose: micro | pico | nano")
+        raise ValueError(f"Unknown MorphoPDE tier '{tier}'. Choose from: micro, pico, nano.")

@@ -26,11 +26,9 @@ def test_box_roundtrip_and_giou():
 
 def test_matcher_and_criterion_with_empty_and_nonempty_targets():
     cfg = MorphoPDEConfig(
-        channels=48,
-        fine_stem_channels=16,
-        coarse_steps=2,
-        macro_steps=1,
-        fine_steps=1,
+        stage_channels=[16, 32, 48, 64],
+        stage_steps=[1, 1, 2, 1],
+        stage_base_ranks=[4, 4, 4, 4],
         num_agents=32,
         agent_steps=2,
     )
@@ -125,11 +123,9 @@ def test_elementwise_giou_and_crowd_memory_safety():
 
     # 150-object crowd target must bound CDN queries <= 200
     cfg = MorphoPDEConfig(
-        channels=48,
-        fine_stem_channels=16,
-        coarse_steps=2,
-        macro_steps=1,
-        fine_steps=1,
+        stage_channels=[16, 32, 48, 64],
+        stage_steps=[1, 1, 2, 1],
+        stage_base_ranks=[4, 4, 4, 4],
         num_agents=32,
         agent_steps=2,
     )

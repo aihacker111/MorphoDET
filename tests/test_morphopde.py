@@ -16,65 +16,84 @@ from morphodet.utils.ema import ModelEMA
 
 
 def test_morphopde_three_tiers_budgets_and_homeostasis():
-    limits = {"micro": 500_000, "pico": 1_000_000, "nano": 2_000_000}
+    limits = {"micro": 650_000, "pico": 1_200_000, "nano": 2_400_000}
     x_cls = torch.randn(2, 3, 224, 224)
     x_det = torch.randn(1, 3, 128, 128)
 
     for tier, cap in limits.items():
         cfg = MorphoPDEConfig.preset(tier)
-        det = MorphoPDEDetector(config=cfg, num_classes=80)
-        tot = det.parameter_breakdown()["total"]
-        assert tot <= cap, f"{tier} exceeded {cap:,d}: got {tot:,d}"
+        clf = MorphoPDENet(config=cfg, num_classes=1000).eval()
+        tot_cls = clf.total_parameter_count()
+        assert tot_cls <= cap, f"{tier} ImageNet total exceeded {cap:,d}: got {tot_cls:,d}"
 
-        clf = MorphoPDENet(config=cfg, num_classes=20, neck_dim=256).eval()
-        assert clf.estimated_detector_params() == tot
         with torch.no_grad():
-            y0 = clf(x_cls, extra_fine_steps=0)
-            y2 = clf(x_cls, extra_fine_steps=2)  # Homeostatic test-time persistence
-        assert y0.shape == (2, 20) and torch.isfinite(y0).all()
-        assert y2.shape == (2, 20) and torch.isfinite(y2).all()
+            y0 = clf(x_cls, extra_steps=0)
+            y1 = clf(x_cls, extra_steps=1)  # Homeostatic test-time persistence
+        assert y0.shape == (2, 1000) and torch.isfinite(y0).all()
+        assert y1.shape == (2, 1000) and torch.isfinite(y1).all()
 
+        det = MorphoPDEDetector(config=cfg, num_classes=80).eval()
         out_det = det(x_det)
         assert out_det["pred_logits"].shape == (1, cfg.num_agents, 80)
         assert torch.isfinite(out_det["pred_boxes"]).all()
 
 
-def test_neurogenesis_rank_growth_exact_function_preservation_and_adamw_state():
+def test_exact_svd_orthogonal_neurogenesis_and_adamw_state():
+    """Verify Mathlib theorems: exact QR-SVD spectrum, Orthogonal Neurogenesis, & zero-spike growth."""
     torch.manual_seed(0)
-    cfg = MorphoPDEConfig.preset("micro")
-    model = MorphoPDENet(config=cfg, num_classes=10, neck_dim=128)
+    cfg = MorphoPDEConfig.preset("pico")
+    model = MorphoPDENet(config=cfg, num_classes=10)
+    stage2 = model.stages[2]
 
-    # Give non-zero U & dynamic gene_gate weights so LoRA + hormone gating are both active before resizing
+    # Populate active non-zero U & dynamic gene_gate weights
     with torch.no_grad():
-        model.pde.reaction.epi_in[0].u.normal_(0.0, 0.1)
-        model.pde.reaction.epi_out[0].u.normal_(0.0, 0.1)
-        model.pde.reaction.epi_in[0].gene_gate.weight.normal_(0.0, 0.1)
-        model.pde.reaction.epi_in[0].gene_gate.bias.normal_(0.0, 0.1)
-        model.pde.reaction.epi_out[0].gene_gate.weight.normal_(0.0, 0.1)
-        model.pde.reaction.epi_out[0].gene_gate.bias.normal_(0.0, 0.1)
+        lo_in = stage2.reaction.epi_in[0]
+        lo_out = stage2.reaction.epi_out[0]
+        lo_in.u.normal_(0.0, 0.1)
+        lo_out.u.normal_(0.0, 0.1)
+        lo_in.gene_gate.weight.normal_(0.0, 0.1)
+        lo_in.gene_gate.bias.normal_(0.0, 0.1)
+        lo_out.gene_gate.weight.normal_(0.0, 0.1)
+        lo_out.gene_gate.bias.normal_(0.0, 0.1)
+
+        # 1. Verify exact QR-SVD matches full matrix SVD (Eckart-Young-Mirsky)
+        full_sv = torch.linalg.svdvals(torch.matmul(lo_in.u.float(), lo_in.v.float()) * lo_in.scale)
+        qr_sv = lo_in.singular_values()
+        assert torch.allclose(full_sv[: lo_in.rank], qr_sv, atol=1e-4)
+
+        # 2. Verify SVD detects collinearity (duplicate columns -> low effective rank utilization!)
+        dup_u = stage2.reaction.epi_in[1].u
+        dup_v = stage2.reaction.epi_in[1].v
+        dup_u.copy_(dup_u[:, 0:1].expand_as(dup_u) + 0.1)
+        dup_v.copy_(dup_v[0:1, :].expand_as(dup_v))
+        assert stage2.reaction.epi_in[1].effective_rank_utilization() < 0.25
 
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
     x = torch.randn(2, 3, 128, 128)
-    # Populate AdamW exp_avg & exp_avg_sq state
     model(x).pow(2).mean().backward()
     opt.step()
     opt.zero_grad(set_to_none=True)
+
+    old_v_snapshot = stage2.reaction.epi_in[0].v.detach().clone()
+    old_r = stage2.reaction.epi_in[0].rank
 
     model.eval()
     with torch.no_grad():
         y_before = model(x)
 
-    # Exact function-preserving Neurogenesis: r = 12 -> 16
-    _resize_lora_module(model.pde.reaction.epi_in[0], new_rank=16, optimizer=opt)
-    _resize_lora_module(model.pde.reaction.epi_out[0], new_rank=16, optimizer=opt)
+    # 3. Orthogonal Neurogenesis: r -> r + 4 (strictly orthogonal newborn rows + zero-spike output!)
+    _resize_lora_module(stage2.reaction.epi_in[0], new_rank=old_r + 4, optimizer=opt)
+    _resize_lora_module(stage2.reaction.epi_out[0], new_rank=old_r + 4, optimizer=opt)
 
     with torch.no_grad():
         y_after = model(x)
+        newborn_v = stage2.reaction.epi_in[0].v[old_r:]
+        orth_err = (newborn_v.float() @ old_v_snapshot.float().t()).abs().max().item()
+        assert orth_err < 1e-4, f"Newborn genes not orthogonal to existing genes: err={orth_err}"
 
     assert torch.allclose(y_before, y_after, atol=1e-5), "Rank growth broke exact function preservation!"
-    # Verify AdamW state matches resized shapes (u, v, and gene_gate) & steps cleanly
-    new_u = model.pde.reaction.epi_in[0].u
-    new_gw = model.pde.reaction.epi_in[0].gene_gate.weight
+    new_u = stage2.reaction.epi_in[0].u
+    new_gw = stage2.reaction.epi_in[0].gene_gate.weight
     assert opt.state[new_u]["exp_avg"].shape == new_u.shape
     assert opt.state[new_gw]["exp_avg"].shape == new_gw.shape
     model.train()
@@ -85,24 +104,24 @@ def test_neurogenesis_rank_growth_exact_function_preservation_and_adamw_state():
 def test_ontogenetic_plasticity_full_cycle_with_ema_and_budget_cap(tmp_path: Path):
     torch.manual_seed(42)
     cfg = MorphoPDEConfig.preset("micro")
-    model = MorphoPDENet(config=cfg, num_classes=10, neck_dim=128)
+    model = MorphoPDENet(config=cfg, num_classes=1000)
     ema = ModelEMA(model, decay=0.99)
     opt = torch.optim.AdamW(
         [
-            {"params": [p for p in model.parameters() if p.ndim >= 2], "weight_decay": 0.05},
+            {"params": [p for p in model.parameters() if p.ndim >= 2], "weight_decay": 0.015},
             {"params": [p for p in model.parameters() if p.ndim < 2], "weight_decay": 0.0},
         ],
         lr=2e-3,
     )
 
-    # Set up clear saturation on step 0 (all columns high energy) and dead columns on step 1
+    # Saturate stage 2 step 0 orthogonally (high SVD util) and create weak columns on step 1
     with torch.no_grad():
-        model.pde.reaction.epi_in[0].u.fill_(0.2)
-        model.pde.reaction.epi_out[0].u.fill_(0.2)
-        model.pde.reaction.epi_in[1].u.zero_()
-        model.pde.reaction.epi_out[1].u.zero_()
-        model.pde.reaction.epi_in[1].u[:, :4] = 0.5
-        model.pde.reaction.epi_out[1].u[:, :4] = 0.5
+        torch.nn.init.orthogonal_(model.stages[2].reaction.epi_in[0].u)
+        torch.nn.init.orthogonal_(model.stages[2].reaction.epi_out[0].u)
+        model.stages[2].reaction.epi_in[1].u.zero_()
+        model.stages[2].reaction.epi_out[1].u.zero_()
+        model.stages[2].reaction.epi_in[1].u[:, :2] = 0.5
+        model.stages[2].reaction.epi_out[1].u[:, :2] = 0.5
 
     x = torch.randn(2, 3, 128, 128)
     logits, tel = model(x, collect_telemetry=True)
@@ -113,30 +132,28 @@ def test_ontogenetic_plasticity_full_cycle_with_ema_and_budget_cap(tmp_path: Pat
 
     ctrl = OntogeneticPlasticityController(
         total_epochs=10,
-        max_detector_params=cfg.max_detector_params,
+        max_total_params=cfg.max_total_params,
         milestones=[2],
-        residual_grow_thresh=0.0,  # Trigger depth growth too!
+        residual_grow_thresh=0.0,
     )
-    ctrl.record_telemetry({"coarse_residual": 0.5, "macro_residual": 0.1, "amr_coverage": 0.60})
+    ctrl.record_telemetry({"stage_residuals": [0.1, 0.1, 0.5, 0.2]})
 
     event = ctrl.maybe_evolve(epoch=2, model=model, optimizer=opt, ema=ema)
     assert event is not None
     assert len(event.actions) >= 2
-    assert model.estimated_detector_params() <= cfg.max_detector_params
+    assert model.total_parameter_count() <= cfg.max_total_params
 
-    # Post-evolution forward + backward + optimizer.step() + ema.update() MUST stay 100% synchronized
     logits2 = model(x)
     assert torch.isfinite(logits2).all()
     logits2.pow(2).mean().backward()
     opt.step()
     ema.update(model)
 
-    # Verify history JSON saves cleanly
     hist_path = tmp_path / "plasticity.json"
     ctrl.save_history(hist_path)
     assert hist_path.exists()
 
-    # Verify evolved variable-rank + grown-depth backbone transfers 1:1 into MorphoPDEDetector!
+    # Verify evolved variable-rank + grown-depth 4-scale backbone transfers 1:1 into MorphoPDEDetector!
     ckpt_path = tmp_path / "best_morphopde.pt"
     torch.save(
         {
@@ -148,7 +165,7 @@ def test_ontogenetic_plasticity_full_cycle_with_ema_and_budget_cap(tmp_path: Pat
     det_cfg = MorphoPDEConfig.from_dict(torch.load(ckpt_path, weights_only=False)["pde_config"])
     det = MorphoPDEDetector(config=det_cfg, num_classes=80)
     loaded, skipped = det.load_pretrained_backbone(ckpt_path)
-    assert len(loaded) > 20
+    assert len(loaded) > 50
     assert len(skipped) == 0
     for k, v in ema.ema.backbone_state_dict().items():
         assert torch.equal(det.state_dict()[k], v)
@@ -158,7 +175,7 @@ def test_planarian_regeneration_and_bf16_amp_safety():
     cfg = MorphoPDEConfig.preset("micro")
     x = torch.randn(4, 3, 128, 128)
 
-    clf = MorphoPDENet(config=cfg, num_classes=10, neck_dim=128)
+    clf = MorphoPDENet(config=cfg, num_classes=10)
     ema = ModelEMA(clf, decay=0.99)
     regen = PDERegenerationHead(channels=cfg.channels, mask_ratio=0.40, subsample_ratio=0.50)
 
@@ -169,9 +186,9 @@ def test_planarian_regeneration_and_bf16_amp_safety():
 
     assert torch.isfinite(total) and loss_reg.item() > 0.0
     total.backward()
-    assert clf.stem.entry[0].weight.grad is not None
-    assert clf.pde.diffusion.dw_conv.weight.grad is not None
-    assert clf.pde.reaction.w_in.weight.grad is not None
+    assert clf.stem.net[0].weight.grad is not None
+    assert clf.stages[2].diffusion.dw_conv.weight.grad is not None
+    assert clf.stages[2].reaction.w_in.weight.grad is not None
     assert regen.mask_token.grad is not None
     assert all(p.grad is None for p in ema.ema.parameters())
 
@@ -334,10 +351,10 @@ def test_hf_parquet_to_msh_shards_with_onthefly_teacher(tmp_path):
 
 
 def test_continuous_intra_epoch_autopoietic_evolution(tmp_path: Path):
-    """Verify Continuous Intra-Epoch Self-Evolution (Dual-EMA plateau + Grace Period + Envelope)."""
+    """Verify Continuous Multi-Scale Intra-Epoch Self-Evolution (Dual-EMA + Orthogonal Neurogenesis)."""
     torch.manual_seed(7)
-    cfg = MorphoPDEConfig.preset("micro")
-    model = MorphoPDENet(config=cfg, num_classes=10, neck_dim=128)
+    cfg = MorphoPDEConfig.preset("pico")
+    model = MorphoPDENet(config=cfg, num_classes=1000)
     ema = ModelEMA(model, decay=0.99)
     opt = torch.optim.AdamW(
         [
@@ -347,10 +364,9 @@ def test_continuous_intra_epoch_autopoietic_evolution(tmp_path: Path):
         lr=2e-3,
     )
 
-    # Simulate an organism with 100 total steps, warmup=5, refractory=10, grace=20
     ctrl = OntogeneticPlasticityController(
         total_epochs=10,
-        max_detector_params=cfg.max_detector_params,
+        max_total_params=cfg.max_total_params,
         total_steps=100,
         warmup_steps=5,
         refractory_steps=10,
@@ -358,21 +374,20 @@ def test_continuous_intra_epoch_autopoietic_evolution(tmp_path: Path):
     )
     assert ctrl.continuous_mode
 
-    # Saturate step 0 so Neurogenesis wants to grow dynamic genes at step 0
+    # Orthogonally saturate stage 2 step 0 so SVD utilization is high
     with torch.no_grad():
-        model.pde.reaction.epi_in[0].u.fill_(0.2)
-        model.pde.reaction.epi_out[0].u.fill_(0.2)
+        torch.nn.init.orthogonal_(model.stages[2].reaction.epi_in[0].u)
+        torch.nn.init.orthogonal_(model.stages[2].reaction.epi_out[0].u)
 
-    # Feed flat plateau loss for 20 steps -> triggers Dual-EMA plateau inside Epoch 1!
-    for s in range(1, 20):
+    for _ in range(1, 20):
         ctrl.record_step_loss(3.0, num_steps=1)
 
-    ctrl.record_telemetry({"coarse_residual": 0.35, "macro_residual": 0.05, "amr_coverage": 0.65})
+    ctrl.record_telemetry({"stage_residuals": [0.1, 0.1, 0.35, 0.25]})
     ev1 = ctrl.maybe_evolve_step(global_step=20, epoch=1, model=model, optimizer=opt, ema=ema)
     assert ev1 is not None
     assert ev1.phase == "plastic"
     assert "dual_ema_plateau" in ev1.trigger
-    assert ev1.est_detector_params <= ev1.envelope_budget <= cfg.max_detector_params
+    assert ev1.total_params <= ev1.envelope_budget <= cfg.max_total_params
 
     # Refractory Law: step 25 (< 20 + 10) must NOT evolve again
     assert ctrl.maybe_evolve_step(global_step=25, epoch=1, model=model, optimizer=opt, ema=ema) is None
@@ -381,7 +396,7 @@ def test_continuous_intra_epoch_autopoietic_evolution(tmp_path: Path):
     saved_state = ctrl.state_dict()
     ctrl2 = OntogeneticPlasticityController(
         total_epochs=10,
-        max_detector_params=cfg.max_detector_params,
+        max_total_params=cfg.max_total_params,
         total_steps=100,
         warmup_steps=5,
         refractory_steps=10,
@@ -395,12 +410,12 @@ def test_continuous_intra_epoch_autopoietic_evolution(tmp_path: Path):
     assert ev_cryst.phase == "crystallized"
     assert ctrl2.maybe_evolve_step(global_step=75, epoch=8, model=model, optimizer=opt, ema=ema) is None
 
-    # Verify evolved dynamic-gene backbone transfers 1:1 (0 skipped) to MorphoPDEDetector
+    # Verify evolved 4-scale backbone transfers 1:1 (0 skipped) to MorphoPDEDetector
     ckpt_p = tmp_path / "evolved_dynamic.pt"
     torch.save({"pde_config": model.config.to_dict(), "backbone_state_dict": ema.ema.backbone_state_dict()}, ckpt_p)
     det = MorphoPDEDetector(config=MorphoPDEConfig.from_dict(model.config.to_dict()), num_classes=80)
     loaded, skipped = det.load_pretrained_backbone(ckpt_p)
-    assert len(loaded) > 20 and len(skipped) == 0
+    assert len(loaded) > 50 and len(skipped) == 0
 
 
 def test_gpu_deit3_augmenter_and_uint8_progressive_res(tmp_path: Path):

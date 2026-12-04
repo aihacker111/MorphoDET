@@ -82,10 +82,9 @@ def main() -> None:
         )
         b = prof.breakdown
         print(
-            f"   └─ Breakdown: Stem={b['stem_initial_condition']:,d} | "
-            f"SharedPDE={b['shared_damped_wave_pde']:,d} | "
-            f"Multigrid={b['multigrid_bridge']:,d} | "
-            f"AMR={b['adaptive_mesh_refinement']:,d} | "
+            f"   └─ Breakdown: Stem+RG={b['stem_and_rg_bridges']:,d} | "
+            f"4ScalePDE={b['rg_4scale_pde']:,d} | "
+            f"FoveaNeck={b['multiscale_fovea_neck']:,d} | "
             f"Agents={b['particle_probe_agents']:,d}"
         )
 

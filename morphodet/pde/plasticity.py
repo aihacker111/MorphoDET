@@ -1,23 +1,23 @@
-"""Continuous Intra-Epoch Ontogenetic Plasticity: Autonomous ALife Self-Evolution During Training.
+"""Continuous Multi-Scale Ontogenetic Plasticity with Exact SVD & Orthogonal Neurogenesis.
 
-Unlike offline NAS or fixed-epoch schedules, the MorphoPDE organism **continuously senses and
-self-evolves its own architecture in real time inside training epochs** under three biological
-stability laws:
+Operates continuously inside training epochs across ALL 4 Renormalization-Group PDE scales
+(Omega_4, Omega_8, Omega_16, Omega_32) under four formal mathematical/biological laws:
 
-1. **Dual-Timescale EMA Stress Trigger**:
-   Tracks ``loss_fast`` (~200 steps) vs ``loss_slow`` (~1000 steps) to detect true learning
-   plateaus cleanly without batch noise, alongside epigenetic spectral saturation.
-2. **Refractory Window & Newborn Grace Period**:
-   Enforces a biological refractory period between structural surgeries and protects newborn
-   dynamic gene columns from premature pruning until they have matured.
-3. **Metabolic Growth Envelope & Continuous Re-wiring**:
-   Unlocks parameter headroom smoothly along a biological growth curve up to the strict tier
-   ceiling (``<= 0.5M / 1.0M / 2.0M``), while continuously recycling weak genes from redundant
-   steps into new state-dependent dynamic gene experts at bottleneck steps.
-
-Every rank growth preserves the forward function to machine precision (``U_new = 0``,
-``G_new = 0``, ``scale_comp = sqrt(r_new / r_old)`` -> **zero loss spike**) and transfers
-exact ``AdamW`` moments and ``ModelEMA`` shadow tensors in lockstep.
+1. **Eckart-Young-Mirsky Exact SVD Spectrum**:
+   Measures true Roy-Vetterli effective rank ``exp(H(sigma)) / r`` via exact QR-SVD on each
+   ``StepEpigeneticLoRA`` (never fooled by collinear duplicate columns!).
+2. **Orthogonal Neurogenesis (Stiefel Complement Growth)**:
+   Projects newborn dynamic gene rows ``V_new`` onto the exact orthogonal complement
+   ``(I - Q_V Q_V^T)`` of existing ``V_old``, with ``U_new = 0``, ``G_new = 0``, and
+   ``scale_comp = sqrt(r_new / r_old)`` -> **zero loss spike (<1e-5)** AND **strictly
+   orthogonal newborn genes** from step 0!
+3. **Dual-Timescale EMA Stress Trigger + Refractory & Grace Windows**:
+   Senses true learning plateaus (``loss_fast`` vs ``loss_slow``) or SVD saturation without
+   batch noise, while protecting newborn genes during their maturation grace period.
+4. **Metabolic Growth Envelope & Strict Total-Parameter Conservation**:
+   Smoothly unlocks parameter headroom up to ``max_total_params`` (e.g. ``<= 1.20M`` total
+   ImageNet params including the 1000-class head!), continuously recycling pruned genes from
+   any scale into bottleneck scales while transferring exact ``AdamW`` & ``ModelEMA`` state.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ import json
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -36,23 +36,20 @@ from morphodet.pde.operator import DampedWaveMorphoPDE, StepEpigeneticLoRA
 
 @dataclass
 class PlasticityEvent:
-    """Structured record of one autonomous self-evolution event (for paper plots & analysis)."""
+    """Structured record of one autonomous multi-scale self-evolution event."""
 
     epoch: int
     global_step: int
     phase: str  # "plastic" | "crystallized"
     trigger: str
     actions: List[str]
-    step_ranks: List[int]
-    steps_tuple: tuple[int, int, int]
-    keep_ratio: float
+    stage_step_ranks: List[List[int]]
+    stage_steps: List[int]
     backbone_params: int
-    est_detector_params: int
+    total_params: int
     envelope_budget: int
-    mean_coarse_residual: float
-    mean_macro_residual: float
-    mean_amr_coverage: float
-    step_utilizations: List[float]
+    stage_residuals: List[float]
+    max_svd_util: float
 
 
 def _replace_param_in_optimizer(
@@ -124,17 +121,44 @@ def _register_new_params_in_optimizer(
 
 
 @torch.no_grad()
+def _orthogonal_complement_rows(
+    old_v: torch.Tensor,
+    num_new: int,
+) -> torch.Tensor:
+    """Sample ``num_new`` fresh rows strictly orthogonal to existing rows of ``old_v``.
+
+    Uses thin QR of ``old_v^T = Q_v R_v`` and projects candidates via ``(I - Q_v Q_v^T)``,
+    rescaling each newborn row to match Kaiming uniform norm.
+    """
+    r_old, c_in = old_v.shape
+    cand = torch.empty((num_new, c_in), device=old_v.device, dtype=torch.float32)
+    nn.init.kaiming_uniform_(cand, a=math.sqrt(5))
+    target_norm = cand.norm(dim=1, keepdim=True).clamp(min=1e-4)
+
+    if r_old > 0 and r_old < c_in:
+        q_v, _ = torch.linalg.qr(old_v.float().t(), mode="reduced")  # [c_in, r_old]
+        # Project out existing subspace twice (modified Gram-Schmidt accuracy)
+        proj = cand - (cand @ q_v) @ q_v.t()
+        proj = proj - (proj @ q_v) @ q_v.t()
+        # Orthonormalize newborn rows among themselves if num_new <= c_in - r_old
+        if num_new <= c_in - r_old:
+            q_new, _ = torch.linalg.qr(proj.t(), mode="reduced")  # [c_in, num_new]
+            proj = q_new.t()
+        proj_norm = proj.norm(dim=1, keepdim=True)
+        valid = proj_norm > 1e-5
+        cand = torch.where(valid, proj / proj_norm.clamp(min=1e-5) * target_norm, cand)
+
+    return cand.to(dtype=old_v.dtype)
+
+
+@torch.no_grad()
 def _resize_lora_module(
     lora: StepEpigeneticLoRA,
     new_rank: int,
     optimizer: Optional[torch.optim.Optimizer] = None,
     keep_indices: Optional[torch.Tensor] = None,
 ) -> None:
-    """Function-preserving grow or energy-preserving prune of one ``StepEpigeneticLoRA``.
-
-    Resizes ``v`` ([r, C_in]), ``u`` ([C_out, r]), and dynamic ``gene_gate`` ([r, hormone_dim], [r])
-    simultaneously with exact zero-spike function preservation and AdamW moment transfer.
-    """
+    """Orthogonal zero-spike Neurogenesis or energy-preserving Pruning of ``StepEpigeneticLoRA``."""
     old_rank = lora.rank
     if new_rank == old_rank or new_rank < 0:
         return
@@ -162,11 +186,12 @@ def _resize_lora_module(
 
     sel_idx: Optional[torch.Tensor] = None
     if old_rank > 0 and old_v is not None and old_u is not None:
-        # Compensate 1/sqrt(r) scaling so (U_new diag(alpha) V_new)/sqrt(r_new) == old EXACTLY!
+        # Exact 1/sqrt(r) compensation -> (U_new diag(alpha) V_new)/sqrt(r_new) == old to <1e-5!
         scale_comp = math.sqrt(float(new_rank) / float(old_rank))
         if new_rank > old_rank:
-            # Neurogenesis: exact function preservation (new U cols == 0, new gene_gate rows == 0 -> alpha=1)
+            # Orthogonal Neurogenesis: copy old genes, initialize newborn V strictly orthogonal!
             new_v_data[:old_rank].copy_(old_v)
+            new_v_data[old_rank:].copy_(_orthogonal_complement_rows(old_v, new_rank - old_rank))
             new_u_data[:, :old_rank].copy_(old_u * scale_comp)
             if old_gate is not None:
                 new_gate.weight[:old_rank].copy_(old_gate.weight)
@@ -209,47 +234,46 @@ def _resize_lora_module(
 
 
 class OntogeneticPlasticityController:
-    """Autonomous Continuous Intra-Epoch ALife Self-Evolution Controller."""
+    """Autonomous Multi-Scale Continuous Intra-Epoch Self-Evolution Controller."""
 
     def __init__(
         self,
         total_epochs: int,
-        max_detector_params: int,
+        max_total_params: int,
         total_steps: int = 0,
         warmup_steps: int = 0,
         refractory_steps: int = 0,
         grace_steps: int = 0,
         plateau_rel_thresh: float = 0.008,
         min_rank: int = 4,
-        max_rank: int = 36,
+        max_rank: int = 28,
         rank_delta: int = 4,
-        max_coarse_steps: int = 6,
-        max_macro_steps: int = 4,
+        max_stage_steps: Tuple[int, int, int, int] = (3, 4, 7, 6),
         prune_energy_ratio: float = 0.20,
-        grow_util_thresh: float = 0.80,
-        sat_trigger_thresh: float = 0.96,
-        residual_grow_thresh: float = 0.18,
+        grow_util_thresh: float = 0.72,
+        sat_trigger_thresh: float = 0.88,
+        residual_grow_thresh: float = 0.22,
         milestones: Optional[Sequence[int]] = None,
     ) -> None:
         self.total_epochs = max(1, int(total_epochs))
-        self.max_detector_params = int(max_detector_params)
+        self.max_total_params = int(max_total_params)
         self.total_steps = max(0, int(total_steps))
         self.warmup_steps = max(0, int(warmup_steps))
         self.plateau_rel_thresh = float(plateau_rel_thresh)
 
-        # Continuous intra-epoch mode when total_steps > 0 and milestones is not forced
         self.continuous_mode = (self.total_steps > 0) and (milestones is None)
         if self.total_steps > 0:
             self.crystallize_step = max(self.warmup_steps + 1, int(round(self.total_steps * 0.60)))
             self.refractory_steps = (
                 int(refractory_steps)
                 if refractory_steps > 0
-                else max(1, min(2000, max(1, self.total_steps // 20)))
+                else max(1, min(1500, max(1, self.total_steps // 20)))
             )
             self.grace_steps = (
-                int(grace_steps) if grace_steps > 0 else max(self.refractory_steps, int(round(self.refractory_steps * 1.5)))
+                int(grace_steps)
+                if grace_steps > 0
+                else max(self.refractory_steps, int(round(self.refractory_steps * 1.5)))
             )
-            # Dual-timescale EMA windows auto-scaled for both real ImageNet & tiny unit tests
             self._fast_window = max(4.0, min(200.0, self.total_steps / 80.0))
             self._slow_window = max(12.0, min(1000.0, self.total_steps / 16.0))
         else:
@@ -262,14 +286,12 @@ class OntogeneticPlasticityController:
         self.min_rank = int(min_rank)
         self.max_rank = int(max_rank)
         self.rank_delta = int(rank_delta)
-        self.max_coarse_steps = int(max_coarse_steps)
-        self.max_macro_steps = int(max_macro_steps)
+        self.max_stage_steps = tuple(int(x) for x in max_stage_steps)
         self.prune_energy_ratio = float(prune_energy_ratio)
         self.grow_util_thresh = float(grow_util_thresh)
         self.sat_trigger_thresh = float(sat_trigger_thresh)
         self.residual_grow_thresh = float(residual_grow_thresh)
 
-        # Optional fixed-epoch fallback (for CVPR ablation: Fixed Milestones vs Continuous Intra-Epoch)
         if milestones is not None:
             self.milestones = sorted(set(int(m) for m in milestones if 1 <= m <= total_epochs))
         elif not self.continuous_mode:
@@ -284,24 +306,26 @@ class OntogeneticPlasticityController:
         self.history: List[PlasticityEvent] = []
 
         # Continuous homeostatic state
-        self._initial_det_params: Optional[int] = None
+        self._initial_total_params: Optional[int] = None
         self._last_evolve_step: int = -10**9
-        self._step_last_grown: Dict[int, int] = {}
+        self._step_last_grown: Dict[Tuple[int, int], int] = {}
         self._loss_fast: Optional[float] = None
         self._loss_slow: Optional[float] = None
         self._loss_obs_count: int = 0
         self._crystallized: bool = False
 
-        # Telemetry ring buffers
-        self._coarse_res: List[float] = []
-        self._macro_res: List[float] = []
-        self._amr_cov: List[float] = []
+        # Per-stage residual telemetry buffers (4 scales)
+        self._stage_res: List[List[float]] = [[] for _ in range(4)]
+
+    @property
+    def max_detector_params(self) -> int:
+        return self.max_total_params
 
     def state_dict(self) -> Dict[str, Any]:
         return {
-            "initial_det_params": self._initial_det_params,
+            "initial_total_params": self._initial_total_params,
             "last_evolve_step": self._last_evolve_step,
-            "step_last_grown": {str(k): int(v) for k, v in self._step_last_grown.items()},
+            "step_last_grown": {f"{s}:{t}": int(v) for (s, t), v in self._step_last_grown.items()},
             "loss_fast": self._loss_fast,
             "loss_slow": self._loss_slow,
             "loss_obs_count": self._loss_obs_count,
@@ -310,44 +334,34 @@ class OntogeneticPlasticityController:
         }
 
     def load_state_dict(self, state: Dict[str, Any]) -> None:
-        self._initial_det_params = state.get("initial_det_params")
+        self._initial_total_params = state.get("initial_total_params")
         self._last_evolve_step = int(state.get("last_evolve_step", -10**9))
-        self._step_last_grown = {int(k): int(v) for k, v in state.get("step_last_grown", {}).items()}
+        slg = state.get("step_last_grown", {})
+        self._step_last_grown = {}
+        for k, v in slg.items():
+            parts = str(k).split(":")
+            if len(parts) == 2:
+                self._step_last_grown[(int(parts[0]), int(parts[1]))] = int(v)
         self._loss_fast = state.get("loss_fast")
         self._loss_slow = state.get("loss_slow")
         self._loss_obs_count = int(state.get("loss_obs_count", 0))
         self._crystallized = bool(state.get("crystallized", False))
-        self.history = [
-            PlasticityEvent(
-                **{
-                    **ev,
-                    "steps_tuple": tuple(ev["steps_tuple"]),
-                }
-            )
-            for ev in state.get("history", [])
-        ]
+        self.history = [PlasticityEvent(**ev) for ev in state.get("history", [])]
 
     def reset_epoch_telemetry(self) -> None:
-        self._coarse_res.clear()
-        self._macro_res.clear()
-        self._amr_cov.clear()
+        for buf in self._stage_res:
+            buf.clear()
 
-    def record_telemetry(self, telemetry: Dict[str, float]) -> None:
-        if "coarse_residual" in telemetry:
-            self._coarse_res.append(float(telemetry["coarse_residual"]))
-            if len(self._coarse_res) > 32:
-                self._coarse_res.pop(0)
-        if "macro_residual" in telemetry:
-            self._macro_res.append(float(telemetry["macro_residual"]))
-            if len(self._macro_res) > 32:
-                self._macro_res.pop(0)
-        if "amr_coverage" in telemetry:
-            self._amr_cov.append(float(telemetry["amr_coverage"]))
-            if len(self._amr_cov) > 32:
-                self._amr_cov.pop(0)
+    def record_telemetry(self, telemetry: Dict[str, Any]) -> None:
+        res_list = telemetry.get("stage_residuals")
+        if isinstance(res_list, list):
+            for s, val in enumerate(res_list[:4]):
+                self._stage_res[s].append(float(val))
+                if len(self._stage_res[s]) > 32:
+                    self._stage_res[s].pop(0)
 
     def record_step_loss(self, loss_value: float, num_steps: int = 1) -> None:
-        """Update dual-timescale EMA loss sensors (pure Python float arithmetic, 0 GPU sync)."""
+        """Update dual-timescale EMA loss sensors (0 GPU sync)."""
         if not math.isfinite(loss_value):
             return
         self._loss_obs_count += max(1, int(num_steps))
@@ -362,29 +376,26 @@ class OntogeneticPlasticityController:
         self._loss_slow = (1.0 - as_) * self._loss_slow + as_ * float(loss_value)
 
     def should_collect_telemetry(self, global_step: int) -> bool:
-        """Sample telemetry only right before a refractory check opens (<0.5% overhead!)."""
+        """Sample telemetry only right before a refractory check opens (<0.5% overhead)."""
         if not self.continuous_mode or self._crystallized:
             return False
         if global_step < self.warmup_steps or global_step > self.crystallize_step:
             return False
-        steps_since = global_step - self._last_evolve_step
         if self._last_evolve_step < 0:
-            # Collect right before first eligible check after warmup
-            return global_step >= max(self.warmup_steps, self.warmup_steps + self.refractory_steps - 12)
-        return steps_since >= max(0, self.refractory_steps - 12)
+            return global_step >= max(self.warmup_steps, self.warmup_steps + self.refractory_steps - 10)
+        return (global_step - self._last_evolve_step) >= max(0, self.refractory_steps - 10)
 
     def _current_envelope_budget(self, global_step: int, initial_params: int) -> int:
-        """Law 3: Concave biological growth envelope unlocking headroom smoothly across Critical Period."""
+        """Concave biological growth envelope unlocking headroom smoothly up to max_total_params."""
         if not self.continuous_mode or self.crystallize_step <= self.warmup_steps:
-            return self.max_detector_params
+            return self.max_total_params
         progress = float(global_step - self.warmup_steps) / float(max(1, self.crystallize_step - self.warmup_steps))
         progress = min(1.0, max(0.0, progress))
-        headroom = max(0, self.max_detector_params - initial_params)
-        return min(self.max_detector_params, int(initial_params + headroom * (progress**0.75)))
+        headroom = max(0, self.max_total_params - initial_params)
+        return min(self.max_total_params, int(initial_params + headroom * (progress**0.70)))
 
     @staticmethod
     def _estimate_rank_delta_params(pde: DampedWaveMorphoPDE, delta_rank: int) -> int:
-        """Exact parameter cost of adding ``delta_rank`` dynamic gene slots (v + u + gene_gate)."""
         c = pde.channels
         h = pde.reaction.hidden
         hm = pde.reaction.hormone_dim
@@ -393,7 +404,6 @@ class OntogeneticPlasticityController:
         return delta_rank * (per_rank_in + per_rank_out)
 
     def _estimate_step_params(self, pde: DampedWaveMorphoPDE, rank: int) -> int:
-        # diff_scale (C) + AdaGN gamma/beta (2C) + dynamic epi_in/out + damping + dt
         return 3 * pde.channels + self._estimate_rank_delta_params(pde, rank) + 2
 
     def _run_surgery(
@@ -407,146 +417,122 @@ class OntogeneticPlasticityController:
         optimizer: torch.optim.Optimizer,
         ema: Optional[Any],
     ) -> PlasticityEvent:
-        pde: DampedWaveMorphoPDE = model.pde  # type: ignore[attr-defined]
+        stages: nn.ModuleList = model.stages  # type: ignore[attr-defined]
         ema_model = ema.ema if ema is not None else None
-        ema_pde: Optional[DampedWaveMorphoPDE] = getattr(ema_model, "pde", None) if ema_model is not None else None
+        ema_stages: Optional[nn.ModuleList] = getattr(ema_model, "stages", None) if ema_model is not None else None
+        cfg = model.config  # type: ignore[attr-defined]
 
-        mean_c_res = sum(self._coarse_res) / max(len(self._coarse_res), 1)
-        mean_m_res = sum(self._macro_res) / max(len(self._macro_res), 1)
-        mean_cov = sum(self._amr_cov) / max(len(self._amr_cov), 1)
+        mean_res = [sum(b) / max(len(b), 1) if b else 0.0 for b in self._stage_res]
+        cur_total = int(model.total_parameter_count())  # type: ignore[attr-defined]
+
+        # Measure exact Eckart-Young-Mirsky SVD utilization across ALL (stage, step) pairs
+        svd_utils: List[Tuple[int, int, float]] = []
+        for s_idx, pde in enumerate(stages):
+            for t_idx in range(pde.num_steps):
+                u_val = 0.5 * (
+                    pde.reaction.epi_in[t_idx].effective_rank_utilization()
+                    + pde.reaction.epi_out[t_idx].effective_rank_utilization()
+                )
+                svd_utils.append((s_idx, t_idx, u_val))
+        max_util = max((u for _, _, u in svd_utils), default=0.0)
 
         actions: List[str] = []
-        utils_before = [
-            0.5 * (m_in.effective_rank_utilization() + m_out.effective_rank_utilization())
-            for m_in, m_out in zip(pde.reaction.epi_in, pde.reaction.epi_out)
-        ]
-
-        cur_det_params = model.estimated_detector_params()  # type: ignore[attr-defined]
 
         # ------------------------------------------------------------------
-        # 1. SYNAPTIC PRUNING (respects newborn grace period -> no infanticide!)
+        # 1. SYNAPTIC PRUNING across all 4 scales (respects newborn grace period)
         # ------------------------------------------------------------------
-        for t_idx in range(pde.num_steps):
-            last_grown = self._step_last_grown.get(t_idx, -10**9)
-            if self.continuous_mode and (global_step - last_grown) < self.grace_steps:
-                continue
-            lo_in = pde.reaction.epi_in[t_idx]
-            lo_out = pde.reaction.epi_out[t_idx]
-            r_cur = lo_in.rank
-            if r_cur - self.rank_delta < self.min_rank:
-                continue
-            e_in = lo_in.column_energies()
-            e_out = lo_out.column_energies()
-            if e_in.numel() != r_cur or e_out.numel() != r_cur:
-                continue
-            e_comb = (e_in / (e_in.mean() + 1e-6)) + (e_out / (e_out.mean() + 1e-6))
-            weak_cnt = int((e_comb < (2.0 * self.prune_energy_ratio)).sum().item())
-            if weak_cnt >= self.rank_delta:
-                r_new = max(self.min_rank, r_cur - self.rank_delta)
-                keep_idx = torch.topk(e_comb, k=r_new, largest=True).indices.sort().values
-                _resize_lora_module(lo_in, r_new, optimizer=optimizer, keep_indices=keep_idx)
-                _resize_lora_module(lo_out, r_new, optimizer=optimizer, keep_indices=keep_idx)
-                if ema_pde is not None:
-                    _resize_lora_module(ema_pde.reaction.epi_in[t_idx], r_new, optimizer=None, keep_indices=keep_idx)
-                    _resize_lora_module(ema_pde.reaction.epi_out[t_idx], r_new, optimizer=None, keep_indices=keep_idx)
-                cur_det_params -= self._estimate_rank_delta_params(pde, r_cur - r_new)
-                actions.append(f"prune_gene(t={t_idx}: {r_cur}->{r_new})")
+        for s_idx, pde in enumerate(stages):
+            for t_idx in range(pde.num_steps):
+                last_g = self._step_last_grown.get((s_idx, t_idx), -10**9)
+                if self.continuous_mode and (global_step - last_g) < self.grace_steps:
+                    continue
+                lo_in = pde.reaction.epi_in[t_idx]
+                lo_out = pde.reaction.epi_out[t_idx]
+                r_cur = lo_in.rank
+                if r_cur - self.rank_delta < self.min_rank:
+                    continue
+                e_in = lo_in.column_energies()
+                e_out = lo_out.column_energies()
+                if e_in.numel() != r_cur or e_out.numel() != r_cur:
+                    continue
+                e_comb = (e_in / (e_in.mean() + 1e-6)) + (e_out / (e_out.mean() + 1e-6))
+                weak_cnt = int((e_comb < (2.0 * self.prune_energy_ratio)).sum().item())
+                if weak_cnt >= self.rank_delta:
+                    r_new = max(self.min_rank, r_cur - self.rank_delta)
+                    keep_idx = torch.topk(e_comb, k=r_new, largest=True).indices.sort().values
+                    _resize_lora_module(lo_in, r_new, optimizer=optimizer, keep_indices=keep_idx)
+                    _resize_lora_module(lo_out, r_new, optimizer=optimizer, keep_indices=keep_idx)
+                    if ema_stages is not None:
+                        _resize_lora_module(
+                            ema_stages[s_idx].reaction.epi_in[t_idx], r_new, optimizer=None, keep_indices=keep_idx
+                        )
+                        _resize_lora_module(
+                            ema_stages[s_idx].reaction.epi_out[t_idx], r_new, optimizer=None, keep_indices=keep_idx
+                        )
+                    cur_total -= self._estimate_rank_delta_params(pde, r_cur - r_new)
+                    actions.append(f"prune(s{s_idx}.t{t_idx}:{r_cur}->{r_new})")
 
         # ------------------------------------------------------------------
-        # 2. NEUROGENESIS (spawn new dynamic gene experts at bottleneck steps!)
+        # 2. ORTHOGONAL NEUROGENESIS: Grow top SVD-saturated (stage, step) slots
         # ------------------------------------------------------------------
-        ranked_steps = sorted(range(pde.num_steps), key=lambda i: utils_before[i], reverse=True)
+        svd_utils.sort(key=lambda item: item[2], reverse=True)
         grew_count = 0
-        for t_idx in ranked_steps:
+        for s_idx, t_idx, u_val in svd_utils:
             if grew_count >= 2:
                 break
-            if utils_before[t_idx] < self.grow_util_thresh:
+            if u_val < self.grow_util_thresh:
                 continue
+            pde = stages[s_idx]
             r_cur = pde.reaction.epi_in[t_idx].rank
             if r_cur + self.rank_delta > self.max_rank:
                 continue
             cost = self._estimate_rank_delta_params(pde, self.rank_delta)
-            if cur_det_params + cost > budget_cap:
+            if cur_total + cost > budget_cap:
                 continue
 
             r_new = r_cur + self.rank_delta
             _resize_lora_module(pde.reaction.epi_in[t_idx], r_new, optimizer=optimizer)
             _resize_lora_module(pde.reaction.epi_out[t_idx], r_new, optimizer=optimizer)
-            if ema_pde is not None:
-                _resize_lora_module(ema_pde.reaction.epi_in[t_idx], r_new, optimizer=None)
-                _resize_lora_module(ema_pde.reaction.epi_out[t_idx], r_new, optimizer=None)
-            cur_det_params += cost
+            if ema_stages is not None:
+                _resize_lora_module(ema_stages[s_idx].reaction.epi_in[t_idx], r_new, optimizer=None)
+                _resize_lora_module(ema_stages[s_idx].reaction.epi_out[t_idx], r_new, optimizer=None)
+            cur_total += cost
             grew_count += 1
-            self._step_last_grown[t_idx] = global_step
-            actions.append(f"grow_gene(t={t_idx}: {r_cur}->{r_new}, util={utils_before[t_idx]:.2f})")
+            self._step_last_grown[(s_idx, t_idx)] = global_step
+            actions.append(f"orth_grow(s{s_idx}.t{t_idx}:{r_cur}->{r_new}, svd={u_val:.2f})")
 
         # ------------------------------------------------------------------
-        # 3. EQUILIBRIUM-DRIVEN DEPTH GROWTH (insert 1 step if PDE residual high)
+        # 3. EQUILIBRIUM-DRIVEN DEPTH GROWTH on Omega_16 (s=2) or Omega_32 (s=3)
         # ------------------------------------------------------------------
-        cfg = model.config  # type: ignore[attr-defined]
-        step_rank_init = max(self.min_rank, cfg.base_rank // 2)
-        step_cost = self._estimate_step_params(pde, step_rank_init)
+        # Prefer the higher-residual semantic scale (s=2 or s=3)
+        depth_candidates = sorted([2, 3], key=lambda s: mean_res[s], reverse=True)
+        for s_idx in depth_candidates:
+            if mean_res[s_idx] <= self.residual_grow_thresh:
+                continue
+            if cfg.stage_steps[s_idx] >= self.max_stage_steps[s_idx]:
+                continue
+            pde = stages[s_idx]
+            init_r = max(self.min_rank, cfg.stage_base_ranks[s_idx] // 2)
+            step_cost = self._estimate_step_params(pde, init_r)
+            if cur_total + step_cost > budget_cap:
+                continue
 
-        if (
-            mean_c_res > self.residual_grow_thresh
-            and cfg.coarse_steps < self.max_coarse_steps
-            and cur_det_params + step_cost <= budget_cap
-        ):
-            ins_idx = cfg.coarse_steps
-            new_p = pde.insert_developmental_step(ins_idx, rank=step_rank_init)
+            ins_idx = pde.num_steps
+            new_p = pde.insert_developmental_step(ins_idx, rank=init_r)
             _register_new_params_in_optimizer(optimizer, new_p)
-            cfg.coarse_steps += 1
-            if ema_pde is not None and ema_model is not None:
-                ema_pde.insert_developmental_step(ins_idx, rank=step_rank_init)
-                ema_model.config.coarse_steps = cfg.coarse_steps
-            cur_det_params += step_cost
-            # Shift recorded growth timestamps for steps after ins_idx and protect newborn step
-            self._step_last_grown = {
-                (k + 1 if k >= ins_idx else k): v for k, v in self._step_last_grown.items()
-            }
-            self._step_last_grown[ins_idx] = global_step
-            actions.append(f"grow_coarse_depth({cfg.coarse_steps-1}->{cfg.coarse_steps}, res={mean_c_res:.3f})")
-        elif (
-            cfg.macro_steps > 0
-            and mean_m_res > self.residual_grow_thresh
-            and cfg.macro_steps < self.max_macro_steps
-            and cur_det_params + step_cost <= budget_cap
-        ):
-            ins_idx = cfg.coarse_steps + cfg.macro_steps
-            new_p = pde.insert_developmental_step(ins_idx, rank=step_rank_init)
-            _register_new_params_in_optimizer(optimizer, new_p)
-            cfg.macro_steps += 1
-            if ema_pde is not None and ema_model is not None:
-                ema_pde.insert_developmental_step(ins_idx, rank=step_rank_init)
-                ema_model.config.macro_steps = cfg.macro_steps
-            cur_det_params += step_cost
-            self._step_last_grown = {
-                (k + 1 if k >= ins_idx else k): v for k, v in self._step_last_grown.items()
-            }
-            self._step_last_grown[ins_idx] = global_step
-            actions.append(f"grow_macro_depth({cfg.macro_steps-1}->{cfg.macro_steps}, res={mean_m_res:.3f})")
+            cfg.stage_steps[s_idx] += 1
+            if ema_stages is not None and ema_model is not None:
+                ema_stages[s_idx].insert_developmental_step(ins_idx, rank=init_r)
+                ema_model.config.stage_steps[s_idx] = cfg.stage_steps[s_idx]
+            cur_total += step_cost
+            self._step_last_grown[(s_idx, ins_idx)] = global_step
+            actions.append(f"grow_depth(s{s_idx}:{cfg.stage_steps[s_idx]-1}->{cfg.stage_steps[s_idx]}, res={mean_res[s_idx]:.2f})")
+            break  # At most 1 depth step per evolution event
 
-        # ------------------------------------------------------------------
-        # 4. METABOLIC AMR HOMEOSTASIS
-        # ------------------------------------------------------------------
-        if self._amr_cov:
-            old_k = float(model.amr.keep_ratio)  # type: ignore[attr-defined]
-            new_k = old_k
-            if mean_cov < 0.72 and old_k < 0.40:
-                new_k = round(min(0.40, old_k + 0.04), 2)
-            elif mean_cov > 0.92 and old_k > 0.16:
-                new_k = round(max(0.16, old_k - 0.03), 2)
-            if new_k != old_k:
-                model.amr.keep_ratio = new_k  # type: ignore[attr-defined]
-                cfg.keep_ratio = new_k
-                if ema_model is not None:
-                    ema_model.amr.keep_ratio = new_k
-                    ema_model.config.keep_ratio = new_k
-                actions.append(f"adapt_amr_K({old_k:.2f}->{new_k:.2f}, cov={mean_cov:.2f})")
-
-        cfg.step_ranks = pde.current_step_ranks()
+        # Sync config with live PDE stages
+        cfg.stage_step_ranks = [pde.current_step_ranks() for pde in stages]
         if ema_model is not None:
-            ema_model.config.step_ranks = list(cfg.step_ranks)
+            ema_model.config.stage_step_ranks = [list(sr) for sr in cfg.stage_step_ranks]
 
         if not actions:
             actions.append("homeostasis_stable")
@@ -562,16 +548,13 @@ class OntogeneticPlasticityController:
             phase="crystallized" if is_crystallizing else "plastic",
             trigger=trigger,
             actions=actions,
-            step_ranks=list(cfg.step_ranks),
-            steps_tuple=(cfg.coarse_steps, cfg.macro_steps, cfg.fine_steps),
-            keep_ratio=float(cfg.keep_ratio),
-            backbone_params=model.backbone_parameter_count(),  # type: ignore[attr-defined]
-            est_detector_params=model.estimated_detector_params(),  # type: ignore[attr-defined]
+            stage_step_ranks=[list(sr) for sr in cfg.stage_step_ranks],
+            stage_steps=list(cfg.stage_steps),
+            backbone_params=int(model.backbone_parameter_count()),  # type: ignore[attr-defined]
+            total_params=int(model.total_parameter_count()),  # type: ignore[attr-defined]
             envelope_budget=budget_cap,
-            mean_coarse_residual=mean_c_res,
-            mean_macro_residual=mean_m_res,
-            mean_amr_coverage=mean_cov,
-            step_utilizations=[round(u, 3) for u in utils_before],
+            stage_residuals=[round(r, 4) for r in mean_res],
+            max_svd_util=round(max_util, 3),
         )
         self.history.append(event)
         return event
@@ -584,28 +567,26 @@ class OntogeneticPlasticityController:
         optimizer: torch.optim.Optimizer,
         ema: Optional[Any] = None,
     ) -> Optional[PlasticityEvent]:
-        """Autonomous intra-epoch self-evolution check driven by Dual-EMA loss & spectral stress."""
+        """Autonomous intra-epoch self-evolution check driven by Dual-EMA loss & exact SVD stress."""
         if not self.continuous_mode or self._crystallized:
             return None
-        if self._initial_det_params is None:
-            self._initial_det_params = int(model.estimated_detector_params())  # type: ignore[attr-defined]
+        if self._initial_total_params is None:
+            self._initial_total_params = int(model.total_parameter_count())  # type: ignore[attr-defined]
         if global_step < self.warmup_steps:
             return None
 
-        # Final crystallization when entering Maturation phase (final 40% of training)
         if global_step >= self.crystallize_step:
             return self._run_surgery(
                 epoch=epoch,
                 global_step=global_step,
                 trigger="maturation_crystallization",
-                budget_cap=self.max_detector_params,
+                budget_cap=self.max_total_params,
                 is_crystallizing=True,
                 model=model,
                 optimizer=optimizer,
                 ema=ema,
             )
 
-        # Law 1: Enforce biological refractory window between intra-epoch surgeries
         min_first = self.warmup_steps + self.refractory_steps
         if self._last_evolve_step < 0:
             if global_step < min_first:
@@ -613,32 +594,30 @@ class OntogeneticPlasticityController:
         elif (global_step - self._last_evolve_step) < self.refractory_steps:
             return None
 
-        # Law 2: Sense Dual-EMA loss plateau OR high spectral saturation
         trigger: Optional[str] = None
         if self._loss_fast is not None and self._loss_slow is not None and self._loss_obs_count >= self._fast_window:
             rel_improve = (self._loss_slow - self._loss_fast) / max(abs(self._loss_slow), 1e-6)
             if rel_improve < self.plateau_rel_thresh:
                 trigger = f"dual_ema_plateau(rel={rel_improve:.4f})"
 
+        env_budget = self._current_envelope_budget(global_step, self._initial_total_params)
         if trigger is None:
-            pde: DampedWaveMorphoPDE = model.pde  # type: ignore[attr-defined]
-            max_util = max(
-                (
-                    0.5 * (m_in.effective_rank_utilization() + m_out.effective_rank_utilization())
-                    for m_in, m_out in zip(pde.reaction.epi_in, pde.reaction.epi_out)
-                ),
-                default=0.0,
-            )
-            env_budget = self._current_envelope_budget(global_step, self._initial_det_params)
-            cur_p = int(model.estimated_detector_params())  # type: ignore[attr-defined]
-            rank_cost = self._estimate_rank_delta_params(pde, self.rank_delta)
-            if max_util >= self.sat_trigger_thresh and (cur_p + rank_cost <= env_budget):
-                trigger = f"spectral_saturation(util={max_util:.2f})"
+            stages: nn.ModuleList = model.stages  # type: ignore[attr-defined]
+            cur_p = int(model.total_parameter_count())  # type: ignore[attr-defined]
+            best_u = 0.0
+            can_afford = False
+            for pde in stages:
+                cost = self._estimate_rank_delta_params(pde, self.rank_delta)
+                if cur_p + cost <= env_budget:
+                    can_afford = True
+                for m_in, m_out in zip(pde.reaction.epi_in, pde.reaction.epi_out):
+                    best_u = max(best_u, 0.5 * (m_in.effective_rank_utilization() + m_out.effective_rank_utilization()))
+            if best_u >= self.sat_trigger_thresh and can_afford:
+                trigger = f"svd_saturation(util={best_u:.2f})"
 
         if trigger is None:
             return None
 
-        env_budget = self._current_envelope_budget(global_step, self._initial_det_params)
         return self._run_surgery(
             epoch=epoch,
             global_step=global_step,
@@ -657,14 +636,14 @@ class OntogeneticPlasticityController:
         optimizer: torch.optim.Optimizer,
         ema: Optional[Any] = None,
     ) -> Optional[PlasticityEvent]:
-        """Epoch-milestone fallback (used only when explicit ``milestones`` are passed for ablation)."""
+        """Epoch-milestone fallback (for CVPR ablation: Fixed Milestones vs Continuous Intra-Epoch)."""
         if epoch not in self.milestones:
             return None
         return self._run_surgery(
             epoch=epoch,
             global_step=epoch,
             trigger=f"fixed_milestone(ep={epoch})",
-            budget_cap=self.max_detector_params,
+            budget_cap=self.max_total_params,
             is_crystallizing=(epoch >= self.crystallize_epoch),
             model=model,
             optimizer=optimizer,

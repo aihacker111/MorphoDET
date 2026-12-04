@@ -1,13 +1,14 @@
-"""First-Principles MorphoPDE Framework (Biology × Physics × Mathematics × ALife)."""
+"""Renormalization-Group MorphoPDE (ALife x Physics x Math): unified first-principles vision & detection."""
 
 from morphodet.pde.config import MorphoPDEConfig
 from morphodet.pde.operator import (
-    AdaptiveMeshRefinement,
-    AMROutput,
     DampedWaveMorphoPDE,
+    FoveaNeckOutput,
     MassActionReaction,
-    MultigridBridge,
+    MultiscaleFoveaNeck,
+    PatchStem,
     PeronaMalikDiffusion,
+    RGCoarseGrain,
     StepEpigeneticLoRA,
 )
 from morphodet.pde.organism import MorphoPDEDetector, MorphoPDENet, PDERegenerationHead
@@ -15,13 +16,14 @@ from morphodet.pde.plasticity import OntogeneticPlasticityController, Plasticity
 
 __all__ = [
     "MorphoPDEConfig",
+    "PatchStem",
+    "RGCoarseGrain",
     "StepEpigeneticLoRA",
     "PeronaMalikDiffusion",
     "MassActionReaction",
     "DampedWaveMorphoPDE",
-    "MultigridBridge",
-    "AdaptiveMeshRefinement",
-    "AMROutput",
+    "MultiscaleFoveaNeck",
+    "FoveaNeckOutput",
     "PDERegenerationHead",
     "MorphoPDENet",
     "MorphoPDEDetector",

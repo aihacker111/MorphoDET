@@ -99,7 +99,7 @@ def main() -> None:
     )
     parser.add_argument("--shuffle-buffer", type=int, default=2048, help="Reservoir shuffle buffer for --shards-dir")
     parser.add_argument("--subset-classes", type=int, default=0, help="Optional class subset (0 = all 1000)")
-    parser.add_argument("--tier", type=str, choices=["micro", "pico", "nano"], default="micro")
+    parser.add_argument("--tier", type=str, choices=["micro", "pico", "nano"], default="pico")
     parser.add_argument("--config-json", type=str, default="", help="Optional custom MorphoPDEConfig JSON")
     parser.add_argument("--img-size", type=int, default=224)
     parser.add_argument("--neck-dim", type=int, default=768)
@@ -327,7 +327,7 @@ def main() -> None:
     plasticity: Optional[OntogeneticPlasticityController] = (
         OntogeneticPlasticityController(
             total_epochs=args.epochs,
-            max_detector_params=cfg.max_detector_params,
+            max_total_params=cfg.max_total_params,
             total_steps=(0 if args.fixed_milestones else total_steps),
             warmup_steps=warmup_steps,
         )
@@ -386,8 +386,8 @@ def main() -> None:
     plast_mode = "OFF" if plasticity is None else ("FIXED" if args.fixed_milestones else "CONTINUOUS")
     res_str = f"128->160->{args.img_size}" if (args.prog_res and args.img_size >= 192) else f"{args.img_size}"
     print(
-        f"Training MorphoPDENet ({args.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
-        f"| det_equiv={model.estimated_detector_params():,d}/{cfg.max_detector_params:,d} "
+        f"Training RG-MorphoPDENet ({args.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"| total={model.total_parameter_count():,d}/{cfg.max_total_params:,d} "
         f"| img={res_str} | bs={bs_str} | classes={num_classes} "
         f"| Plasticity={plast_mode} | Regen={'ON:' + str(args.regen_weight) if regen_head else 'OFF'} "
         f"| OfflineKD={'ON' if has_offline_kd else 'OFF'} | 3Aug={'ON:' + str(args.three_aug_prob) if use_gpu_aug else 'OFF'} "
@@ -570,8 +570,8 @@ def main() -> None:
                             f"{pre}  [Autopoietic Evolution @ Ep {epoch:03d} step={global_step:,d} | "
                             f"{ev_step.phase.upper()} | {ev_step.trigger}] "
                             f"actions={', '.join(ev_step.actions)} | "
-                            f"det={ev_step.est_detector_params:,d}/{ev_step.envelope_budget:,d} "
-                            f"(cap {cfg.max_detector_params:,d}) | {model.config.summary()}{eol}",
+                            f"total={ev_step.total_params:,d}/{ev_step.envelope_budget:,d} "
+                            f"(cap {cfg.max_total_params:,d}) | {model.config.summary()}{eol}",
                             flush=True,
                         )
 
@@ -693,7 +693,7 @@ def main() -> None:
                 plasticity.save_history(save_dir / "plasticity_history.json")
                 print(
                     f"  [Ontogenetic Plasticity @ Ep {epoch:03d} | {event.phase.upper()}] "
-                    f"actions={', '.join(event.actions)} | det_params={event.est_detector_params:,d}/{cfg.max_detector_params:,d} "
+                    f"actions={', '.join(event.actions)} | total={event.total_params:,d}/{cfg.max_total_params:,d} "
                     f"| {model.config.summary()}",
                     flush=True,
                 )

@@ -1,13 +1,12 @@
-"""Unified MorphoPDE Organisms: ``MorphoPDENet`` (ImageNet-1K) & ``MorphoPDEDetector`` (COCO2017).
+"""Unified RG-MorphoPDE Organisms: ``MorphoPDENet`` (ImageNet-1K) & ``MorphoPDEDetector`` (COCO2017).
 
-Both organisms share **100% identical** field backbone modules & state_dict keys:
-    - ``stem``      : RetinaStem (initial condition u_0 on Omega_16 + boundary cache on Omega_8)
-    - ``pde``       : Single DampedWaveMorphoPDE operator shared across all scales & steps
-    - ``multigrid`` : MultigridBridge (Omega_16 <-> Omega_32)
-    - ``amr``       : AdaptiveMeshRefinement (Apoptosis + 1->4 Mitosis: Omega_16 -> Omega_8)
+Both organisms share **100% identical** 4-scale Renormalization-Group PDE backbone keys:
+    - ``stem``    : PatchStem (Omega_1 -> Omega_4, stride 4)
+    - ``rg_down`` : 3 RGCoarseGrain transitions (Omega_4 -> Omega_8 -> Omega_16 -> Omega_32)
+    - ``stages``  : 4 DampedWaveMorphoPDE operators (Strang Splitting + CFL Symplectic + Dynamic W_t(u_bar))
 
-Built-in training-only **Planarian PDE Regeneration** consistency head (``regeneration_loss``,
-0 inference params / 0 inference FLOPs) enforces self-healing spatial dynamics under occlusion.
+``MorphoPDENet`` uses a **direct, bloat-free** classifier head (``LayerNorm(C_32) -> Linear(C_32, 1000)``),
+putting >75% of the ``<= 1.20M`` parameter budget directly into the 14-step visual PDE brain!
 """
 
 from __future__ import annotations
@@ -20,147 +19,133 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from morphodet.models.agents import CompetitiveHunterAgents
-from morphodet.models.retina_stem import RetinaStem
 from morphodet.pde.config import MorphoPDEConfig
 from morphodet.pde.operator import (
-    AdaptiveMeshRefinement,
-    AMROutput,
     DampedWaveMorphoPDE,
-    MultigridBridge,
+    FoveaNeckOutput,
+    MultiscaleFoveaNeck,
+    PatchStem,
+    RGCoarseGrain,
 )
 
 
 class _MorphoPDEFieldBase(nn.Module):
-    """Shared Morphogenetic PDE Field core inherited by both Classifier and Detector."""
+    """Shared 4-Scale Renormalization-Group PDE Backbone inherited by Net & Detector."""
 
-    FIELD_PREFIXES = ("stem.", "pde.", "multigrid.", "amr.")
+    FIELD_PREFIXES = ("stem.", "rg_down.", "stages.")
 
     def __init__(self, config: MorphoPDEConfig) -> None:
         super().__init__()
         self.config = config
-        c = config.channels
+        ch = config.stage_channels
+        ranks = config.resolved_stage_step_ranks()
 
-        self.stem = RetinaStem(
-            in_channels=3,
-            fine_channels=config.fine_stem_channels,
-            coarse_channels=c,
+        self.stem = PatchStem(in_channels=3, out_channels=ch[0])
+        self.rg_down = nn.ModuleList(
+            [RGCoarseGrain(ch[i], ch[i + 1]) for i in range(3)]
         )
-        self.pde = DampedWaveMorphoPDE(
-            channels=c,
-            expand_ratio=config.expand_ratio,
-            diffusion_kernel=config.diffusion_kernel,
-            step_ranks=config.resolved_step_ranks(),
+        self.stages = nn.ModuleList(
+            [
+                DampedWaveMorphoPDE(
+                    channels=ch[s],
+                    expand_ratio=config.expand_ratio,
+                    diffusion_kernel=config.diffusion_kernel,
+                    step_ranks=ranks[s],
+                )
+                for s in range(4)
+            ]
         )
-        self.multigrid: Optional[MultigridBridge] = (
-            MultigridBridge(channels=c) if config.macro_steps > 0 else None
-        )
-        self.amr = AdaptiveMeshRefinement(
-            channels=c,
-            fine_stem_channels=config.fine_stem_channels,
-            keep_ratio=config.keep_ratio,
-        )
+
+    def extract_omega16_input(self, images: torch.Tensor) -> torch.Tensor:
+        """Compute initial condition ``u0_16`` entering Omega_16 (used by Planarian Regeneration)."""
+        cfg = self.config
+        u4 = self.stem(images)
+        u4, _, _, _ = self.stages[0].integrate(u4, num_steps=cfg.stage_steps[0])
+        u8 = self.rg_down[0](u4)
+        u8, _, _, _ = self.stages[1].integrate(u8, num_steps=cfg.stage_steps[1])
+        return self.rg_down[1](u8)
+
+    def solve_omega16(self, u0_16: torch.Tensor) -> torch.Tensor:
+        """Integrate the Omega_16 PDE stage (used by Planarian Regeneration)."""
+        u16, _, _, _ = self.stages[2].integrate(u0_16, num_steps=self.config.stage_steps[2])
+        return u16
 
     def solve_field(
         self,
         images: torch.Tensor,
         return_trajectory: bool = False,
         collect_telemetry: bool = False,
-        extra_fine_steps: int = 0,
+        extra_steps: int = 0,
     ) -> Dict[str, Any]:
-        """Solve the Damped-Wave Morphogenetic PDE across Multigrid + AMR meshes."""
+        """Solve the 4-scale Renormalization-Group Damped-Wave Morphogenetic PDE."""
         cfg = self.config
-        u0_16, fine_cache = self.stem(images)
+        extra = max(0, int(extra_steps))
 
-        # 1. Coarse mesh Omega_16 integration
-        u_16, eq_coarse, c_res, trajectory = self.pde.integrate(
-            u0_16,
-            num_steps=cfg.coarse_steps,
-            step_offset=0,
+        # Scale 0: Omega_4 (stride 4)
+        u4_0 = self.stem(images)
+        u4, eq0, r0, t0 = self.stages[0].integrate(
+            u4_0, num_steps=cfg.stage_steps[0], return_trajectory=return_trajectory, collect_telemetry=collect_telemetry
+        )
+
+        # Scale 1: Omega_8 (stride 8)
+        u8_0 = self.rg_down[0](u4)
+        u8, eq1, r1, t1 = self.stages[1].integrate(
+            u8_0, num_steps=cfg.stage_steps[1], return_trajectory=return_trajectory, collect_telemetry=collect_telemetry
+        )
+
+        # Scale 2: Omega_16 (stride 16) — primary semantic/object scale
+        u16_0 = self.rg_down[1](u8)
+        u16, eq2, r2, t2 = self.stages[2].integrate(
+            u16_0,
+            num_steps=cfg.stage_steps[2] + extra,
             return_trajectory=return_trajectory,
             collect_telemetry=collect_telemetry,
         )
 
-        # 2. Multigrid Omega_32 <-> Omega_16 coupling (SAME PDE operator!)
-        u_32 = u_16
-        eq_macro = eq_coarse
-        m_res: List[float] = []
-        if self.multigrid is not None and cfg.macro_steps > 0:
-            u_16, u_32, eq_macro, m_res = self.multigrid(
-                u_16,
-                self.pde,
-                macro_steps=cfg.macro_steps,
-                step_offset=cfg.coarse_steps,
-                collect_telemetry=collect_telemetry,
-            )
-
-        # 3. Adaptive Mesh Refinement (Apoptosis + 1->4 Mitosis: Omega_16 -> Omega_8)
-        amr_out: AMROutput = self.amr.refine_mesh(
-            u_16, fine_cache, collect_telemetry=collect_telemetry
-        )
-
-        # Broadcast compact mean-field coarse hormone h(u_bar) to refined fine cells
-        coarse_hormone = self.pde.compute_global_hormone(
-            u_16, step_idx=max(0, cfg.coarse_steps + cfg.macro_steps - 1)
-        )
-        b, k, c, ph, pw = amr_out.fine_patches.shape
-        hm = coarse_hormone.shape[1]
-        patch_hormone = coarse_hormone.unsqueeze(1).expand(b, k, hm, 1, 1).reshape(b * k, hm, 1, 1)
-
-        # 4. Fine mesh Omega_8 integration (SAME PDE operator + optional homeostatic extra steps!)
-        patch_state = amr_out.fine_patches.reshape(b * k, c, ph, pw)
-        fine_offset = cfg.coarse_steps + cfg.macro_steps
-        patch_state, eq_fine, _, _ = self.pde.integrate(
-            patch_state,
-            num_steps=cfg.fine_steps + max(0, int(extra_fine_steps)),
-            step_offset=fine_offset,
-            global_hormone=patch_hormone,
+        # Scale 3: Omega_32 (stride 32) — macro semantic manifold
+        u32_0 = self.rg_down[2](u16)
+        u32, eq3, r3, t3 = self.stages[3].integrate(
+            u32_0,
+            num_steps=cfg.stage_steps[3] + extra,
+            return_trajectory=return_trajectory,
             collect_telemetry=collect_telemetry,
         )
-        refined_patches = patch_state.reshape(b, k, c, ph, pw)
 
-        foveated_field = self.amr.assemble_foveated_field(u_16, refined_patches, amr_out)
-        eq_total = (eq_coarse + eq_macro + eq_fine) / 3.0
-
+        eq_total = 0.25 * (eq0 + eq1 + eq2 + eq3)
         telemetry: Dict[str, Any] = {}
         if collect_telemetry:
-            if c_res:
-                telemetry["coarse_residual"] = c_res[-1]
-            if m_res:
-                telemetry["macro_residual"] = m_res[-1]
-            telemetry["amr_coverage"] = amr_out.energy_coverage
+            telemetry["stage_residuals"] = [
+                r0[-1] if r0 else 0.0,
+                r1[-1] if r1 else 0.0,
+                r2[-1] if r2 else 0.0,
+                r3[-1] if r3 else 0.0,
+            ]
 
         return {
-            "coarse_field": u_16,
-            "macro_field": u_32,
-            "foveated_field": foveated_field,
-            "amr_out": amr_out,
+            "fields": (u4, u8, u16, u32),
+            "u8": u8,
+            "u16": u16,
+            "u32": u32,
             "equilibrium_residual": eq_total,
-            "trajectory": trajectory,
+            "trajectory": t2 + t3 if return_trajectory else [],
             "telemetry": telemetry,
         }
 
-    def solve_coarse_only(self, u0_16: torch.Tensor) -> torch.Tensor:
-        """Fast Stage 1 + Multigrid solve used by Planarian PDE Regeneration."""
-        cfg = self.config
-        u_16, _, _, _ = self.pde.integrate(u0_16, num_steps=cfg.coarse_steps, step_offset=0)
-        if self.multigrid is not None and cfg.macro_steps > 0:
-            u_16, _, _, _ = self.multigrid(
-                u_16, self.pde, macro_steps=cfg.macro_steps, step_offset=cfg.coarse_steps
-            )
-        return u_16
-
     def backbone_state_dict(self) -> Dict[str, torch.Tensor]:
-        """Return ONLY the transferable PDE field weights (1:1 between Net & Detector)."""
+        """Return ONLY transferable 4-scale RG-PDE weights (1:1 between Net & Detector)."""
         return {k: v for k, v in self.state_dict().items() if k.startswith(self.FIELD_PREFIXES)}
 
     def backbone_parameter_count(self) -> int:
         return sum(p.numel() for n, p in self.named_parameters() if n.startswith(self.FIELD_PREFIXES))
 
+    def total_parameter_count(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
 
 class PDERegenerationHead(nn.Module):
-    """Training-only Planarian PDE Regeneration head (0 extra inference params/FLOPs)."""
+    """Training-only Planarian PDE Regeneration head on Omega_16 (0 inference params/FLOPs)."""
 
-    def __init__(self, channels: int, mask_ratio: float = 0.40, subsample_ratio: float = 0.50) -> None:
+    def __init__(self, channels: int, mask_ratio: float = 0.40, subsample_ratio: float = 0.25) -> None:
         super().__init__()
         self.channels = channels
         self.mask_ratio = float(mask_ratio)
@@ -192,20 +177,24 @@ class PDERegenerationHead(nn.Module):
         target: Optional[_MorphoPDEFieldBase] = None,
     ) -> torch.Tensor:
         b = images.shape[0]
-        imgs = images[: max(1, int(round(b * self.subsample_ratio)))] if (self.subsample_ratio < 1.0 and b >= 2) else images
+        imgs = (
+            images[: max(1, int(round(b * self.subsample_ratio)))]
+            if (self.subsample_ratio < 1.0 and b >= 2)
+            else images
+        )
         tgt = target if target is not None else student
 
         with torch.no_grad():
-            t0, _ = tgt.stem(imgs)
-            t_field = tgt.solve_coarse_only(t0)
+            t0_16 = tgt.extract_omega16_input(imgs)
+            t_field = tgt.solve_omega16(t0_16)
             bs, c, hc, wc = t_field.shape
             t_norm = F.layer_norm(t_field.float().permute(0, 2, 3, 1), (c,)).permute(0, 3, 1, 2)
 
-        s0, _ = student.stem(imgs)
+        s0_16 = student.extract_omega16_input(imgs)
         mask = self._sample_mask(bs, hc, wc, imgs.device)
-        mask_d = mask.to(dtype=s0.dtype)
-        s0_masked = s0 * (1.0 - mask_d) + self.mask_token.to(dtype=s0.dtype) * mask_d
-        s_regen = student.solve_coarse_only(s0_masked)
+        mask_d = mask.to(dtype=s0_16.dtype)
+        s0_masked = s0_16 * (1.0 - mask_d) + self.mask_token.to(dtype=s0_16.dtype) * mask_d
+        s_regen = student.solve_omega16(s0_masked)
         s_pred = self.predictor(s_regen).float()
 
         cos_err = 1.0 - (F.normalize(s_pred, dim=1) * F.normalize(t_norm, dim=1)).sum(dim=1, keepdim=True)
@@ -214,81 +203,76 @@ class PDERegenerationHead(nn.Module):
 
 
 class MorphoPDENet(_MorphoPDEFieldBase):
-    """ImageNet-1K Classifier built on the unified MorphoPDE Field."""
+    """ImageNet-1K Classifier built on the 4-scale RG-MorphoPDE backbone with bloat-free direct head."""
 
     def __init__(
         self,
         config: Optional[MorphoPDEConfig] = None,
         num_classes: int = 1000,
-        neck_dim: int = 768,
-        drop_rate: float = 0.15,
+        drop_rate: float = 0.05,
+        neck_dim: int = 0,  # Ignored by default (direct head saves ~770K params for the PDE brain!)
     ) -> None:
-        cfg = config if config is not None else MorphoPDEConfig.preset("micro")
+        cfg = config if config is not None else MorphoPDEConfig.preset("pico")
         super().__init__(cfg)
         self.num_classes = num_classes
-        self.head_neck = nn.Sequential(
-            nn.Linear(cfg.channels * 3, neck_dim, bias=False),
-            nn.BatchNorm1d(neck_dim),
-            nn.SiLU(inplace=True),
-        )
+        out_c = cfg.out_channels
+        self.head_norm = nn.LayerNorm(out_c)
         self.head_drop = nn.Dropout(p=drop_rate)
-        self.head_fc = nn.Linear(neck_dim, num_classes)
-        self._cached_det_head_params: Optional[int] = None
-
-    def estimated_detector_params(self) -> int:
-        """Exact parameter footprint when this backbone is paired with COCO ``MorphoPDEDetector``."""
-        if self._cached_det_head_params is None:
-            tmp_agents = CompetitiveHunterAgents(
-                channels=self.config.channels,
-                num_classes=80,
-                num_agents=self.config.num_agents,
-                agent_steps=self.config.agent_steps,
-                forage_points=self.config.forage_points,
-                lateral_inhibition=True,
-                num_heads=self.config.num_heads,
-            )
-            self._cached_det_head_params = sum(p.numel() for p in tmp_agents.parameters())
-        return self.backbone_parameter_count() + self._cached_det_head_params
+        self.head_fc = nn.Linear(out_c, num_classes)
 
     def forward(
         self,
         images: torch.Tensor,
         collect_telemetry: bool = False,
-        extra_fine_steps: int = 0,
+        extra_steps: int = 0,
     ) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, Any]]:
         solved = self.solve_field(
-            images, collect_telemetry=collect_telemetry, extra_fine_steps=extra_fine_steps
+            images, collect_telemetry=collect_telemetry, extra_steps=extra_steps
         )
-        # Multi-scale spatial integrals + Vitality-Weighted Foveated Integral (0 extra backbone params!)
-        # Directly supervises amr.vitality_head to lock onto foreground objects even during ImageNet pretraining.
-        macro_int = solved["macro_field"].mean(dim=(-2, -1))
-        coarse_int = solved["coarse_field"].mean(dim=(-2, -1))
-        fov = solved["foveated_field"]
-        vit_16 = torch.sigmoid(solved["amr_out"].vitality_logits.float())
-        vit_8 = F.interpolate(vit_16, size=fov.shape[-2:], mode="bilinear", align_corners=False)
-        w_vit = (vit_8 + 0.05).to(dtype=fov.dtype)
-        fovea_int = (fov * w_vit).sum(dim=(-2, -1)) / w_vit.sum(dim=(-2, -1)).clamp(min=1e-4)
-
-        feat = self.head_neck(torch.cat([macro_int, coarse_int, fovea_int], dim=1))
+        # Global spatial integral of final Omega_32 manifold -> direct classifier
+        feat = self.head_norm(solved["u32"].mean(dim=(-2, -1)))
         logits = self.head_fc(self.head_drop(feat))
         if collect_telemetry:
             return logits, solved["telemetry"]
         return logits
 
+    def parameter_breakdown(self) -> Dict[str, int]:
+        def _cnt(m: nn.Module) -> int:
+            return sum(p.numel() for p in m.parameters())
+
+        d = {
+            "stem_omega4": _cnt(self.stem),
+            "rg_coarse_grain": _cnt(self.rg_down),
+            "stage0_omega4_pde": _cnt(self.stages[0]),
+            "stage1_omega8_pde": _cnt(self.stages[1]),
+            "stage2_omega16_pde": _cnt(self.stages[2]),
+            "stage3_omega32_pde": _cnt(self.stages[3]),
+            "classifier_head": _cnt(self.head_norm) + _cnt(self.head_fc),
+        }
+        d["backbone"] = self.backbone_parameter_count()
+        d["total"] = self.total_parameter_count()
+        return d
+
 
 class MorphoPDEDetector(_MorphoPDEFieldBase):
-    """NMS-Free COCO Object Detector pairing the MorphoPDE Field with Interacting Particle Probes."""
+    """NMS-Free COCO Object Detector pairing the 4-scale RG-MorphoPDE backbone with Particle Probes."""
 
     def __init__(
         self,
         config: Optional[MorphoPDEConfig] = None,
         num_classes: int = 80,
     ) -> None:
-        cfg = config if config is not None else MorphoPDEConfig.preset("micro")
+        cfg = config if config is not None else MorphoPDEConfig.preset("pico")
         super().__init__(cfg)
         self.num_classes = num_classes
+        det_c = cfg.channels  # Omega_16 width (e.g., 128 for pico)
+        self.fovea_neck = MultiscaleFoveaNeck(
+            stage_channels=cfg.stage_channels,
+            out_channels=det_c,
+            keep_ratio=cfg.keep_ratio,
+        )
         self.agents = CompetitiveHunterAgents(
-            channels=cfg.channels,
+            channels=det_c,
             num_classes=num_classes,
             num_agents=cfg.num_agents,
             agent_steps=cfg.agent_steps,
@@ -296,9 +280,6 @@ class MorphoPDEDetector(_MorphoPDEFieldBase):
             lateral_inhibition=True,
             num_heads=cfg.num_heads,
         )
-
-    def estimated_detector_params(self) -> int:
-        return sum(p.numel() for p in self.parameters())
 
     def backbone_and_head_parameters(self) -> Tuple[List[nn.Parameter], List[nn.Parameter]]:
         bb, head = [], []
@@ -316,9 +297,14 @@ class MorphoPDEDetector(_MorphoPDEFieldBase):
         checkpoint_path: str | Path,
         map_location: str | torch.device = "cpu",
     ) -> Tuple[List[str], List[str]]:
-        """Load 1:1 pretrained MorphoPDENet backbone weights (including evolved per-step ranks!)."""
+        """Load 1:1 pretrained MorphoPDENet 4-scale backbone (including self-evolved ranks & depth!)."""
         ckpt = torch.load(checkpoint_path, map_location=map_location, weights_only=False)
-        src_sd = ckpt.get("backbone_state_dict") or ckpt.get("ema_state_dict") or ckpt.get("model_state_dict") or ckpt
+        src_sd = (
+            ckpt.get("backbone_state_dict")
+            or ckpt.get("ema_state_dict")
+            or ckpt.get("model_state_dict")
+            or ckpt
+        )
         dst_sd = self.state_dict()
         loaded, skipped, to_load = [], [], {}
         for k, v in src_sd.items():
@@ -339,21 +325,21 @@ class MorphoPDEDetector(_MorphoPDEFieldBase):
         targets: Optional[List[Dict[str, torch.Tensor]]] = None,
         use_cdn: bool = True,
         num_dn_groups: int = 3,
-        extra_fine_steps: int = 0,
+        extra_steps: int = 0,
         collect_telemetry: bool = False,
     ) -> Dict[str, Any]:
         solved = self.solve_field(
             images,
             return_trajectory=return_trajectory,
             collect_telemetry=collect_telemetry,
-            extra_fine_steps=extra_fine_steps,
+            extra_steps=extra_steps,
         )
-        amr_out: AMROutput = solved["amr_out"]
-        foveated = solved["foveated_field"]
+        neck_out: FoveaNeckOutput = self.fovea_neck(solved["u8"], solved["u16"], solved["u32"])
+        foveated = neck_out.foveated_field
 
         pred_logits, pred_boxes, pred_dist_logits, aux_outputs, dn_outputs = self.agents(
             foveated_canvas=foveated,
-            vitality_logits=amr_out.vitality_logits,
+            vitality_logits=neck_out.vitality_logits,
             targets=targets,
             use_cdn=use_cdn,
             num_dn_groups=num_dn_groups,
@@ -363,16 +349,16 @@ class MorphoPDEDetector(_MorphoPDEFieldBase):
             "pred_logits": pred_logits,
             "pred_boxes": pred_boxes,
             "pred_dist_logits": pred_dist_logits,
-            "vitality_logits": amr_out.vitality_logits,
+            "vitality_logits": neck_out.vitality_logits,
             "equilibrium_residual": solved["equilibrium_residual"],
-            "top_indices": amr_out.top_indices,
-            "top_scores": amr_out.top_scores,
-            "tile_grid_hw": amr_out.tile_grid_hw,
+            "top_indices": neck_out.top_indices,
+            "top_scores": neck_out.top_scores,
+            "tile_grid_hw": neck_out.tile_grid_hw,
             "aux_outputs": aux_outputs,
             "dn_outputs": dn_outputs,
         }
         if return_trajectory:
-            outputs["coarse_features"] = solved["coarse_field"]
+            outputs["coarse_features"] = solved["u16"]
             outputs["foveated_features"] = foveated
             outputs["trajectory"] = solved["trajectory"]
         if collect_telemetry:
@@ -402,14 +388,13 @@ class MorphoPDEDetector(_MorphoPDEFieldBase):
         return results
 
     def parameter_breakdown(self) -> Dict[str, int]:
-        def _cnt(m: Optional[nn.Module]) -> int:
-            return 0 if m is None else sum(p.numel() for p in m.parameters())
+        def _cnt(m: nn.Module) -> int:
+            return sum(p.numel() for p in m.parameters())
 
         d = {
-            "stem_initial_condition": _cnt(self.stem),
-            "shared_damped_wave_pde": _cnt(self.pde),
-            "multigrid_bridge": _cnt(self.multigrid),
-            "adaptive_mesh_refinement": _cnt(self.amr),
+            "stem_and_rg_bridges": _cnt(self.stem) + _cnt(self.rg_down),
+            "rg_4scale_pde": _cnt(self.stages),
+            "multiscale_fovea_neck": _cnt(self.fovea_neck),
             "particle_probe_agents": _cnt(self.agents),
         }
         d["total"] = sum(d.values())
