@@ -186,7 +186,8 @@ def test_planarian_regeneration_and_bf16_amp_safety():
 
     assert torch.isfinite(total) and loss_reg.item() > 0.0
     total.backward()
-    assert clf.stem.net[0].weight.grad is not None
+    assert clf.stem.net[0].conv3x3.weight.grad is not None
+    assert clf.stem.net[0].conv1x1.weight.grad is not None
     assert clf.stages[2].diffusion.dw_conv.weight.grad is not None
     assert clf.stages[2].reaction.w_in.weight.grad is not None
     assert regen.mask_token.grad is not None
@@ -464,3 +465,105 @@ def test_gpu_deit3_augmenter_and_uint8_progressive_res(tmp_path: Path):
     assert out_train.shape == (16, 3, 32, 32) and out_train.dtype == torch.float32
     assert torch.isfinite(out_train).all()
     assert not torch.allclose(out_train, out_eval)
+
+
+def _randomize_bn_stats(module: torch.nn.Module) -> None:
+    """Populate realistic non-trivial BN running stats & affine params to stress-test folding."""
+    with torch.no_grad():
+        for m in module.modules():
+            if isinstance(m, torch.nn.BatchNorm2d):
+                m.running_mean.uniform_(-0.7, 0.7)
+                m.running_var.uniform_(0.2, 2.5)
+                m.weight.uniform_(0.4, 1.8)
+                m.bias.uniform_(-0.5, 0.5)
+
+
+def test_center_surround_reparameterization_exact_equivalence():
+    """Verify exact numerical equivalence (< 1e-5) before vs. after reparameterize()."""
+    from morphodet.pde import CenterSurroundConv, RetinaStem, RGCoarseGrain
+
+    torch.manual_seed(42)
+
+    # 1. Exhaustive CenterSurroundConv configs (dense/dw/grouped, stride 1/2, odd/even HxW)
+    configs = [
+        (3, 32, 2, 1, (2, 3, 64, 64)),
+        (32, 32, 1, 1, (2, 32, 32, 32)),
+        (32, 32, 2, 32, (2, 32, 33, 33)),
+        (32, 32, 1, 32, (2, 32, 17, 19)),
+        (16, 16, 1, 4, (2, 16, 24, 24)),
+    ]
+    for c_in, c_out, stride, groups, shape in configs:
+        layer = CenterSurroundConv(c_in, c_out, stride=stride, groups=groups)
+        _randomize_bn_stats(layer)
+        layer.eval()
+        x = torch.randn(*shape)
+        with torch.no_grad():
+            y_before = layer(x)
+            p_before = sum(p.numel() for p in layer.parameters())
+            layer.reparameterize()
+            y_after = layer(x)
+            p_after = sum(p.numel() for p in layer.parameters())
+        max_diff = float((y_before - y_after).abs().max().item())
+        assert max_diff < 1e-5, f"Reparam mismatch ({c_in}->{c_out}, s={stride}, g={groups}): {max_diff}"
+        assert p_after < p_before
+        assert layer.fused_conv is not None and layer.conv3x3 is None and layer.conv1x1 is None
+
+    # 1b. FP64 check proves algebraic exactness (< 1e-12) without FP32 rounding noise
+    layer64 = CenterSurroundConv(16, 16, stride=1, groups=1).double()
+    _randomize_bn_stats(layer64)
+    layer64.eval()
+    x64 = torch.randn(2, 16, 16, 16, dtype=torch.float64)
+    with torch.no_grad():
+        y64_before = layer64(x64)
+        layer64.reparameterize()
+        y64_after = layer64(x64)
+    assert float((y64_before - y64_after).abs().max().item()) < 1e-12
+
+    # 2. Full RetinaStem + RGCoarseGrain
+    stem = RetinaStem(in_channels=3, out_channels=32)
+    _randomize_bn_stats(stem)
+    stem.eval()
+    img = torch.randn(2, 3, 128, 128)
+    with torch.no_grad():
+        s_before = stem(img)
+        stem.reparameterize()
+        s_after = stem(img)
+    assert float((s_before - s_after).abs().max().item()) < 1e-5
+
+    rg = RGCoarseGrain(in_channels=32, out_channels=64)
+    _randomize_bn_stats(rg)
+    rg.eval()
+    with torch.no_grad():
+        r_before = rg(s_after)
+        rg.reparameterize()
+        r_after = rg(s_after)
+    assert float((r_before - r_after).abs().max().item()) < 1e-5
+
+    # 3. Full MorphoPDENet & MorphoPDEDetector end-to-end equivalence + idempotency
+    cfg = MorphoPDEConfig.preset("pico")
+    net = MorphoPDENet(config=cfg, num_classes=1000)
+    _randomize_bn_stats(net)
+    net.eval()
+    x_net = torch.randn(2, 3, 224, 224)
+    with torch.no_grad():
+        logits_before = net(x_net)
+        net_params_before = net.total_parameter_count()
+        net.reparameterize()
+        net.reparameterize()  # Idempotent second call
+        logits_after = net(x_net)
+        net_params_after = net.total_parameter_count()
+    assert float((logits_before - logits_after).abs().max().item()) < 1e-5
+    assert net_params_after < net_params_before
+    assert net_params_before <= cfg.max_total_params
+
+    det = MorphoPDEDetector(config=cfg, num_classes=80)
+    _randomize_bn_stats(det)
+    det.eval()
+    x_det = torch.randn(1, 3, 256, 256)
+    with torch.no_grad():
+        out_before = det(x_det, use_cdn=False)
+        det.reparameterize()
+        out_after = det(x_det, use_cdn=False)
+    for k in ("pred_logits", "pred_boxes", "vitality_logits"):
+        diff = float((out_before[k] - out_after[k]).abs().max().item())
+        assert diff < 1e-4, f"Detector reparam mismatch on {k}: {diff}"

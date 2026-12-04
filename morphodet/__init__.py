@@ -1,6 +1,7 @@
 """MorphoDet / RG-MorphoPDE: First-Principles ALife x Physics x Math Vision & Object Detection."""
 
 from morphodet.pde import (
+    CenterSurroundConv,
     DampedWaveMorphoPDE,
     FoveaNeckOutput,
     MorphoPDEConfig,
@@ -11,6 +12,7 @@ from morphodet.pde import (
     PatchStem,
     PDERegenerationHead,
     PlasticityEvent,
+    RetinaStem,
     RGCoarseGrain,
 )
 
@@ -18,6 +20,8 @@ __version__ = "2.1.0"
 
 __all__ = [
     "MorphoPDEConfig",
+    "CenterSurroundConv",
+    "RetinaStem",
     "PatchStem",
     "RGCoarseGrain",
     "DampedWaveMorphoPDE",

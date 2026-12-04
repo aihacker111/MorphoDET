@@ -1,7 +1,7 @@
-"""Shared perception stem and NMS-free particle probe head for MorphoPDE."""
+"""NMS-free particle probe head and re-exported RetinaStem for MorphoPDE."""
 
 from morphodet.models.agents import CompetitiveHunterAgents
-from morphodet.models.retina_stem import RetinaStem
+from morphodet.pde.operator import RetinaStem
 
 __all__ = [
     "RetinaStem",

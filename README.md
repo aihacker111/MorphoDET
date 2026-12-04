@@ -40,11 +40,10 @@ Integrated with a **2nd-order Symplectic Momentum Integrator** ($v_{t} = \beta_t
 morphodet/
 ├── pde/
 │   ├── config.py          # MorphoPDEConfig + micro / pico / nano presets
-│   ├── operator.py        # PeronaMalikDiffusion, MassActionReaction, DampedWaveMorphoPDE, Multigrid, AMR
+│   ├── operator.py        # CenterSurroundConv, RetinaStem, RGCoarseGrain, DampedWaveMorphoPDE, MultiscaleFoveaNeck
 │   ├── plasticity.py      # OntogeneticPlasticityController (online self-evolution + AdamW/EMA surgery)
 │   └── organism.py        # MorphoPDENet, MorphoPDEDetector, PDERegenerationHead
 ├── models/
-│   ├── retina_stem.py     # Dual-resolution initial condition stem (Omega_16 + Omega_8 boundary cache)
 │   └── agents.py          # NMS-free Interacting Particle Probes (Foraging + Lateral Inhibition + CDN)
 ├── losses/
 │   ├── box_ops.py         # O(N) elementwise IoU/GIoU & box transforms

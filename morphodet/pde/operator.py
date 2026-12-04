@@ -368,40 +368,216 @@ class DampedWaveMorphoPDE(nn.Module):
         return u, last_eq, step_residuals, traj
 
 
-class PatchStem(nn.Module):
-    """Stride-4 Photoreceptor Stem mapping RGB ``Omega_1 -> Omega_4`` with rich early edges."""
+class CenterSurroundConv(nn.Module):
+    """Biologically-inspired On-Center / Off-Surround re-parameterizable 3x3 convolution.
+
+    Training graph (multi-scale receptive field):
+        ``y = BN(Conv3x3(x)) + BN(Conv1x1(x)) [+ BN(x) if stride==1 and C_in==C_out]``
+      - ``Conv3x3``: spatial surround & edge-gradient pathway
+      - ``Conv1x1``: foveal photoreceptor center pathway (aligned at (2i, 2j) for stride 2!)
+      - ``BN(x)``  : tonic baseline identity pathway (when shape is preserved)
+
+    Deployment graph (via :meth:`reparameterize`):
+        Algebraically folded into ONE single ``Conv2d(3x3, bias=True)`` with exact
+        mathematical equivalence (< 1e-5 max abs diff in FP32) and 0 extra inference FLOPs.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        stride: int = 1,
+        groups: int = 1,
+    ) -> None:
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.out_channels = int(out_channels)
+        self.stride = int(stride)
+        self.groups = int(groups)
+        self.use_identity = (self.in_channels == self.out_channels) and (self.stride == 1)
+        self.reparameterized = False
+
+        self.conv3x3: Optional[nn.Conv2d] = nn.Conv2d(
+            self.in_channels,
+            self.out_channels,
+            kernel_size=3,
+            stride=self.stride,
+            padding=1,
+            groups=self.groups,
+            bias=False,
+        )
+        self.bn3x3: Optional[nn.BatchNorm2d] = nn.BatchNorm2d(self.out_channels)
+
+        self.conv1x1: Optional[nn.Conv2d] = nn.Conv2d(
+            self.in_channels,
+            self.out_channels,
+            kernel_size=1,
+            stride=self.stride,
+            padding=0,
+            groups=self.groups,
+            bias=False,
+        )
+        self.bn1x1: Optional[nn.BatchNorm2d] = nn.BatchNorm2d(self.out_channels)
+
+        self.bn_id: Optional[nn.BatchNorm2d] = (
+            nn.BatchNorm2d(self.in_channels) if self.use_identity else None
+        )
+        self.fused_conv: Optional[nn.Conv2d] = None
+
+    @staticmethod
+    def _fuse_conv_bn(
+        kernel: torch.Tensor, bn: nn.BatchNorm2d
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Exact affine folding of BatchNorm into a convolution kernel (in FP64 for precision)."""
+        w = kernel.detach().double()
+        mean = bn.running_mean.detach().double()
+        var = bn.running_var.detach().double()
+        gamma = bn.weight.detach().double()
+        beta = bn.bias.detach().double()
+        scale = gamma / torch.sqrt(var + float(bn.eps))
+        fused_w = w * scale.reshape(-1, 1, 1, 1)
+        fused_b = beta - mean * scale
+        return fused_w, fused_b
+
+    def get_equivalent_kernel_bias(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute the exact equivalent single 3x3 kernel and bias."""
+        if self.reparameterized and self.fused_conv is not None:
+            return self.fused_conv.weight.detach(), self.fused_conv.bias.detach()
+        assert self.conv3x3 is not None and self.bn3x3 is not None
+        assert self.conv1x1 is not None and self.bn1x1 is not None
+
+        w3, b3 = self._fuse_conv_bn(self.conv3x3.weight, self.bn3x3)
+        w1, b1 = self._fuse_conv_bn(self.conv1x1.weight, self.bn1x1)
+        w_total = w3 + F.pad(w1, [1, 1, 1, 1])
+        b_total = b3 + b1
+
+        if self.bn_id is not None:
+            in_dim = self.in_channels // self.groups
+            id_k = torch.zeros(
+                (self.out_channels, in_dim, 3, 3),
+                device=w3.device,
+                dtype=torch.float64,
+            )
+            for c in range(self.out_channels):
+                id_k[c, c % in_dim, 1, 1] = 1.0
+            wid, bid = self._fuse_conv_bn(id_k, self.bn_id)
+            w_total = w_total + wid
+            b_total = b_total + bid
+
+        target_dtype = self.conv3x3.weight.dtype
+        return w_total.to(dtype=target_dtype), b_total.to(dtype=target_dtype)
+
+    @torch.no_grad()
+    def reparameterize(self) -> "CenterSurroundConv":
+        """Collapse parallel Center + Surround + Identity branches into a single 3x3 Conv2d."""
+        if self.reparameterized:
+            return self
+        assert self.conv3x3 is not None
+        w, b = self.get_equivalent_kernel_bias()
+        fused = nn.Conv2d(
+            self.in_channels,
+            self.out_channels,
+            kernel_size=3,
+            stride=self.stride,
+            padding=1,
+            groups=self.groups,
+            bias=True,
+        ).to(device=w.device, dtype=w.dtype)
+        fused.weight.copy_(w)
+        fused.bias.copy_(b)
+
+        self.fused_conv = fused
+        self.conv3x3 = None
+        self.bn3x3 = None
+        self.conv1x1 = None
+        self.bn1x1 = None
+        self.bn_id = None
+        self.reparameterized = True
+        return self
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.reparameterized and self.fused_conv is not None:
+            return self.fused_conv(x)
+        assert self.conv3x3 is not None and self.bn3x3 is not None
+        assert self.conv1x1 is not None and self.bn1x1 is not None
+        out = self.bn3x3(self.conv3x3(x)) + self.bn1x1(self.conv1x1(x))
+        if self.bn_id is not None:
+            out = out + self.bn_id(x)
+        return out
+
+
+class RetinaStem(nn.Module):
+    """Re-parameterizable Center-Surround Photoreceptor Stem mapping RGB ``Omega_1 -> Omega_4``.
+
+    Three Center-Surround stages (``stride 2 -> stride 2 -> stride 1``) capture rich early
+    chromatic/edge structure at ``H/2`` and ``H/4`` during training, then fold cleanly into
+    3 plain ``3x3`` convolutions with 0 overhead at inference via :meth:`reparameterize`.
+    """
 
     def __init__(self, in_channels: int = 3, out_channels: int = 32) -> None:
         super().__init__()
-        mid = max(16, out_channels // 2)
+        self.in_channels = int(in_channels)
+        self.out_channels = int(out_channels)
         self.net = nn.Sequential(
-            nn.Conv2d(in_channels, mid, kernel_size=3, stride=2, padding=1, bias=False),
-            nn.BatchNorm2d(mid),
+            # Stage S1 (H/2): full out_channels chromatic & edge photoreceptor bank
+            CenterSurroundConv(self.in_channels, self.out_channels, stride=2),
             nn.SiLU(inplace=True),
-            nn.Conv2d(mid, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
-            nn.BatchNorm2d(out_channels),
+            # Stage S2 (H/4): Center-Surround spatial integration
+            CenterSurroundConv(self.out_channels, self.out_channels, stride=2),
+            nn.SiLU(inplace=True),
+            # Stage S3 (H/4): On/Off Center-Surround + Identity contrast refinement
+            CenterSurroundConv(self.out_channels, self.out_channels, stride=1),
             nn.SiLU(inplace=True),
         )
+
+    def reparameterize(self) -> "RetinaStem":
+        for m in self.modules():
+            if isinstance(m, CenterSurroundConv):
+                m.reparameterize()
+        return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
 
+# Backwards-compatible alias
+PatchStem = RetinaStem
+
+
 class RGCoarseGrain(nn.Module):
-    """Renormalization-Group Coarse-Graining transition ``Omega_s -> Omega_{s+1}`` (stride 2)."""
+    """Renormalization-Group Coarse-Graining transition ``Omega_s -> Omega_{s+1}`` (stride 2).
+
+    Uses a re-parameterizable depthwise ``CenterSurroundConv`` (3x3 + 1x1 -> single DWConv3x3)
+    followed by a linear-bottleneck pointwise projection into the next RG channel width.
+    """
 
     def __init__(self, in_channels: int, out_channels: int) -> None:
         super().__init__()
-        self.dw = nn.Conv2d(
-            in_channels, in_channels, kernel_size=3, stride=2, padding=1, groups=in_channels, bias=False
-        )
-        self.dw_bn = nn.BatchNorm2d(in_channels)
+        self.dw = CenterSurroundConv(in_channels, in_channels, stride=2, groups=in_channels)
         self.pw = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
         self.pw_bn = nn.BatchNorm2d(out_channels)
         self.act = nn.SiLU(inplace=True)
 
+    def reparameterize(self) -> "RGCoarseGrain":
+        self.dw.reparameterize()
+        if isinstance(self.pw_bn, nn.BatchNorm2d):
+            w, b = CenterSurroundConv._fuse_conv_bn(self.pw.weight, self.pw_bn)
+            dtype = self.pw.weight.dtype
+            fused_pw = nn.Conv2d(
+                self.pw.in_channels,
+                self.pw.out_channels,
+                kernel_size=1,
+                bias=True,
+            ).to(device=w.device, dtype=dtype)
+            with torch.no_grad():
+                fused_pw.weight.copy_(w.to(dtype=dtype))
+                fused_pw.bias.copy_(b.to(dtype=dtype))
+            self.pw = fused_pw
+            self.pw_bn = nn.Identity()
+        return self
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.dw_bn(self.dw(x))
+        x = self.dw(x)
         return self.act(self.pw_bn(self.pw(x)))
 
 

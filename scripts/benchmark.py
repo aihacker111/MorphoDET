@@ -68,6 +68,9 @@ def main() -> None:
 
     for name, cfg in targets:
         model = MorphoPDEDetector(config=cfg, num_classes=args.num_classes)
+        model.eval()
+        train_params = model.total_parameter_count()
+        model.reparameterize()
         prof = profile_model(
             model,
             img_size=args.img_size,
@@ -82,7 +85,7 @@ def main() -> None:
         )
         b = prof.breakdown
         print(
-            f"   └─ Breakdown: Stem+RG={b['stem_and_rg_bridges']:,d} | "
+            f"   └─ Breakdown (deployed from {train_params:,d} train): Stem+RG={b['stem_and_rg_bridges']:,d} | "
             f"4ScalePDE={b['rg_4scale_pde']:,d} | "
             f"FoveaNeck={b['multiscale_fovea_neck']:,d} | "
             f"Agents={b['particle_probe_agents']:,d}"

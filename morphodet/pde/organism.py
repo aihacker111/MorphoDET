@@ -1,7 +1,7 @@
 """Unified RG-MorphoPDE Organisms: ``MorphoPDENet`` (ImageNet-1K) & ``MorphoPDEDetector`` (COCO2017).
 
 Both organisms share **100% identical** 4-scale Renormalization-Group PDE backbone keys:
-    - ``stem``    : PatchStem (Omega_1 -> Omega_4, stride 4)
+    - ``stem``    : RetinaStem (Center-Surround Re-param Photoreceptor Stem, Omega_1 -> Omega_4)
     - ``rg_down`` : 3 RGCoarseGrain transitions (Omega_4 -> Omega_8 -> Omega_16 -> Omega_32)
     - ``stages``  : 4 DampedWaveMorphoPDE operators (Strang Splitting + CFL Symplectic + Dynamic W_t(u_bar))
 
@@ -21,10 +21,11 @@ import torch.nn.functional as F
 from morphodet.models.agents import CompetitiveHunterAgents
 from morphodet.pde.config import MorphoPDEConfig
 from morphodet.pde.operator import (
+    CenterSurroundConv,
     DampedWaveMorphoPDE,
     FoveaNeckOutput,
     MultiscaleFoveaNeck,
-    PatchStem,
+    RetinaStem,
     RGCoarseGrain,
 )
 
@@ -40,7 +41,7 @@ class _MorphoPDEFieldBase(nn.Module):
         ch = config.stage_channels
         ranks = config.resolved_stage_step_ranks()
 
-        self.stem = PatchStem(in_channels=3, out_channels=ch[0])
+        self.stem = RetinaStem(in_channels=3, out_channels=ch[0])
         self.rg_down = nn.ModuleList(
             [RGCoarseGrain(ch[i], ch[i + 1]) for i in range(3)]
         )
@@ -140,6 +141,20 @@ class _MorphoPDEFieldBase(nn.Module):
 
     def total_parameter_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
+
+    def reparameterize(self) -> "_MorphoPDEFieldBase":
+        """Structurally re-parameterize RetinaStem & RGCoarseGrain into single deploy Convs.
+
+        Safe to call on an ``eval()`` model before inference, benchmarking, or ONNX export;
+        algebraically identical to the multi-branch training graph (idempotent).
+        """
+        self.stem.reparameterize()
+        for down in self.rg_down:
+            down.reparameterize()
+        for m in self.modules():
+            if isinstance(m, CenterSurroundConv):
+                m.reparameterize()
+        return self
 
 
 class PDERegenerationHead(nn.Module):

@@ -2,12 +2,14 @@
 
 from morphodet.pde.config import MorphoPDEConfig
 from morphodet.pde.operator import (
+    CenterSurroundConv,
     DampedWaveMorphoPDE,
     FoveaNeckOutput,
     MassActionReaction,
     MultiscaleFoveaNeck,
     PatchStem,
     PeronaMalikDiffusion,
+    RetinaStem,
     RGCoarseGrain,
     StepEpigeneticLoRA,
 )
@@ -16,6 +18,8 @@ from morphodet.pde.plasticity import OntogeneticPlasticityController, Plasticity
 
 __all__ = [
     "MorphoPDEConfig",
+    "CenterSurroundConv",
+    "RetinaStem",
     "PatchStem",
     "RGCoarseGrain",
     "StepEpigeneticLoRA",

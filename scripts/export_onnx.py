@@ -55,6 +55,7 @@ def main() -> None:
         sd = ckpt.get("ema_state_dict") or ckpt.get("model_state_dict") or ckpt
         model.load_state_dict(sd, strict=True)
     model.eval()
+    model.reparameterize()
 
     wrapper = MorphoPDEExportWrapper(model)
     dummy = torch.randn(1, 3, args.img_size, args.img_size)
