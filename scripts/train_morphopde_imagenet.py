@@ -108,7 +108,7 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--weight-decay", type=float, default=0.015, help="Tuned for sub-1M backbones (avoid crushing tiny weights)")
-    parser.add_argument("--warmup-epochs", type=int, default=5)
+    parser.add_argument("--warmup-epochs", type=int, default=2)
     parser.add_argument("--cooldown-epochs", type=int, default=15, help="Final epochs with clean aug cool-down (+1% Top-1)")
     parser.add_argument("--mixup", type=float, default=0.4)
     parser.add_argument("--cutmix", type=float, default=1.0)
@@ -319,7 +319,7 @@ def main() -> None:
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
     ema = (
-        ModelEMA(model, decay=args.ema_decay, tau=max(50.0, opt_steps_per_epoch * 3.0))
+        ModelEMA(model, decay=args.ema_decay, tau=max(50.0, opt_steps_per_epoch * 1.0))
         if not args.no_ema
         else None
     )

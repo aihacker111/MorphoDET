@@ -252,6 +252,8 @@ class MorphoPDENet(_MorphoPDEFieldBase):
         self.head_norm = nn.LayerNorm(out_c)
         self.head_drop = nn.Dropout(p=drop_rate)
         self.head_fc = nn.Linear(out_c, num_classes)
+        nn.init.trunc_normal_(self.head_fc.weight, std=0.02)
+        nn.init.zeros_(self.head_fc.bias)
 
     def forward(
         self,

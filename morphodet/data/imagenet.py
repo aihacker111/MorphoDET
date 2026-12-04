@@ -586,11 +586,15 @@ def offline_topk_kl_loss(
     topk_values: torch.Tensor,
     temperature: float = 2.0,
 ) -> torch.Tensor:
-    """TinyViT-style sparse Top-K teacher logit KL distillation (FP32 AMP-safe, 0 GPU teacher cost)."""
+    """TinyViT-style sparse Top-K teacher logit KL distillation (FP32 AMP-safe, 0 GPU teacher cost).
+
+    Computes ``log_softmax`` over ALL classes BEFORE gathering Top-K so every non-Top-K wrong class
+    receives exact Hinton KD negative-suppression gradients (``+T * p_s(j)``).
+    """
     t = max(temperature, 1e-3)
-    s_gathered = torch.gather(student_logits.float(), dim=1, index=topk_indices)  # [B, K]
-    log_p_s = F.log_softmax(s_gathered / t, dim=-1)
-    p_t = F.softmax(topk_values.float() / t, dim=-1)
+    log_p_s_full = F.log_softmax(student_logits.float() / t, dim=-1)  # [B, C]
+    log_p_s = torch.gather(log_p_s_full, dim=1, index=topk_indices)   # [B, K]
+    p_t = F.softmax(topk_values.float() / t, dim=-1)                  # [B, K]
     return F.kl_div(log_p_s, p_t, reduction="batchmean") * (t * t)
 
 

@@ -581,3 +581,34 @@ def test_center_surround_reparameterization_exact_equivalence():
     for k in ("pred_logits", "pred_boxes", "vitality_logits"):
         diff = float((out_before[k] - out_after[k]).abs().max().item())
         assert diff < 1e-4, f"Detector reparam mismatch on {k}: {diff}"
+
+
+def test_full_vocab_topk_kd_and_step1_nonzero_gradients():
+    """Verify full-vocab KD suppresses non-Top-K wrong classes & Step-1 PDE gradients are non-zero."""
+    from morphodet.data.imagenet import offline_topk_kl_loss
+
+    torch.manual_seed(123)
+    # 1. Full-vocab Top-K KD must actively push down all non-Top-K wrong classes!
+    student_logits = torch.zeros(4, 1000, requires_grad=True)
+    topk_idx = torch.arange(100).unsqueeze(0).expand(4, -1)
+    topk_val = torch.linspace(8.0, 0.0, 100).unsqueeze(0).expand(4, -1)
+    loss_kd = offline_topk_kl_loss(student_logits, topk_idx, topk_val, temperature=1.5)
+    assert loss_kd.item() > 0.0
+    loss_kd.backward()
+    non_topk_grad = student_logits.grad[:, 100:]
+    # Every single one of the 900 non-Top-K wrong classes must receive strictly positive push-down grad
+    assert (non_topk_grad > 0.0).all(), "Non-Top-K classes must receive negative-suppression KD gradient!"
+
+    # 2. Step-1 No Dead-Start: all 4 RG stages (diffusion, reaction w_in, endocrine) must have nonzero grad!
+    cfg = MorphoPDEConfig.preset("pico")
+    net = MorphoPDENet(config=cfg, num_classes=1000)
+    assert net.total_parameter_count() <= cfg.max_total_params
+    x = torch.randn(2, 3, 128, 128)
+    y = net(x)
+    loss = torch.nn.functional.cross_entropy(y, torch.tensor([3, 7]))
+    loss.backward()
+    for s_idx, stage in enumerate(net.stages):
+        assert stage.diffusion.dw_conv.weight.grad.abs().sum().item() > 0.0, f"Dead diffusion grad at stage {s_idx}"
+        assert stage.reaction.w_in.weight.grad.abs().sum().item() > 0.0, f"Dead w_in grad at stage {s_idx}"
+        assert stage.reaction.endocrine_enc[0].weight.grad.abs().sum().item() > 0.0, f"Dead endocrine grad at stage {s_idx}"
+        assert stage.reaction.core_endocrine_gate.weight.grad.abs().sum().item() > 0.0, f"Dead endocrine gate grad at stage {s_idx}"

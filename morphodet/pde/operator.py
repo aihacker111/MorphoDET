@@ -172,11 +172,17 @@ class MassActionReaction(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-        # Shared core DNA weights W_0
+        # Shared core DNA weights W_0 (residual-scaled init eliminates Step-0 dead gradients!)
         self.w_in = nn.Conv2d(channels, self.hidden * 2, kernel_size=1, bias=True)
         self.w_out = nn.Conv2d(self.hidden, channels, kernel_size=1, bias=True)
-        nn.init.zeros_(self.w_out.weight)
+        res_std = 0.02 / math.sqrt(2.0 * max(1, len(step_ranks)))
+        nn.init.trunc_normal_(self.w_out.weight, std=res_std)
         nn.init.zeros_(self.w_out.bias)
+
+        # Active Mean-Field Endocrine flux modulator (wakes global context from Iteration #1!)
+        self.core_endocrine_gate = nn.Conv2d(self.hormone_dim, channels, kernel_size=1, bias=True)
+        nn.init.trunc_normal_(self.core_endocrine_gate.weight, std=0.02)
+        nn.init.zeros_(self.core_endocrine_gate.bias)
 
         # Per-step State-Dependent Epigenetic Gene Banks
         self.epi_in = nn.ModuleList(
@@ -222,9 +228,10 @@ class MassActionReaction(nn.Module):
 
         proj = self.w_in(x) + self.epi_in[idx](x, h_vec)
         p, q = proj.chunk(2, dim=1)
-        # Bilinear Mass-Action Lifting: implicit O(C^2) polynomial interaction per step
+        # Bilinear Mass-Action Lifting + Mean-Field Endocrine global flux modulation
         reacted = F.silu(p) * q
-        return self.w_out(reacted) + self.epi_out[idx](reacted, h_vec)
+        flux = self.w_out(reacted) + self.epi_out[idx](reacted, h_vec)
+        return flux * (1.0 + torch.tanh(self.core_endocrine_gate(h)))
 
 
 class DampedWaveMorphoPDE(nn.Module):
@@ -577,7 +584,8 @@ class RGCoarseGrain(nn.Module):
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.dw(x)
+        # Kadanoff Block-Spin RG shortcut: anti-aliased AvgPool skip preserves low-freq energy & gradient flow
+        x = self.dw(x) + F.avg_pool2d(x, kernel_size=2, stride=2, ceil_mode=True)
         return self.act(self.pw_bn(self.pw(x)))
 
 
