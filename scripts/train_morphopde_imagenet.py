@@ -240,9 +240,12 @@ def main() -> None:
 
     nw = args.num_workers if device.type == "cuda" else 0
     pin = device.type == "cuda"
+    use_compile = bool(args.compile and device.type == "cuda" and hasattr(torch, "compile"))
+    # Avoid Linux fork() inheriting Triton CUDA CompiledKernel handles into DataLoader workers
+    mp_kw = {"multiprocessing_context": "spawn"} if (use_compile and nw > 0) else {}
     if use_shards:
         # IterableDataset: shuffle handled inside shards; persistent_workers=False ensures set_epoch() propagates
-        shard_kw = {"prefetch_factor": 2} if nw > 0 else {}
+        shard_kw = {"prefetch_factor": 2, **mp_kw} if nw > 0 else {}
         train_loader = DataLoader(
             train_ds, batch_size=args.batch_size, shuffle=False, num_workers=nw, pin_memory=pin, drop_last=True, **shard_kw
         )
@@ -250,7 +253,7 @@ def main() -> None:
             val_ds, batch_size=args.batch_size, shuffle=False, num_workers=nw, pin_memory=pin, **shard_kw
         )
     else:
-        loader_kw = {"persistent_workers": True, "prefetch_factor": 2} if nw > 0 else {}
+        loader_kw = {"persistent_workers": True, "prefetch_factor": 2, **mp_kw} if nw > 0 else {}
         train_loader = DataLoader(
             train_ds, batch_size=args.batch_size, shuffle=True, num_workers=nw, pin_memory=pin, drop_last=True, **loader_kw
         )
@@ -356,8 +359,6 @@ def main() -> None:
             f"(step={global_step:,d}, best_top1={best_top1*100:.2f}%)",
             flush=True,
         )
-
-    use_compile = bool(args.compile and device.type == "cuda" and hasattr(torch, "compile"))
 
     def _build_compiled(m: nn.Module) -> nn.Module:
         if not use_compile:
