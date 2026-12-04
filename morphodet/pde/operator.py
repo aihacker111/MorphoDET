@@ -30,27 +30,46 @@ import torch.nn.functional as F
 
 
 class StepEpigeneticLoRA(nn.Module):
-    """Independent per-step low-rank perturbation ``(U_t @ V_t)`` supporting online rank growth/pruning."""
+    """State-Dependent Gene-Regulated Low-Rank Operator ``U_t diag(alpha_t(u_bar)) V_t``.
 
-    def __init__(self, in_channels: int, out_channels: int, rank: int) -> None:
+    Unifies Epigenetic LoRA with Biological Gene Regulatory Networks (GRNs):
+    the endocrine hormone vector ``h(u_bar)`` dynamically regulates each rank-1 gene
+    pathway ``alpha_{t,k} = 1 + tanh(G_t h(u_bar)) in (0, 2)``, turning a compact
+    shared-weight PDE into an input-adaptive Dynamic Neural Operator while supporting
+    exact zero-spike online Neurogenesis & Synaptic Pruning.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        rank: int,
+        hormone_dim: int = 28,
+    ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
+        self.hormone_dim = int(hormone_dim)
         self.rank = max(0, int(rank))
         if self.rank > 0:
             self.v = nn.Parameter(torch.empty(self.rank, in_channels))
             self.u = nn.Parameter(torch.zeros(out_channels, self.rank))
             nn.init.kaiming_uniform_(self.v, a=math.sqrt(5))
+            # Zero-init gene gate -> alpha_t(u_bar) == 1.0 at birth (smooth start & zero-spike growth)
+            self.gene_gate: Optional[nn.Linear] = nn.Linear(self.hormone_dim, self.rank, bias=True)
+            nn.init.zeros_(self.gene_gate.weight)
+            nn.init.zeros_(self.gene_gate.bias)
         else:
             self.register_parameter("v", None)
             self.register_parameter("u", None)
+            self.gene_gate = None
 
     @property
     def scale(self) -> float:
         return 1.0 / math.sqrt(max(1, self.rank))
 
     def column_energies(self) -> torch.Tensor:
-        """Return per-rank-dimension spectral contribution ``||u_i||_2 * ||v_i||_2``."""
+        """Return per-rank-dimension spectral contribution ``||u_k||_2 * ||v_k||_2``."""
         if self.rank == 0 or self.u is None or self.v is None:
             return torch.empty(0)
         with torch.no_grad():
@@ -70,18 +89,17 @@ class StepEpigeneticLoRA(nn.Module):
         entropy = float(-(p * p.log()).sum().item())
         return entropy / math.log(float(self.rank))
 
-    def delta_weight(self, dtype: torch.dtype) -> Optional[torch.Tensor]:
-        """Return exact fused 1x1 conv weight delta ``scale * (U @ V)`` for single-kernel execution."""
-        if self.rank == 0 or self.v is None or self.u is None:
-            return None
-        delta = torch.matmul(self.u.to(dtype=dtype), self.v.to(dtype=dtype)) * self.scale
-        return delta.view(self.out_channels, self.in_channels, 1, 1)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, hormone_vec: Optional[torch.Tensor] = None) -> torch.Tensor:
         if self.rank == 0 or self.v is None or self.u is None:
             return x.new_zeros((x.shape[0], self.out_channels, x.shape[2], x.shape[3]))
-        dw = self.delta_weight(x.dtype)
-        return F.conv2d(x, dw)
+        vw = self.v.to(dtype=x.dtype).unsqueeze(-1).unsqueeze(-1)
+        uw = self.u.to(dtype=x.dtype).unsqueeze(-1).unsqueeze(-1)
+        z = F.conv2d(x, vw)  # [B, r_t, H, W] (compact rank space)
+        if hormone_vec is not None and self.gene_gate is not None:
+            h_in = hormone_vec.to(dtype=self.gene_gate.weight.dtype)
+            alpha = 1.0 + torch.tanh(self.gene_gate(h_in))  # [B, r_t] in (0, 2)
+            z = z * alpha.to(dtype=x.dtype).unsqueeze(-1).unsqueeze(-1)
+        return F.conv2d(z, uw) * self.scale
 
 
 class PeronaMalikDiffusion(nn.Module):
@@ -125,12 +143,12 @@ class PeronaMalikDiffusion(nn.Module):
 
 
 class MassActionReaction(nn.Module):
-    """Mean-Field Endocrine Coupling + Non-Autonomous Bilinear Mass-Action Kinetics.
+    """State-Dependent Gene-Regulated Bilinear Mass-Action Kinetics.
 
-    Implements:
-        u_tilde = Norm(u) * (1 + 0.5 * tanh(Endocrine(u_bar)))
-        [p, q]  = (W_0^in  + U_t^in  V_t^in ) u_tilde
-        R_t(u)  = (W_0^out + U_t^out V_t^out) (SiLU(p) * q)
+    Implements the quasi-linear Morphogenetic PDE reaction operator:
+        h(u_bar) = EndocrineEnc([AvgPool(u), MaxPool(u)])
+        [p, q]   = (W_0^in  + U_t^in  diag(alpha_t^in(h))  V_t^in ) u
+        R_t(u)   = (W_0^out + U_t^out diag(alpha_t^out(h)) V_t^out) (SiLU(p) * q)
     """
 
     def __init__(
@@ -143,15 +161,12 @@ class MassActionReaction(nn.Module):
         self.channels = channels
         self.hidden = max(16, int(round(channels * expand_ratio / 8.0)) * 8)
 
-        # Mean-Field Endocrine global broadcast (2C -> C/4 -> C)
-        mid = max(16, channels // 4)
-        self.endocrine = nn.Sequential(
-            nn.Conv2d(channels * 2, mid, kernel_size=1, bias=True),
+        # Compact Mean-Field Endocrine encoder (2C -> C/4) directly regulating epigenetic genes
+        self.hormone_dim = max(16, channels // 4)
+        self.endocrine_enc = nn.Sequential(
+            nn.Conv2d(channels * 2, self.hormone_dim, kernel_size=1, bias=True),
             nn.SiLU(inplace=True),
-            nn.Conv2d(mid, channels, kernel_size=1, bias=True),
         )
-        nn.init.zeros_(self.endocrine[-1].weight)
-        nn.init.zeros_(self.endocrine[-1].bias)
 
         # Shared core DNA weights W_0
         self.w_in = nn.Conv2d(channels, self.hidden * 2, kernel_size=1, bias=True)
@@ -159,24 +174,28 @@ class MassActionReaction(nn.Module):
         nn.init.zeros_(self.w_out.weight)
         nn.init.zeros_(self.w_out.bias)
 
-        # Per-step Epigenetic Low-Rank perturbations (each step has independent rank r_t!)
+        # Per-step State-Dependent Epigenetic Gene Banks (independent dynamic rank r_t!)
         self.epi_in = nn.ModuleList(
-            [StepEpigeneticLoRA(channels, self.hidden * 2, r) for r in step_ranks]
+            [StepEpigeneticLoRA(channels, self.hidden * 2, r, hormone_dim=self.hormone_dim) for r in step_ranks]
         )
         self.epi_out = nn.ModuleList(
-            [StepEpigeneticLoRA(self.hidden, channels, r) for r in step_ranks]
+            [StepEpigeneticLoRA(self.hidden, channels, r, hormone_dim=self.hormone_dim) for r in step_ranks]
         )
 
     def extract_hormone(self, x: torch.Tensor) -> torch.Tensor:
         avg_p = x.mean(dim=(-2, -1), keepdim=True)
         max_p = x.amax(dim=(-2, -1), keepdim=True)
-        return self.endocrine(torch.cat([avg_p, max_p], dim=1))
+        return self.endocrine_enc(torch.cat([avg_p, max_p], dim=1))
 
     def insert_step(
         self, insert_idx: int, rank: int, device: torch.device, dtype: torch.dtype
     ) -> List[nn.Parameter]:
-        lo_in = StepEpigeneticLoRA(self.channels, self.hidden * 2, rank).to(device=device, dtype=dtype)
-        lo_out = StepEpigeneticLoRA(self.hidden, self.channels, rank).to(device=device, dtype=dtype)
+        lo_in = StepEpigeneticLoRA(
+            self.channels, self.hidden * 2, rank, hormone_dim=self.hormone_dim
+        ).to(device=device, dtype=dtype)
+        lo_out = StepEpigeneticLoRA(
+            self.hidden, self.channels, rank, hormone_dim=self.hormone_dim
+        ).to(device=device, dtype=dtype)
         in_list = list(self.epi_in)
         out_list = list(self.epi_out)
         in_list.insert(insert_idx, lo_in)
@@ -192,30 +211,17 @@ class MassActionReaction(nn.Module):
         global_hormone: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         idx = min(step_idx, len(self.epi_in) - 1)
-        hormone = self.extract_hormone(x)
+        h = self.extract_hormone(x)
         if global_hormone is not None:
-            hormone = 0.5 * (hormone + global_hormone.to(dtype=hormone.dtype))
-        u_mod = x * (1.0 + 0.5 * torch.tanh(hormone))
+            h = 0.5 * (h + global_hormone.to(dtype=h.dtype))
+        h_vec = h.flatten(1)  # [B, hormone_dim]
 
-        # Exact algebraic LoRA weight fusion: (W_0 + scale * U_t @ V_t) in ONE single 1x1 conv
-        # Eliminates 2/3 of 4D feature-map convs & HBM traffic with bit-identical math & gradients!
-        w_in = self.w_in.weight.to(dtype=u_mod.dtype)
-        dw_in = self.epi_in[idx].delta_weight(u_mod.dtype)
-        if dw_in is not None:
-            w_in = w_in + dw_in
-        b_in = self.w_in.bias.to(dtype=u_mod.dtype) if self.w_in.bias is not None else None
-        proj = F.conv2d(u_mod, w_in, b_in)
-
+        # State-Dependent Gene-Regulated Reaction: W_t(u_bar) = W_0 + U_t diag(alpha_t(h)) V_t
+        proj = self.w_in(x) + self.epi_in[idx](x, h_vec)
         p, q = proj.chunk(2, dim=1)
         # Law of Mass Action: bilinear interaction of activator p and co-factor q
         reacted = F.silu(p) * q
-
-        w_out = self.w_out.weight.to(dtype=reacted.dtype)
-        dw_out = self.epi_out[idx].delta_weight(reacted.dtype)
-        if dw_out is not None:
-            w_out = w_out + dw_out
-        b_out = self.w_out.bias.to(dtype=reacted.dtype) if self.w_out.bias is not None else None
-        return F.conv2d(reacted, w_out, b_out)
+        return self.w_out(reacted) + self.epi_out[idx](reacted, h_vec)
 
 
 class DampedWaveMorphoPDE(nn.Module):

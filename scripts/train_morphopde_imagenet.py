@@ -120,6 +120,11 @@ def main() -> None:
 
     # First-principles ALife controls (all independently toggleable for CVPR ablations)
     parser.add_argument("--no-plasticity", action="store_true", help="Disable Online Ontogenetic Self-Evolution (ablation)")
+    parser.add_argument(
+        "--fixed-milestones",
+        action="store_true",
+        help="Use legacy fixed-epoch milestones instead of Continuous Intra-Epoch Self-Evolution (ablation)",
+    )
     parser.add_argument("--regen-weight", type=float, default=0.20, help="Planarian PDE Regeneration loss weight (0 = OFF)")
     parser.add_argument("--regen-mask-ratio", type=float, default=0.40)
     parser.add_argument("--regen-subsample", type=float, default=0.25)
@@ -296,12 +301,15 @@ def main() -> None:
         OntogeneticPlasticityController(
             total_epochs=args.epochs,
             max_detector_params=cfg.max_detector_params,
+            total_steps=(0 if args.fixed_milestones else total_steps),
+            warmup_steps=warmup_steps,
         )
         if not args.no_plasticity
         else None
     )
 
     start_epoch = 1
+    global_step = 0
     best_top1 = -1.0
     if resume_ckpt is not None:
         model.load_state_dict(resume_ckpt["model_state_dict"])
@@ -314,17 +322,25 @@ def main() -> None:
             scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
         if ema is not None and "ema_state_dict" in resume_ckpt:
             ema.ema.load_state_dict(resume_ckpt["ema_state_dict"])
+        if plasticity is not None and "plasticity_state" in resume_ckpt:
+            plasticity.load_state_dict(resume_ckpt["plasticity_state"])
         start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
+        global_step = int(resume_ckpt.get("global_step", (start_epoch - 1) * opt_steps_per_epoch))
         best_top1 = float(resume_ckpt.get("val_top1", -1.0))
-        print(f"Resumed MorphoPDENet from {args.resume} at epoch {start_epoch} (best_top1={best_top1*100:.2f}%)", flush=True)
+        print(
+            f"Resumed MorphoPDENet from {args.resume} at epoch {start_epoch} "
+            f"(step={global_step:,d}, best_top1={best_top1*100:.2f}%)",
+            flush=True,
+        )
 
     has_offline_kd = bool(getattr(train_ds, "has_offline_logits", False))
     bs_str = f"{args.batch_size}x{grad_accum}={eff_bs}" if grad_accum > 1 else f"{args.batch_size}"
+    plast_mode = "OFF" if plasticity is None else ("FIXED" if args.fixed_milestones else "CONTINUOUS")
     print(
         f"Training MorphoPDENet ({args.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| det_equiv={model.estimated_detector_params():,d}/{cfg.max_detector_params:,d} "
         f"| img={args.img_size} | bs={bs_str} | classes={num_classes} "
-        f"| Plasticity={'ON' if plasticity else 'OFF'} | Regen={'ON:' + str(args.regen_weight) if regen_head else 'OFF'} "
+        f"| Plasticity={plast_mode} | Regen={'ON:' + str(args.regen_weight) if regen_head else 'OFF'} "
         f"| OfflineKD={'ON' if has_offline_kd else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
         f"| {cfg.summary()}",
         flush=True,
@@ -359,9 +375,13 @@ def main() -> None:
 
         running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
         running_regen_t = torch.zeros((), device=device, dtype=torch.float32)
+        prev_running_loss = 0.0
+        prev_loss_step = 0
         log_interval = 20 if num_batches >= 100 else 1
-        # Only sample telemetry on the final ~20 batches of milestone epochs -> ZERO hot-loop GPU sync!
-        want_telemetry = plasticity is not None and (epoch in plasticity.milestones)
+        # Fixed-milestone telemetry flag (continuous mode uses plasticity.should_collect_telemetry)
+        want_epoch_telemetry = (
+            plasticity is not None and (not plasticity.continuous_mode) and (epoch in plasticity.milestones)
+        )
         tel_start_step = max(1, num_batches - 20)
 
         optimizer.zero_grad(set_to_none=True)
@@ -405,7 +425,10 @@ def main() -> None:
 
             window_start = ((step - 1) // grad_accum) * grad_accum
             window_size = min(grad_accum, num_batches - window_start)
-            do_tel = want_telemetry and step >= tel_start_step
+            do_tel = (
+                (want_epoch_telemetry and step >= tel_start_step)
+                or (plasticity is not None and plasticity.should_collect_telemetry(global_step + 1))
+            )
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 if do_tel:
@@ -430,6 +453,7 @@ def main() -> None:
                 loss_to_backward = loss / float(window_size)
 
             scaler.scale(loss_to_backward).backward()
+            did_opt_step = False
             if (step % grad_accum == 0) or (step == num_batches):
                 scaler.unscale_(optimizer)
                 live_params = [p for g in optimizer.param_groups for p in g["params"]]
@@ -438,6 +462,8 @@ def main() -> None:
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
                 scheduler.step()
+                global_step += 1
+                did_opt_step = True
                 if ema is not None:
                     ema.update(model)
 
@@ -446,35 +472,65 @@ def main() -> None:
             gpu_ms_sum += (t_done - t_got) * 1000.0
             t_iter = t_done
 
-            if is_tty and (step == 1 or step % log_interval == 0 or step == num_batches):
-                elapsed = t_done - t0
-                rate = step / max(elapsed, 1e-6)
-                eta = max(0, num_batches - step) / max(rate, 1e-6)
-                bar = render_bar(step, num_batches, width=20)
-                cur_lr = optimizer.param_groups[0]["lr"]
-                avg_l = float(running_loss_t.item()) / step
-                d_ms = data_ms_sum / step
-                g_ms = gpu_ms_sum / step
-                reg_str = f" reg={float(running_regen_t.item()) / step:.3f}" if regen_head else ""
-                print(
-                    f"\rEpoch {epoch:03d}/{args.epochs:03d} {bar} {rate:.1f}it/s "
-                    f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
-                    f"lr={cur_lr:.2e} loss={avg_l:.4f}{reg_str}\033[K",
-                    end="",
-                    flush=True,
-                )
-            elif (not is_tty) and (step == 1 or step % max(100, log_interval * 5) == 0 or step == num_batches):
-                elapsed = t_done - t0
-                rate = step / max(elapsed, 1e-6)
-                eta = max(0, num_batches - step) / max(rate, 1e-6)
-                avg_l = float(running_loss_t.item()) / step
-                d_ms = data_ms_sum / step
-                g_ms = gpu_ms_sum / step
-                print(
-                    f"Epoch {epoch:03d}/{args.epochs:03d} [{step}/{num_batches}] {rate:.1f}it/s "
-                    f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} loss={avg_l:.4f}",
-                    flush=True,
-                )
+            is_log_point = (step == 1) or (step % log_interval == 0) or (step == num_batches)
+            if is_log_point:
+                cum_loss_val = float(running_loss_t.item())
+                avg_l = cum_loss_val / step
+
+                # Continuous Intra-Epoch Autopoietic Self-Evolution (reuses this sync -> 0 extra CUDA sync!)
+                if plasticity is not None and plasticity.continuous_mode and did_opt_step:
+                    delta_steps = max(1, step - prev_loss_step)
+                    win_avg_loss = (cum_loss_val - prev_running_loss) / float(delta_steps)
+                    prev_running_loss = cum_loss_val
+                    prev_loss_step = step
+                    plasticity.record_step_loss(win_avg_loss, num_steps=max(1, delta_steps // grad_accum))
+                    ev_step = plasticity.maybe_evolve_step(
+                        global_step=global_step,
+                        epoch=epoch,
+                        model=model,
+                        optimizer=optimizer,
+                        ema=ema,
+                    )
+                    if ev_step is not None:
+                        plasticity.save_history(save_dir / "plasticity_history.json")
+                        pre = "\r" if is_tty else ""
+                        eol = "\033[K" if is_tty else ""
+                        print(
+                            f"{pre}  [Autopoietic Evolution @ Ep {epoch:03d} step={global_step:,d} | "
+                            f"{ev_step.phase.upper()} | {ev_step.trigger}] "
+                            f"actions={', '.join(ev_step.actions)} | "
+                            f"det={ev_step.est_detector_params:,d}/{ev_step.envelope_budget:,d} "
+                            f"(cap {cfg.max_detector_params:,d}) | {model.config.summary()}{eol}",
+                            flush=True,
+                        )
+
+                if is_tty:
+                    elapsed = t_done - t0
+                    rate = step / max(elapsed, 1e-6)
+                    eta = max(0, num_batches - step) / max(rate, 1e-6)
+                    bar = render_bar(step, num_batches, width=20)
+                    cur_lr = optimizer.param_groups[0]["lr"]
+                    d_ms = data_ms_sum / step
+                    g_ms = gpu_ms_sum / step
+                    reg_str = f" reg={float(running_regen_t.item()) / step:.3f}" if regen_head else ""
+                    print(
+                        f"\rEpoch {epoch:03d}/{args.epochs:03d} {bar} {rate:.1f}it/s "
+                        f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
+                        f"lr={cur_lr:.2e} loss={avg_l:.4f}{reg_str}\033[K",
+                        end="",
+                        flush=True,
+                    )
+                elif step == 1 or step % max(100, log_interval * 5) == 0 or step == num_batches:
+                    elapsed = t_done - t0
+                    rate = step / max(elapsed, 1e-6)
+                    eta = max(0, num_batches - step) / max(rate, 1e-6)
+                    d_ms = data_ms_sum / step
+                    g_ms = gpu_ms_sum / step
+                    print(
+                        f"Epoch {epoch:03d}/{args.epochs:03d} [{step}/{num_batches}] {rate:.1f}it/s "
+                        f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} loss={avg_l:.4f}",
+                        flush=True,
+                    )
 
         train_loss = float(running_loss_t.item()) / max(actual_steps, 1)
 
@@ -526,6 +582,7 @@ def main() -> None:
         # Save checkpoints BEFORE ontogenetic mutation so best_morphopde.pt matches evaluated weights!
         last_ckpt = {
             "epoch": epoch,
+            "global_step": global_step,
             "pde_config": model.config.to_dict(),
             "num_classes": num_classes,
             "val_top1": val_top1,
@@ -535,6 +592,7 @@ def main() -> None:
             "backbone_state_dict": eval_model.backbone_state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
+            "plasticity_state": plasticity.state_dict() if plasticity is not None else None,
         }
         torch.save(last_ckpt, save_dir / "last_morphopde.pt")
 
@@ -553,8 +611,8 @@ def main() -> None:
                 save_dir / "best_morphopde.pt",
             )
 
-        # Online Ontogenetic Self-Evolution milestone (function- & AdamW-preserving!)
-        if plasticity is not None:
+        # Fixed-epoch milestone fallback (only active when --fixed-milestones is requested)
+        if plasticity is not None and not plasticity.continuous_mode:
             event = plasticity.maybe_evolve(epoch, model=model, optimizer=optimizer, ema=ema)
             if event is not None:
                 plasticity.save_history(save_dir / "plasticity_history.json")

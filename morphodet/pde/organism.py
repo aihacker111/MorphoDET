@@ -98,12 +98,13 @@ class _MorphoPDEFieldBase(nn.Module):
             u_16, fine_cache, collect_telemetry=collect_telemetry
         )
 
-        # Broadcast mean-field coarse hormone to refined fine cells
+        # Broadcast compact mean-field coarse hormone h(u_bar) to refined fine cells
         coarse_hormone = self.pde.compute_global_hormone(
             u_16, step_idx=max(0, cfg.coarse_steps + cfg.macro_steps - 1)
         )
         b, k, c, ph, pw = amr_out.fine_patches.shape
-        patch_hormone = coarse_hormone.unsqueeze(1).expand(b, k, c, 1, 1).reshape(b * k, c, 1, 1)
+        hm = coarse_hormone.shape[1]
+        patch_hormone = coarse_hormone.unsqueeze(1).expand(b, k, hm, 1, 1).reshape(b * k, hm, 1, 1)
 
         # 4. Fine mesh Omega_8 integration (SAME PDE operator + optional homeostatic extra steps!)
         patch_state = amr_out.fine_patches.reshape(b * k, c, ph, pw)

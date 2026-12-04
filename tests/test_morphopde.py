@@ -44,10 +44,14 @@ def test_neurogenesis_rank_growth_exact_function_preservation_and_adamw_state():
     cfg = MorphoPDEConfig.preset("micro")
     model = MorphoPDENet(config=cfg, num_classes=10, neck_dim=128)
 
-    # Give non-zero U weights so LoRA actually contributes before resizing
+    # Give non-zero U & dynamic gene_gate weights so LoRA + hormone gating are both active before resizing
     with torch.no_grad():
         model.pde.reaction.epi_in[0].u.normal_(0.0, 0.1)
         model.pde.reaction.epi_out[0].u.normal_(0.0, 0.1)
+        model.pde.reaction.epi_in[0].gene_gate.weight.normal_(0.0, 0.1)
+        model.pde.reaction.epi_in[0].gene_gate.bias.normal_(0.0, 0.1)
+        model.pde.reaction.epi_out[0].gene_gate.weight.normal_(0.0, 0.1)
+        model.pde.reaction.epi_out[0].gene_gate.bias.normal_(0.0, 0.1)
 
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
     x = torch.randn(2, 3, 128, 128)
@@ -68,9 +72,11 @@ def test_neurogenesis_rank_growth_exact_function_preservation_and_adamw_state():
         y_after = model(x)
 
     assert torch.allclose(y_before, y_after, atol=1e-5), "Rank growth broke exact function preservation!"
-    # Verify AdamW state matches resized shapes & steps cleanly
+    # Verify AdamW state matches resized shapes (u, v, and gene_gate) & steps cleanly
     new_u = model.pde.reaction.epi_in[0].u
+    new_gw = model.pde.reaction.epi_in[0].gene_gate.weight
     assert opt.state[new_u]["exp_avg"].shape == new_u.shape
+    assert opt.state[new_gw]["exp_avg"].shape == new_gw.shape
     model.train()
     model(x).pow(2).mean().backward()
     opt.step()
@@ -325,3 +331,73 @@ def test_hf_parquet_to_msh_shards_with_onthefly_teacher(tmp_path):
         assert torch.isfinite(t_val).all()
         seen += imgs.shape[0]
     assert seen == 20
+
+
+def test_continuous_intra_epoch_autopoietic_evolution(tmp_path: Path):
+    """Verify Continuous Intra-Epoch Self-Evolution (Dual-EMA plateau + Grace Period + Envelope)."""
+    torch.manual_seed(7)
+    cfg = MorphoPDEConfig.preset("micro")
+    model = MorphoPDENet(config=cfg, num_classes=10, neck_dim=128)
+    ema = ModelEMA(model, decay=0.99)
+    opt = torch.optim.AdamW(
+        [
+            {"params": [p for p in model.parameters() if p.ndim >= 2], "weight_decay": 0.015},
+            {"params": [p for p in model.parameters() if p.ndim < 2], "weight_decay": 0.0},
+        ],
+        lr=2e-3,
+    )
+
+    # Simulate an organism with 100 total steps, warmup=5, refractory=10, grace=20
+    ctrl = OntogeneticPlasticityController(
+        total_epochs=10,
+        max_detector_params=cfg.max_detector_params,
+        total_steps=100,
+        warmup_steps=5,
+        refractory_steps=10,
+        grace_steps=20,
+    )
+    assert ctrl.continuous_mode
+
+    # Saturate step 0 so Neurogenesis wants to grow dynamic genes at step 0
+    with torch.no_grad():
+        model.pde.reaction.epi_in[0].u.fill_(0.2)
+        model.pde.reaction.epi_out[0].u.fill_(0.2)
+
+    # Feed flat plateau loss for 20 steps -> triggers Dual-EMA plateau inside Epoch 1!
+    for s in range(1, 20):
+        ctrl.record_step_loss(3.0, num_steps=1)
+
+    ctrl.record_telemetry({"coarse_residual": 0.35, "macro_residual": 0.05, "amr_coverage": 0.65})
+    ev1 = ctrl.maybe_evolve_step(global_step=20, epoch=1, model=model, optimizer=opt, ema=ema)
+    assert ev1 is not None
+    assert ev1.phase == "plastic"
+    assert "dual_ema_plateau" in ev1.trigger
+    assert ev1.est_detector_params <= ev1.envelope_budget <= cfg.max_detector_params
+
+    # Refractory Law: step 25 (< 20 + 10) must NOT evolve again
+    assert ctrl.maybe_evolve_step(global_step=25, epoch=1, model=model, optimizer=opt, ema=ema) is None
+
+    # Save & restore controller state (verifies --resume continuity)
+    saved_state = ctrl.state_dict()
+    ctrl2 = OntogeneticPlasticityController(
+        total_epochs=10,
+        max_detector_params=cfg.max_detector_params,
+        total_steps=100,
+        warmup_steps=5,
+        refractory_steps=10,
+        grace_steps=20,
+    )
+    ctrl2.load_state_dict(saved_state)
+
+    # Maturation Crystallization at step >= 60 locks the organism
+    ev_cryst = ctrl2.maybe_evolve_step(global_step=60, epoch=6, model=model, optimizer=opt, ema=ema)
+    assert ev_cryst is not None
+    assert ev_cryst.phase == "crystallized"
+    assert ctrl2.maybe_evolve_step(global_step=75, epoch=8, model=model, optimizer=opt, ema=ema) is None
+
+    # Verify evolved dynamic-gene backbone transfers 1:1 (0 skipped) to MorphoPDEDetector
+    ckpt_p = tmp_path / "evolved_dynamic.pt"
+    torch.save({"pde_config": model.config.to_dict(), "backbone_state_dict": ema.ema.backbone_state_dict()}, ckpt_p)
+    det = MorphoPDEDetector(config=MorphoPDEConfig.from_dict(model.config.to_dict()), num_classes=80)
+    loaded, skipped = det.load_pretrained_backbone(ckpt_p)
+    assert len(loaded) > 20 and len(skipped) == 0
