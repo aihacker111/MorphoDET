@@ -612,3 +612,74 @@ def test_full_vocab_topk_kd_and_step1_nonzero_gradients():
         assert stage.reaction.w_in.weight.grad.abs().sum().item() > 0.0, f"Dead w_in grad at stage {s_idx}"
         assert stage.reaction.endocrine_enc[0].weight.grad.abs().sum().item() > 0.0, f"Dead endocrine grad at stage {s_idx}"
         assert stage.reaction.core_endocrine_gate.weight.grad.abs().sum().item() > 0.0, f"Dead endocrine gate grad at stage {s_idx}"
+
+
+def test_plasticity_anti_pingpong_and_stage3_anti_starvation():
+    """Verify no same-event prune+grow ping-pong and Stage-3 headroom reservation."""
+    torch.manual_seed(99)
+    cfg = MorphoPDEConfig.preset("pico")
+    model = MorphoPDENet(config=cfg, num_classes=1000)
+    ema = ModelEMA(model, decay=0.99)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    ctrl = OntogeneticPlasticityController(
+        total_epochs=300,
+        max_total_params=cfg.max_total_params,
+        total_steps=750_000,
+        warmup_steps=5000,
+    )
+    # Default timescales on 300-ep ImageNet must be multi-epoch (preventing 0.6-ep thrashing!)
+    assert ctrl.refractory_steps == 12_500
+    assert ctrl.grace_steps == 25_000
+
+    # Simulate a trained mid-run model where all layers are active, then saturate s3.t0 & s0.t0
+    with torch.no_grad():
+        for pde in model.stages:
+            for t in range(pde.num_steps):
+                pde.reaction.epi_in[t].u.fill_(1.0)
+                pde.reaction.epi_out[t].u.fill_(1.0)
+        torch.nn.init.orthogonal_(model.stages[3].reaction.epi_in[0].u)
+        torch.nn.init.orthogonal_(model.stages[3].reaction.epi_out[0].u)
+        torch.nn.init.orthogonal_(model.stages[0].reaction.epi_in[0].u)
+        torch.nn.init.orthogonal_(model.stages[0].reaction.epi_out[0].u)
+        # Make 4 columns of Stage 1 step 0 dead (<0.08 mean) while keeping other 4 strong -> triggers prune
+        model.stages[1].reaction.epi_in[0].u[:, :4].zero_()
+        model.stages[1].reaction.epi_out[0].u[:, :4].zero_()
+
+    # Set envelope budget to cur_total + 2,500: even after pruning s1.t0 (-2.2K),
+    # headroom (~4.7K) fits Stage 0 (1.1K) but NOT Stage 3 (~8.6K)!
+    cur_p = model.total_parameter_count()
+    ev = ctrl._run_surgery(
+        epoch=50,
+        global_step=125_000,
+        trigger="dual_ema_plateau",
+        budget_cap=cur_p + 2500,
+        is_crystallizing=False,
+        model=model,
+        optimizer=opt,
+        ema=ema,
+    )
+    # Anti-ping-pong: s1.t0 was pruned, MUST NOT be regrown in the same event!
+    assert any(a.startswith("prune(s1.t0:") for a in ev.actions)
+    assert not any(a.startswith("orth_grow(s1.t0:") for a in ev.actions)
+    # Anti-starvation: Stage 0 MUST NOT steal headroom while saturated Stage 3 is waiting on envelope!
+    assert not any(a.startswith("orth_grow(s0.t0:") for a in ev.actions)
+
+    # Once envelope unlocks enough for Stage 3 (~8.6K), Stage 3 claims the reserved budget!
+    ev2 = ctrl._run_surgery(
+        epoch=60,
+        global_step=150_000,
+        trigger="dual_ema_plateau",
+        budget_cap=model.total_parameter_count() + 9000,
+        is_crystallizing=False,
+        model=model,
+        optimizer=opt,
+        ema=ema,
+    )
+    assert any(a.startswith("orth_grow(s3.t0:8->12") for a in ev2.actions)
+
+    # Backwards-compatible legacy state_dict without 'step_last_pruned' loads cleanly
+    sd = ctrl.state_dict()
+    sd.pop("step_last_pruned", None)
+    ctrl.load_state_dict(sd)
+    assert ctrl._step_last_pruned == {}

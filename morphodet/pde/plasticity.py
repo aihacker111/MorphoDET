@@ -249,8 +249,8 @@ class OntogeneticPlasticityController:
         max_rank: int = 28,
         rank_delta: int = 4,
         max_stage_steps: Tuple[int, int, int, int] = (3, 4, 7, 6),
-        prune_energy_ratio: float = 0.20,
-        grow_util_thresh: float = 0.72,
+        prune_energy_ratio: float = 0.08,
+        grow_util_thresh: float = 0.85,
         sat_trigger_thresh: float = 0.88,
         residual_grow_thresh: float = 0.22,
         milestones: Optional[Sequence[int]] = None,
@@ -267,12 +267,12 @@ class OntogeneticPlasticityController:
             self.refractory_steps = (
                 int(refractory_steps)
                 if refractory_steps > 0
-                else max(1, min(1500, max(1, self.total_steps // 20)))
+                else max(1, min(12500, max(1, self.total_steps // 60)))
             )
             self.grace_steps = (
                 int(grace_steps)
                 if grace_steps > 0
-                else max(self.refractory_steps, int(round(self.refractory_steps * 1.5)))
+                else max(self.refractory_steps * 2, 1)
             )
             self._fast_window = max(4.0, min(200.0, self.total_steps / 80.0))
             self._slow_window = max(12.0, min(1000.0, self.total_steps / 16.0))
@@ -309,6 +309,7 @@ class OntogeneticPlasticityController:
         self._initial_total_params: Optional[int] = None
         self._last_evolve_step: int = -10**9
         self._step_last_grown: Dict[Tuple[int, int], int] = {}
+        self._step_last_pruned: Dict[Tuple[int, int], int] = {}
         self._loss_fast: Optional[float] = None
         self._loss_slow: Optional[float] = None
         self._loss_obs_count: int = 0
@@ -326,6 +327,7 @@ class OntogeneticPlasticityController:
             "initial_total_params": self._initial_total_params,
             "last_evolve_step": self._last_evolve_step,
             "step_last_grown": {f"{s}:{t}": int(v) for (s, t), v in self._step_last_grown.items()},
+            "step_last_pruned": {f"{s}:{t}": int(v) for (s, t), v in self._step_last_pruned.items()},
             "loss_fast": self._loss_fast,
             "loss_slow": self._loss_slow,
             "loss_obs_count": self._loss_obs_count,
@@ -342,6 +344,12 @@ class OntogeneticPlasticityController:
             parts = str(k).split(":")
             if len(parts) == 2:
                 self._step_last_grown[(int(parts[0]), int(parts[1]))] = int(v)
+        slp = state.get("step_last_pruned", {})
+        self._step_last_pruned = {}
+        for k, v in slp.items():
+            parts = str(k).split(":")
+            if len(parts) == 2:
+                self._step_last_pruned[(int(parts[0]), int(parts[1]))] = int(v)
         self._loss_fast = state.get("loss_fast")
         self._loss_slow = state.get("loss_slow")
         self._loss_obs_count = int(state.get("loss_obs_count", 0))
@@ -437,6 +445,7 @@ class OntogeneticPlasticityController:
         max_util = max((u for _, _, u in svd_utils), default=0.0)
 
         actions: List[str] = []
+        pruned_this_event: set[Tuple[int, int]] = set()
 
         # ------------------------------------------------------------------
         # 1. SYNAPTIC PRUNING across all 4 scales (respects newborn grace period)
@@ -470,17 +479,27 @@ class OntogeneticPlasticityController:
                             ema_stages[s_idx].reaction.epi_out[t_idx], r_new, optimizer=None, keep_indices=keep_idx
                         )
                     cur_total -= self._estimate_rank_delta_params(pde, r_cur - r_new)
+                    pruned_this_event.add((s_idx, t_idx))
+                    self._step_last_pruned[(s_idx, t_idx)] = global_step
                     actions.append(f"prune(s{s_idx}.t{t_idx}:{r_cur}->{r_new})")
 
         # ------------------------------------------------------------------
         # 2. ORTHOGONAL NEUROGENESIS: Grow top SVD-saturated (stage, step) slots
+        #    Anti-ping-pong: never regrow a slot pruned in this event or in cooldown.
+        #    Anti-starvation: reserve headroom for high-SVD deeper stages (s2/s3)
+        #    instead of letting cheaper lower-SVD early stages steal envelope budget!
         # ------------------------------------------------------------------
-        svd_utils.sort(key=lambda item: item[2], reverse=True)
+        svd_utils.sort(key=lambda item: (round(item[2], 3), item[0]), reverse=True)
         grew_count = 0
         for s_idx, t_idx, u_val in svd_utils:
             if grew_count >= 2:
                 break
             if u_val < self.grow_util_thresh:
+                continue
+            if (s_idx, t_idx) in pruned_this_event:
+                continue
+            last_p = self._step_last_pruned.get((s_idx, t_idx), -10**9)
+            if self.continuous_mode and (global_step - last_p) < self.grace_steps:
                 continue
             pde = stages[s_idx]
             r_cur = pde.reaction.epi_in[t_idx].rank
@@ -488,6 +507,11 @@ class OntogeneticPlasticityController:
                 continue
             cost = self._estimate_rank_delta_params(pde, self.rank_delta)
             if cur_total + cost > budget_cap:
+                # Anti-starvation reservation: if a strongly saturated semantic bottleneck
+                # still fits the global cap but is waiting on the concave envelope, pause
+                # rather than letting cheaper low-SVD stages consume the headroom!
+                if (not is_crystallizing) and (u_val >= self.sat_trigger_thresh) and (cur_total + cost <= self.max_total_params):
+                    break
                 continue
 
             r_new = r_cur + self.rank_delta
