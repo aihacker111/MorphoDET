@@ -24,10 +24,15 @@ class MorphoPDEConfig:
 
     # 4-Scale Renormalization-Group Hierarchy: Omega_4, Omega_8, Omega_16, Omega_32
     stage_channels: List[int] = field(default_factory=lambda: [32, 64, 128, 256])
-    stage_steps: List[int] = field(default_factory=lambda: [1, 2, 6, 5])
+    stage_steps: List[int] = field(default_factory=lambda: [1, 2, 5, 4])
     stage_base_ranks: List[int] = field(default_factory=lambda: [8, 8, 8, 8])
-    expand_ratio: float = 2.0
+    expand_ratio: float = 1.5
     diffusion_kernel: int = 7
+    # Scale-adaptive operator splitting: 2nd-order Strang on primary multi-scale Omega_16,
+    # Lie-Trotter on ultra-fine Omega_4/Omega_8 and full-FOV Omega_32 (7x7 covers 100% canvas!)
+    stage_strang: List[bool] = field(default_factory=lambda: [False, False, True, False])
+    # Evolvable Non-Local Chemotactic Integral Operator spectral ranks per stage (0 = disabled)
+    nonlocal_ranks: List[int] = field(default_factory=lambda: [0, 0, 16, 32])
 
     # Per-stage, per-step dynamic epigenetic ranks (mutated live by Continuous Self-Evolution!)
     stage_step_ranks: Optional[List[List[int]]] = None
@@ -39,15 +44,24 @@ class MorphoPDEConfig:
     num_heads: int = 4
     keep_ratio: float = 0.25  # Vitality top-K ratio for detector telemetry & visualization
 
-    # Strict Conservation Ceiling on TOTAL ImageNet-1K params (backbone + direct 1000-class head)
+    # Strict Conservation Ceilings on TOTAL ImageNet-1K params & GFLOPs (@224x224)
     max_total_params: int = 1_200_000
+    max_gflops: float = 0.65
     tier: str = "pico"
 
     def __post_init__(self) -> None:
         self.stage_channels = [int(c) for c in self.stage_channels]
         self.stage_steps = [max(1, int(s)) for s in self.stage_steps]
         self.stage_base_ranks = [max(2, int(r)) for r in self.stage_base_ranks]
-        if len(self.stage_channels) != 4 or len(self.stage_steps) != 4 or len(self.stage_base_ranks) != 4:
+        self.stage_strang = [bool(x) for x in self.stage_strang]
+        self.nonlocal_ranks = [max(0, int(r)) for r in self.nonlocal_ranks]
+        if (
+            len(self.stage_channels) != 4
+            or len(self.stage_steps) != 4
+            or len(self.stage_base_ranks) != 4
+            or len(self.stage_strang) != 4
+            or len(self.nonlocal_ranks) != 4
+        ):
             raise ValueError("RG-MorphoPDE requires exactly 4 Renormalization-Group scales (Omega_4..Omega_32).")
         if self.stage_step_ranks is not None:
             self.stage_step_ranks = [[int(r) for r in sr] for sr in self.stage_step_ranks]
@@ -112,55 +126,65 @@ class MorphoPDEConfig:
             str(sr[0]) if len(set(sr)) == 1 else "[" + ",".join(str(x) for x in sr) + "]"
             for sr in ranks
         )
-        return f"C=({c_str}) T=({t_str}) k={self.diffusion_kernel} r=({r_str})"
+        nl_str = ",".join(str(x) for x in self.nonlocal_ranks)
+        return f"C=({c_str}) T=({t_str}) k={self.diffusion_kernel} r=({r_str}) nl=({nl_str})"
 
     @classmethod
     def preset(cls, tier: str) -> "MorphoPDEConfig":
-        """Return calibrated RG-MorphoPDE presets with built-in self-evolution headroom."""
+        """Return calibrated RG-MorphoPDE presets with built-in metabolic evolution headroom."""
         t = tier.lower().strip()
         if t == "micro":
             # Ultra-tiny edge tier: <= 0.65M TOTAL ImageNet params (incl. 1000-cls head!)
             return cls(
                 tier="micro",
                 stage_channels=[24, 48, 96, 192],
-                stage_steps=[1, 2, 5, 3],
+                stage_steps=[1, 2, 4, 3],
                 stage_base_ranks=[8, 8, 8, 8],
-                expand_ratio=1.8,
+                expand_ratio=1.5,
                 diffusion_kernel=7,
+                stage_strang=[False, False, True, False],
+                nonlocal_ranks=[0, 0, 12, 24],
                 num_agents=100,
                 agent_steps=3,
                 forage_points=4,
                 num_heads=4,
                 max_total_params=650_000,
+                max_gflops=0.35,
             )
         if t == "pico":
-            # HERO 1.2M tier: <= 1.20M TOTAL ImageNet params (2.3x smaller than RepNeXt 2.72M!)
+            # HERO 1.2M tier: <= 1.20M TOTAL ImageNet params & ~0.50 GFLOPs (faster than EdgeNeXt-XXS!)
             return cls(
                 tier="pico",
                 stage_channels=[32, 64, 128, 256],
-                stage_steps=[1, 2, 6, 5],
+                stage_steps=[1, 2, 5, 4],
                 stage_base_ranks=[8, 8, 8, 8],
-                expand_ratio=2.0,
+                expand_ratio=1.5,
                 diffusion_kernel=7,
+                stage_strang=[False, False, True, False],
+                nonlocal_ranks=[0, 0, 16, 32],
                 num_agents=120,
                 agent_steps=3,
                 forage_points=4,
                 num_heads=4,
                 max_total_params=1_200_000,
+                max_gflops=0.62,
             )
         if t == "nano":
             # High-accuracy tier: <= 2.40M TOTAL ImageNet params (still < RepNeXt 2.72M!)
             return cls(
                 tier="nano",
                 stage_channels=[48, 96, 192, 384],
-                stage_steps=[1, 2, 7, 5],
+                stage_steps=[1, 2, 6, 4],
                 stage_base_ranks=[8, 8, 8, 8],
-                expand_ratio=2.0,
+                expand_ratio=1.5,
                 diffusion_kernel=7,
+                stage_strang=[False, False, True, False],
+                nonlocal_ranks=[0, 0, 24, 48],
                 num_agents=150,
                 agent_steps=3,
                 forage_points=4,
                 num_heads=6,
                 max_total_params=2_400_000,
+                max_gflops=1.25,
             )
         raise ValueError(f"Unknown MorphoPDE tier '{tier}'. Choose from: micro, pico, nano.")

@@ -14,6 +14,8 @@ Implements the unified ALife × Physics × Mathematics framework in a single tra
 from __future__ import annotations
 
 import argparse
+import csv
+import datetime
 import math
 import sys
 import time
@@ -328,6 +330,7 @@ def main() -> None:
         OntogeneticPlasticityController(
             total_epochs=args.epochs,
             max_total_params=cfg.max_total_params,
+            max_gflops=cfg.max_gflops,
             total_steps=(0 if args.fixed_milestones else total_steps),
             warmup_steps=warmup_steps,
         )
@@ -335,11 +338,87 @@ def main() -> None:
         else None
     )
 
+    save_dir = Path(args.save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    log_txt_path = save_dir / "logs.txt"
+    metrics_csv_path = save_dir / "metrics.csv"
+
+    def _append_log(msg: str) -> None:
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with log_txt_path.open("a", encoding="utf-8") as lf:
+            lf.write(f"[{ts}] {msg}\n")
+
+    def _append_metrics_csv(
+        ep: int,
+        lr_val: float,
+        tr_loss: float,
+        reg_l: float,
+        v_loss: float,
+        v_t1: float,
+        v_t5: float,
+        b_t1: float,
+        n_params: int,
+        gf: float,
+        ep_sec: float,
+        dna_str: str,
+    ) -> None:
+        write_hdr = (not metrics_csv_path.exists()) or (metrics_csv_path.stat().st_size == 0)
+        with metrics_csv_path.open("a", encoding="utf-8", newline="") as cf:
+            writer = csv.writer(cf)
+            if write_hdr:
+                writer.writerow(
+                    [
+                        "epoch",
+                        "lr",
+                        "train_loss",
+                        "regen_loss",
+                        "val_loss",
+                        "val_top1",
+                        "val_top5",
+                        "best_top1",
+                        "params",
+                        "gflops",
+                        "epoch_time_s",
+                        "dna",
+                    ]
+                )
+            writer.writerow(
+                [
+                    ep,
+                    f"{lr_val:.6e}",
+                    f"{tr_loss:.6f}",
+                    f"{reg_l:.6f}",
+                    f"{v_loss:.6f}",
+                    f"{v_t1:.6f}",
+                    f"{v_t5:.6f}",
+                    f"{b_t1:.6f}",
+                    n_params,
+                    f"{gf:.4f}",
+                    f"{ep_sec:.2f}",
+                    dna_str,
+                ]
+            )
+
+    def _try_export_plots() -> None:
+        try:
+            from scripts.plot_training_report import generate_paper_plots
+
+            generate_paper_plots(
+                save_dir=save_dir,
+                total_epochs=args.epochs,
+                cooldown_epochs=args.cooldown_epochs,
+                max_total_params=cfg.max_total_params,
+            )
+        except Exception as exc:
+            _append_log(f"[Plot Warning] Could not generate paper plots: {exc}")
+
     start_epoch = 1
     global_step = 0
     best_top1 = -1.0
     if resume_ckpt is not None:
         model.load_state_dict(resume_ckpt["model_state_dict"])
+        if regen_head is not None and "regen_head_state_dict" in resume_ckpt and resume_ckpt["regen_head_state_dict"] is not None:
+            regen_head.load_state_dict(resume_ckpt["regen_head_state_dict"])
         if "optimizer_state_dict" in resume_ckpt:
             optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
             if use_fused:
@@ -347,18 +426,31 @@ def main() -> None:
                     g["fused"] = True
         if "scheduler_state_dict" in resume_ckpt:
             scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
-        if ema is not None and "ema_state_dict" in resume_ckpt:
-            ema.ema.load_state_dict(resume_ckpt["ema_state_dict"])
-        if plasticity is not None and "plasticity_state" in resume_ckpt:
-            plasticity.load_state_dict(resume_ckpt["plasticity_state"])
         start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
         global_step = int(resume_ckpt.get("global_step", (start_epoch - 1) * opt_steps_per_epoch))
-        best_top1 = float(resume_ckpt.get("val_top1", -1.0))
-        print(
-            f"Resumed MorphoPDENet from {args.resume} at epoch {start_epoch} "
-            f"(step={global_step:,d}, best_top1={best_top1*100:.2f}%)",
-            flush=True,
+        if ema is not None and "ema_state_dict" in resume_ckpt:
+            ema.ema.load_state_dict(resume_ckpt["ema_state_dict"])
+            # CRITICAL: restore ema.updates so decay does NOT reset to 0 (preventing EMA wipeout!)
+            ema.updates = int(resume_ckpt.get("ema_updates", global_step))
+        if plasticity is not None and "plasticity_state" in resume_ckpt and resume_ckpt["plasticity_state"] is not None:
+            plasticity.load_state_dict(resume_ckpt["plasticity_state"])
+        best_top1 = max(
+            float(resume_ckpt.get("best_top1", -1.0)),
+            float(resume_ckpt.get("val_top1", -1.0)),
         )
+        best_ckpt_path = save_dir / "best_morphopde.pt"
+        if best_ckpt_path.exists():
+            try:
+                b_ck = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
+                best_top1 = max(best_top1, float(b_ck.get("val_top1", -1.0)))
+            except Exception:
+                pass
+        resume_msg = (
+            f"Resumed MorphoPDENet from {args.resume} at epoch {start_epoch} "
+            f"(step={global_step:,d}, ema_updates={ema.updates if ema else 0:,d}, best_top1={best_top1*100:.2f}%)"
+        )
+        print(resume_msg, flush=True)
+        _append_log(resume_msg)
 
     class _RegenFastStep(nn.Module):
         def __init__(self, head: PDERegenerationHead, student: MorphoPDENet, target: MorphoPDENet) -> None:
@@ -403,19 +495,21 @@ def main() -> None:
     bs_str = f"{args.batch_size}x{grad_accum}={eff_bs}" if grad_accum > 1 else f"{args.batch_size}"
     plast_mode = "OFF" if plasticity is None else ("FIXED" if args.fixed_milestones else "CONTINUOUS")
     res_str = f"128->160->{args.img_size}" if (args.prog_res and args.img_size >= 192) else f"{args.img_size}"
-    print(
+    init_gflops = model.estimate_gflops(args.img_size)
+    hdr_msg = (
         f"Training RG-MorphoPDENet ({args.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| total={model.total_parameter_count():,d}/{cfg.max_total_params:,d} "
+        f"| GFLOPs={init_gflops:.3f}/{cfg.max_gflops:.2f} "
         f"| img={res_str} | bs={bs_str} | classes={num_classes} "
         f"| Plasticity={plast_mode} | Regen={'ON:' + str(args.regen_weight) if regen_head else 'OFF'} "
         f"| OfflineKD={'ON' if has_offline_kd else 'OFF'} | 3Aug={'ON:' + str(args.three_aug_prob) if use_gpu_aug else 'OFF'} "
         f"| Compile={'ON' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
-        f"| {cfg.summary()}",
-        flush=True,
+        f"| {cfg.summary()}"
     )
+    print(hdr_msg, flush=True)
+    _append_log("=" * 90)
+    _append_log(hdr_msg)
 
-    save_dir = Path(args.save_dir)
-    save_dir.mkdir(parents=True, exist_ok=True)
     is_tty = sys.stdout.isatty()
     t_train_start = time.perf_counter()
 
@@ -590,19 +684,22 @@ def main() -> None:
                     )
                     if ev_step is not None:
                         # Safely re-wrap torch.compile ONLY when architecture shapes actually mutated
-                        if use_compile and any(a != "homeostasis_stable" for a in ev_step.actions):
+                        if use_compile and any(
+                            not a.startswith(("homeostasis_stable", "baldwin_assimilate")) for a in ev_step.actions
+                        ):
                             train_model, compiled_regen = _rebuild_compiled()
                         plasticity.save_history(save_dir / "plasticity_history.json")
                         pre = "\r" if is_tty else ""
                         eol = "\033[K" if is_tty else ""
-                        print(
-                            f"{pre}  [Autopoietic Evolution @ Ep {epoch:03d} step={global_step:,d} | "
+                        ev_msg = (
+                            f"[Autopoietic Evolution @ Ep {epoch:03d} step={global_step:,d} | "
                             f"{ev_step.phase.upper()} | {ev_step.trigger}] "
                             f"actions={', '.join(ev_step.actions)} | "
                             f"total={ev_step.total_params:,d}/{ev_step.envelope_budget:,d} "
-                            f"(cap {cfg.max_total_params:,d}) | {model.config.summary()}{eol}",
-                            flush=True,
+                            f"(cap {cfg.max_total_params:,d}, {ev_step.gflops:.3f}G) | {model.config.summary()}"
                         )
+                        print(f"{pre}  {ev_msg}{eol}", flush=True)
+                        _append_log(f"  {ev_msg}")
 
                 if is_tty:
                     elapsed = t_done - t0
@@ -633,6 +730,7 @@ def main() -> None:
                     )
 
         train_loss = float(running_loss_t.item()) / max(actual_steps, 1)
+        regen_loss_ep = float(running_regen_t.item()) / max(actual_steps, 1) if regen_head is not None else 0.0
 
         # Validation Top-1 & Top-5
         eval_model = ema.ema if ema is not None else model
@@ -673,12 +771,37 @@ def main() -> None:
         dt = time.perf_counter() - t0
         done_ep = max(1, epoch - start_epoch + 1)
         rem_eta = ((time.perf_counter() - t_train_start) / done_ep) * max(0, args.epochs - epoch)
+        ep_lr = float(optimizer.param_groups[0]["lr"])
+        ep_params = int(model.total_parameter_count())
+        ep_gflops = float(model.estimate_gflops(args.img_size))
+        ep_dna = model.config.summary()
+        is_new_best = val_top1 >= best_top1
+        if is_new_best:
+            best_top1 = val_top1
+
         prefix = "\r" if is_tty else ""
         eol = "\033[K" if is_tty else ""
-        print(
-            f"{prefix}Epoch {epoch:03d}/{args.epochs:03d} ({format_duration(dt)}, rem={format_duration(rem_eta)}) | "
-            f"loss={train_loss:.4f} | val_loss={val_loss:.4f} | Top1={val_top1*100:.2f}% | Top5={val_top5*100:.2f}%{eol}",
-            flush=True,
+        ep_line = (
+            f"Epoch {epoch:03d}/{args.epochs:03d} ({format_duration(dt)}, rem={format_duration(rem_eta)}) | "
+            f"lr={ep_lr:.2e} | loss={train_loss:.4f} | val_loss={val_loss:.4f} | "
+            f"Top1={val_top1*100:.2f}% | Top5={val_top5*100:.2f}% | Best={best_top1*100:.2f}% | "
+            f"params={ep_params:,d} ({ep_gflops:.3f}G)"
+        )
+        print(f"{prefix}{ep_line}{eol}", flush=True)
+        _append_log(f"{ep_line} | {ep_dna}")
+        _append_metrics_csv(
+            ep=epoch,
+            lr_val=ep_lr,
+            tr_loss=train_loss,
+            reg_l=regen_loss_ep,
+            v_loss=val_loss,
+            v_t1=val_top1,
+            v_t5=val_top5,
+            b_t1=best_top1,
+            n_params=ep_params,
+            gf=ep_gflops,
+            ep_sec=dt,
+            dna_str=ep_dna,
         )
 
         # Save checkpoints BEFORE ontogenetic mutation so best_morphopde.pt matches evaluated weights!
@@ -689,17 +812,19 @@ def main() -> None:
             "num_classes": num_classes,
             "val_top1": val_top1,
             "val_top5": val_top5,
+            "best_top1": best_top1,
+            "ema_updates": ema.updates if ema is not None else 0,
             "model_state_dict": model.state_dict(),
             "ema_state_dict": eval_model.state_dict(),
             "backbone_state_dict": eval_model.backbone_state_dict(),
+            "regen_head_state_dict": regen_head.state_dict() if regen_head is not None else None,
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
             "plasticity_state": plasticity.state_dict() if plasticity is not None else None,
         }
         torch.save(last_ckpt, save_dir / "last_morphopde.pt")
 
-        if val_top1 >= best_top1:
-            best_top1 = val_top1
+        if is_new_best:
             torch.save(
                 {
                     "epoch": epoch,
@@ -713,26 +838,37 @@ def main() -> None:
                 save_dir / "best_morphopde.pt",
             )
 
+        # Refresh publication-grade training & evolution plots every 10 epochs and at final epoch
+        if epoch % 10 == 0 or epoch == args.epochs:
+            _try_export_plots()
+
         # Fixed-epoch milestone fallback (only active when --fixed-milestones is requested)
         if plasticity is not None and not plasticity.continuous_mode:
             event = plasticity.maybe_evolve(epoch, model=model, optimizer=optimizer, ema=ema)
             if event is not None:
-                if use_compile and any(a != "homeostasis_stable" for a in event.actions):
+                if use_compile and any(
+                    not a.startswith(("homeostasis_stable", "baldwin_assimilate")) for a in event.actions
+                ):
                     train_model, compiled_regen = _rebuild_compiled()
                 plasticity.save_history(save_dir / "plasticity_history.json")
-                print(
-                    f"  [Ontogenetic Plasticity @ Ep {epoch:03d} | {event.phase.upper()}] "
+                ev_msg = (
+                    f"[Ontogenetic Plasticity @ Ep {epoch:03d} | {event.phase.upper()}] "
                     f"actions={', '.join(event.actions)} | total={event.total_params:,d}/{cfg.max_total_params:,d} "
-                    f"| {model.config.summary()}",
-                    flush=True,
+                    f"({event.gflops:.3f}G) | {model.config.summary()}"
                 )
+                print(f"  {ev_msg}", flush=True)
+                _append_log(f"  {ev_msg}")
 
     (save_dir / "final_pde_config.json").write_text(model.config.to_json(), encoding="utf-8")
-    print(
-        f"\nMorphoPDENet training complete! Best Val Top-1 = {best_top1*100:.2f}% | "
-        f"Final DNA: {model.config.summary()} | Saved: {save_dir / 'best_morphopde.pt'}",
-        flush=True,
+    _try_export_plots()
+    done_msg = (
+        f"MorphoPDENet training complete! Best Val Top-1 = {best_top1*100:.2f}% | "
+        f"Final Params = {model.total_parameter_count():,d} ({model.estimate_gflops(args.img_size):.3f}G) | "
+        f"Final DNA: {model.config.summary()} | Saved: {save_dir / 'best_morphopde.pt'} | "
+        f"Logs: {log_txt_path} | Plots: {save_dir / 'plots'}"
     )
+    print(f"\n{done_msg}", flush=True)
+    _append_log(done_msg)
 
 
 if __name__ == "__main__":

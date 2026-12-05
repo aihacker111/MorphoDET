@@ -24,14 +24,14 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 
-from morphodet.pde.operator import DampedWaveMorphoPDE, StepEpigeneticLoRA
+from morphodet.pde.operator import DampedWaveMorphoPDE, NonLocalChemotaxis, StepEpigeneticLoRA
 
 
 @dataclass
@@ -50,6 +50,8 @@ class PlasticityEvent:
     envelope_budget: int
     stage_residuals: List[float]
     max_svd_util: float
+    nonlocal_ranks: List[int] = field(default_factory=list)
+    gflops: float = 0.0
 
 
 def _replace_param_in_optimizer(
@@ -118,6 +120,20 @@ def _register_new_params_in_optimizer(
             continue
         target_group = decay_group if p.ndim >= 2 else no_decay_group
         target_group["params"].append(p)
+
+
+def _remove_params_from_optimizer(
+    optimizer: torch.optim.Optimizer,
+    removed_params: Sequence[nn.Parameter],
+) -> None:
+    """Safely detach pruned developmental step parameters from optimizer & state."""
+    if not removed_params:
+        return
+    rem_ids = {id(p) for p in removed_params}
+    for group in optimizer.param_groups:
+        group["params"] = [p for p in group["params"] if id(p) not in rem_ids]
+    for p in removed_params:
+        optimizer.state.pop(p, None)
 
 
 @torch.no_grad()
@@ -233,6 +249,112 @@ def _resize_lora_module(
             _register_new_params_in_optimizer(optimizer, [new_gate.weight, new_gate.bias])
 
 
+@torch.no_grad()
+def _resize_nonlocal_module(
+    nl_op: NonLocalChemotaxis,
+    new_rank: int,
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    keep_indices: Optional[torch.Tensor] = None,
+) -> None:
+    """Zero-shock Orthogonal Neurogenesis or energy-preserving Pruning for ``NonLocalChemotaxis``."""
+    old_rank = nl_op.rank
+    if new_rank == old_rank or new_rank < 0:
+        return
+
+    old_q, old_k, old_v, old_g, old_o = (
+        nl_op.q_proj,
+        nl_op.k_proj,
+        nl_op.v_proj,
+        nl_op.mode_gate,
+        nl_op.out_proj,
+    )
+    device = old_v.device if old_v is not None else nl_op.log_temp.device
+    dtype = old_v.dtype if old_v is not None else nl_op.log_temp.dtype
+
+    if new_rank == 0:
+        nl_op.rank = 0
+        for name, old_p in (
+            ("q_proj", old_q),
+            ("k_proj", old_k),
+            ("v_proj", old_v),
+            ("mode_gate", old_g),
+            ("out_proj", old_o),
+        ):
+            nl_op.register_parameter(name, None)
+            if optimizer is not None and old_p is not None:
+                _remove_params_from_optimizer(optimizer, [old_p])
+        return
+
+    new_q_d = torch.empty((new_rank, nl_op.channels), device=device, dtype=dtype)
+    new_k_d = torch.empty((new_rank, nl_op.channels), device=device, dtype=dtype)
+    new_v_d = torch.empty((new_rank, nl_op.channels), device=device, dtype=dtype)
+    new_g_d = torch.zeros((new_rank,), device=device, dtype=dtype)
+    new_o_d = torch.zeros((nl_op.channels, new_rank), device=device, dtype=dtype)
+    nn.init.kaiming_uniform_(new_q_d, a=math.sqrt(5))
+    nn.init.kaiming_uniform_(new_k_d, a=math.sqrt(5))
+    nn.init.kaiming_uniform_(new_v_d, a=math.sqrt(5))
+
+    sel_idx: Optional[torch.Tensor] = None
+    if old_rank > 0 and old_q is not None and old_k is not None and old_v is not None and old_o is not None:
+        # Exact 1/r scale compensation: (1/r_new) * (r_new/r_old * W_o_old) == (1/r_old) * W_o_old!
+        scale_comp = float(new_rank) / float(old_rank)
+        if new_rank > old_rank:
+            dn = new_rank - old_rank
+            new_q_d[:old_rank].copy_(old_q)
+            new_q_d[old_rank:].copy_(_orthogonal_complement_rows(old_q, dn))
+            new_k_d[:old_rank].copy_(old_k)
+            new_k_d[old_rank:].copy_(_orthogonal_complement_rows(old_k, dn))
+            new_v_d[:old_rank].copy_(old_v)
+            new_v_d[old_rank:].copy_(_orthogonal_complement_rows(old_v, dn))
+            if old_g is not None:
+                new_g_d[:old_rank].copy_(old_g)
+            else:
+                new_g_d[:old_rank].fill_(1.0)
+            new_o_d[:, :old_rank].copy_(old_o * scale_comp)
+            # Zero newborn mode_gate & out_proj columns -> exact <1e-6 0-shock preservation!
+        else:
+            if keep_indices is None:
+                energies = nl_op.column_energies()
+                sel_idx = torch.topk(energies, k=new_rank, largest=True).indices.sort().values
+            else:
+                sel_idx = keep_indices.to(device=device)
+            new_q_d.copy_(old_q.index_select(0, sel_idx))
+            new_k_d.copy_(old_k.index_select(0, sel_idx))
+            new_v_d.copy_(old_v.index_select(0, sel_idx))
+            if old_g is not None:
+                new_g_d.copy_(old_g.index_select(0, sel_idx))
+            else:
+                new_g_d.fill_(1.0)
+            new_o_d.copy_(old_o.index_select(1, sel_idx) * scale_comp)
+    else:
+        new_g_d.fill_(1.0)
+
+    new_q = nn.Parameter(new_q_d)
+    new_k = nn.Parameter(new_k_d)
+    new_v = nn.Parameter(new_v_d)
+    new_g = nn.Parameter(new_g_d)
+    new_o = nn.Parameter(new_o_d)
+    nl_op.rank = new_rank
+    nl_op.q_proj = new_q
+    nl_op.k_proj = new_k
+    nl_op.v_proj = new_v
+    nl_op.mode_gate = new_g
+    nl_op.out_proj = new_o
+
+    if optimizer is not None:
+        if old_q is not None and old_k is not None and old_v is not None and old_o is not None:
+            _replace_param_in_optimizer(optimizer, old_q, new_q, keep_indices=sel_idx, dim_to_resize=0)
+            _replace_param_in_optimizer(optimizer, old_k, new_k, keep_indices=sel_idx, dim_to_resize=0)
+            _replace_param_in_optimizer(optimizer, old_v, new_v, keep_indices=sel_idx, dim_to_resize=0)
+            if old_g is not None:
+                _replace_param_in_optimizer(optimizer, old_g, new_g, keep_indices=sel_idx, dim_to_resize=0)
+            else:
+                _register_new_params_in_optimizer(optimizer, [new_g])
+            _replace_param_in_optimizer(optimizer, old_o, new_o, keep_indices=sel_idx, dim_to_resize=1)
+        else:
+            _register_new_params_in_optimizer(optimizer, [new_q, new_k, new_v, new_g, new_o])
+
+
 class OntogeneticPlasticityController:
     """Autonomous Multi-Scale Continuous Intra-Epoch Self-Evolution Controller."""
 
@@ -248,15 +370,25 @@ class OntogeneticPlasticityController:
         min_rank: int = 4,
         max_rank: int = 28,
         rank_delta: int = 4,
-        max_stage_steps: Tuple[int, int, int, int] = (3, 4, 7, 6),
+        min_stage_steps: Tuple[int, int, int, int] = (1, 1, 3, 3),
+        max_stage_steps: Tuple[int, int, int, int] = (2, 3, 7, 6),
+        min_nonlocal_rank: int = 8,
+        max_nonlocal_ranks: Tuple[int, int, int, int] = (0, 0, 48, 64),
+        nonlocal_delta: int = 8,
+        max_gflops: float = 0.0,
+        flops_penalty: float = 0.35,
         prune_energy_ratio: float = 0.08,
         grow_util_thresh: float = 0.85,
         sat_trigger_thresh: float = 0.88,
         residual_grow_thresh: float = 0.22,
+        residual_prune_thresh: float = 0.008,
+        baldwin_gate_thresh: float = 0.05,
         milestones: Optional[Sequence[int]] = None,
     ) -> None:
         self.total_epochs = max(1, int(total_epochs))
         self.max_total_params = int(max_total_params)
+        self.max_gflops = float(max_gflops)
+        self.flops_penalty = float(flops_penalty)
         self.total_steps = max(0, int(total_steps))
         self.warmup_steps = max(0, int(warmup_steps))
         self.plateau_rel_thresh = float(plateau_rel_thresh)
@@ -286,11 +418,17 @@ class OntogeneticPlasticityController:
         self.min_rank = int(min_rank)
         self.max_rank = int(max_rank)
         self.rank_delta = int(rank_delta)
+        self.min_stage_steps = tuple(int(x) for x in min_stage_steps)
         self.max_stage_steps = tuple(int(x) for x in max_stage_steps)
+        self.min_nonlocal_rank = int(min_nonlocal_rank)
+        self.max_nonlocal_ranks = tuple(int(x) for x in max_nonlocal_ranks)
+        self.nonlocal_delta = int(nonlocal_delta)
         self.prune_energy_ratio = float(prune_energy_ratio)
         self.grow_util_thresh = float(grow_util_thresh)
         self.sat_trigger_thresh = float(sat_trigger_thresh)
         self.residual_grow_thresh = float(residual_grow_thresh)
+        self.residual_prune_thresh = float(residual_prune_thresh)
+        self.baldwin_gate_thresh = float(baldwin_gate_thresh)
 
         if milestones is not None:
             self.milestones = sorted(set(int(m) for m in milestones if 1 <= m <= total_epochs))
@@ -310,6 +448,9 @@ class OntogeneticPlasticityController:
         self._last_evolve_step: int = -10**9
         self._step_last_grown: Dict[Tuple[int, int], int] = {}
         self._step_last_pruned: Dict[Tuple[int, int], int] = {}
+        self._nl_last_grown: Dict[int, int] = {}
+        self._nl_last_pruned: Dict[int, int] = {}
+        self._stage_last_depth_change: Dict[int, int] = {}
         self._loss_fast: Optional[float] = None
         self._loss_slow: Optional[float] = None
         self._loss_obs_count: int = 0
@@ -328,6 +469,9 @@ class OntogeneticPlasticityController:
             "last_evolve_step": self._last_evolve_step,
             "step_last_grown": {f"{s}:{t}": int(v) for (s, t), v in self._step_last_grown.items()},
             "step_last_pruned": {f"{s}:{t}": int(v) for (s, t), v in self._step_last_pruned.items()},
+            "nl_last_grown": {str(s): int(v) for s, v in self._nl_last_grown.items()},
+            "nl_last_pruned": {str(s): int(v) for s, v in self._nl_last_pruned.items()},
+            "stage_last_depth_change": {str(s): int(v) for s, v in self._stage_last_depth_change.items()},
             "loss_fast": self._loss_fast,
             "loss_slow": self._loss_slow,
             "loss_obs_count": self._loss_obs_count,
@@ -350,6 +494,11 @@ class OntogeneticPlasticityController:
             parts = str(k).split(":")
             if len(parts) == 2:
                 self._step_last_pruned[(int(parts[0]), int(parts[1]))] = int(v)
+        self._nl_last_grown = {int(k): int(v) for k, v in state.get("nl_last_grown", {}).items()}
+        self._nl_last_pruned = {int(k): int(v) for k, v in state.get("nl_last_pruned", {}).items()}
+        self._stage_last_depth_change = {
+            int(k): int(v) for k, v in state.get("stage_last_depth_change", {}).items()
+        }
         self._loss_fast = state.get("loss_fast")
         self._loss_slow = state.get("loss_slow")
         self._loss_obs_count = int(state.get("loss_obs_count", 0))
@@ -411,8 +560,47 @@ class OntogeneticPlasticityController:
         per_rank_out = h + c + hm + 1
         return delta_rank * (per_rank_in + per_rank_out)
 
+    @staticmethod
+    def _estimate_rank_delta_gflops(stage_idx: int, pde: DampedWaveMorphoPDE, delta_rank: int, img_size: int = 224) -> float:
+        hw = (img_size / float(2 ** (stage_idx + 2))) ** 2
+        c = pde.channels
+        h = pde.reaction.hidden
+        macs = delta_rank * ((c + 2 * h) + (h + c)) * hw
+        return float(2.0 * macs / 1e9)
+
+    @staticmethod
+    def _estimate_nonlocal_delta_params(pde: DampedWaveMorphoPDE, delta_rank: int) -> int:
+        return int((4 * pde.channels + 1) * delta_rank)
+
+    @staticmethod
+    def _estimate_nonlocal_delta_gflops(stage_idx: int, pde: DampedWaveMorphoPDE, delta_rank: int, img_size: int = 224) -> float:
+        hw = (img_size / float(2 ** (stage_idx + 2))) ** 2
+        c = pde.channels
+        r0 = pde.nonlocal_op.rank
+        r1 = r0 + delta_rank
+        d_macs = pde.num_steps * (4 * c * delta_rank * hw + 2 * (r1 * r1 - r0 * r0) * hw)
+        return float(2.0 * d_macs / 1e9)
+
     def _estimate_step_params(self, pde: DampedWaveMorphoPDE, rank: int) -> int:
-        return 3 * pde.channels + self._estimate_rank_delta_params(pde, rank) + 2
+        return 4 * pde.channels + self._estimate_rank_delta_params(pde, rank) + 2
+
+    @staticmethod
+    def _estimate_step_gflops(stage_idx: int, pde: DampedWaveMorphoPDE, rank: int, img_size: int = 224) -> float:
+        hw = (img_size / float(2 ** (stage_idx + 2))) ** 2
+        c = pde.channels
+        h = pde.reaction.hidden
+        k2 = pde.diffusion.kernel_size ** 2
+        g = pde.diffusion.num_groups
+        diff_calls = 2 if pde.use_strang else 1
+        diff_macs = diff_calls * (c * k2 + g * 9) * hw
+        nl_r = pde.nonlocal_op.rank
+        nl_macs = (4 * c * nl_r * hw + 2 * nl_r * nl_r * hw) if nl_r > 0 else 0.0
+        react_macs = (c * 2 * h + h * c + rank * (c + 2 * h + h + c)) * hw
+        return float(2.0 * (diff_macs + nl_macs + react_macs) / 1e9)
+
+    def _metabolic_fitness(self, svd_util: float, delta_gflops: float) -> float:
+        """FLOPs-aware Metabolic Fitness: prefers deep semantic stages over costly high-res stages."""
+        return float(svd_util) / (1.0 + self.flops_penalty * (max(0.0, delta_gflops) / 0.01))
 
     def _run_surgery(
         self,
@@ -430,22 +618,29 @@ class OntogeneticPlasticityController:
         ema_stages: Optional[nn.ModuleList] = getattr(ema_model, "stages", None) if ema_model is not None else None
         cfg = model.config  # type: ignore[attr-defined]
 
+        has_res = [len(b) > 0 for b in self._stage_res]
         mean_res = [sum(b) / max(len(b), 1) if b else 0.0 for b in self._stage_res]
         cur_total = int(model.total_parameter_count())  # type: ignore[attr-defined]
+        cur_gflops = float(model.estimate_gflops(224)) if hasattr(model, "estimate_gflops") else 0.0
+        raw_gf_cap = self.max_gflops if self.max_gflops > 0.0 else float(getattr(cfg, "max_gflops", 0.0))
+        gflops_cap = raw_gf_cap if raw_gf_cap > 0.0 else float("inf")
 
         # Measure exact Eckart-Young-Mirsky SVD utilization across ALL (stage, step) pairs
-        svd_utils: List[Tuple[int, int, float]] = []
+        svd_utils: List[Tuple[int, int, float, float]] = []
         for s_idx, pde in enumerate(stages):
+            dgf = self._estimate_rank_delta_gflops(s_idx, pde, self.rank_delta)
             for t_idx in range(pde.num_steps):
                 u_val = 0.5 * (
                     pde.reaction.epi_in[t_idx].effective_rank_utilization()
                     + pde.reaction.epi_out[t_idx].effective_rank_utilization()
                 )
-                svd_utils.append((s_idx, t_idx, u_val))
-        max_util = max((u for _, _, u in svd_utils), default=0.0)
+                fitness = self._metabolic_fitness(u_val, dgf)
+                svd_utils.append((s_idx, t_idx, u_val, fitness))
+        max_util = max((u for _, _, u, _ in svd_utils), default=0.0)
 
         actions: List[str] = []
         pruned_this_event: set[Tuple[int, int]] = set()
+        nl_pruned_this_event: set[int] = set()
 
         # ------------------------------------------------------------------
         # 1. SYNAPTIC PRUNING across all 4 scales (respects newborn grace period)
@@ -479,21 +674,55 @@ class OntogeneticPlasticityController:
                             ema_stages[s_idx].reaction.epi_out[t_idx], r_new, optimizer=None, keep_indices=keep_idx
                         )
                     cur_total -= self._estimate_rank_delta_params(pde, r_cur - r_new)
+                    cur_gflops = max(0.0, cur_gflops - self._estimate_rank_delta_gflops(s_idx, pde, r_cur - r_new))
                     pruned_this_event.add((s_idx, t_idx))
                     self._step_last_pruned[(s_idx, t_idx)] = global_step
                     actions.append(f"prune(s{s_idx}.t{t_idx}:{r_cur}->{r_new})")
 
         # ------------------------------------------------------------------
-        # 2. ORTHOGONAL NEUROGENESIS: Grow top SVD-saturated (stage, step) slots
-        #    Anti-ping-pong: never regrow a slot pruned in this event or in cooldown.
-        #    Anti-starvation: reserve headroom for high-SVD deeper stages (s2/s3)
-        #    instead of letting cheaper lower-SVD early stages steal envelope budget!
+        # 1B. BI-DIRECTIONAL DEPTH PRUNING (reclaim redundant steps after 25% maturation)
         # ------------------------------------------------------------------
-        svd_utils.sort(key=lambda item: (round(item[2], 3), item[0]), reverse=True)
+        allow_depth_prune = (not self.continuous_mode) or (global_step >= int(round(self.total_steps * 0.25)))
+        for s_idx in ((1, 2, 3) if allow_depth_prune else ()):
+            if not has_res[s_idx] or mean_res[s_idx] >= self.residual_prune_thresh:
+                continue
+            if cfg.stage_steps[s_idx] <= self.min_stage_steps[s_idx]:
+                continue
+            last_dc = self._stage_last_depth_change.get(s_idx, -10**9)
+            if self.continuous_mode and (global_step - last_dc) < self.grace_steps:
+                continue
+            pde = stages[s_idx]
+            rem_idx = pde.num_steps - 1
+            rem_r = pde.reaction.epi_in[rem_idx].rank
+            freed_p = self._estimate_step_params(pde, rem_r)
+            freed_gf = self._estimate_step_gflops(s_idx, pde, rem_r)
+            rem_params = pde.remove_developmental_step(rem_idx)
+            if rem_params:
+                _remove_params_from_optimizer(optimizer, rem_params)
+                cfg.stage_steps[s_idx] -= 1
+                if ema_stages is not None and ema_model is not None:
+                    ema_stages[s_idx].remove_developmental_step(rem_idx)
+                    ema_model.config.stage_steps[s_idx] = cfg.stage_steps[s_idx]
+                cur_total -= freed_p
+                cur_gflops = max(0.0, cur_gflops - freed_gf)
+                self._stage_last_depth_change[s_idx] = global_step
+                actions.append(
+                    f"prune_depth(s{s_idx}:{cfg.stage_steps[s_idx]+1}->{cfg.stage_steps[s_idx]}, res={mean_res[s_idx]:.3f})"
+                )
+                break
+
+        # ------------------------------------------------------------------
+        # 2. METABOLIC ORTHOGONAL NEUROGENESIS (FLOPs-aware Fitness Ranking)
+        #    Anti-ping-pong: never regrow a slot pruned in this event or in cooldown.
+        #    Anti-starvation: reserve headroom for high-SVD deeper stages (s2/s3)!
+        # ------------------------------------------------------------------
+        svd_utils.sort(key=lambda item: (round(item[3], 3), item[0]), reverse=True)
         grew_count = 0
-        for s_idx, t_idx, u_val in svd_utils:
+        for s_idx, t_idx, u_val, _fit in svd_utils:
             if grew_count >= 2:
                 break
+            if t_idx >= stages[s_idx].num_steps:
+                continue
             if u_val < self.grow_util_thresh:
                 continue
             if (s_idx, t_idx) in pruned_this_event:
@@ -506,11 +735,18 @@ class OntogeneticPlasticityController:
             if r_cur + self.rank_delta > self.max_rank:
                 continue
             cost = self._estimate_rank_delta_params(pde, self.rank_delta)
+            dgf = self._estimate_rank_delta_gflops(s_idx, pde, self.rank_delta)
+            if cur_gflops + dgf > gflops_cap:
+                continue
             if cur_total + cost > budget_cap:
                 # Anti-starvation reservation: if a strongly saturated semantic bottleneck
                 # still fits the global cap but is waiting on the concave envelope, pause
                 # rather than letting cheaper low-SVD stages consume the headroom!
-                if (not is_crystallizing) and (u_val >= self.sat_trigger_thresh) and (cur_total + cost <= self.max_total_params):
+                if (
+                    (not is_crystallizing)
+                    and (u_val >= self.sat_trigger_thresh)
+                    and (cur_total + cost <= self.max_total_params)
+                ):
                     break
                 continue
 
@@ -521,24 +757,90 @@ class OntogeneticPlasticityController:
                 _resize_lora_module(ema_stages[s_idx].reaction.epi_in[t_idx], r_new, optimizer=None)
                 _resize_lora_module(ema_stages[s_idx].reaction.epi_out[t_idx], r_new, optimizer=None)
             cur_total += cost
+            cur_gflops += dgf
             grew_count += 1
             self._step_last_grown[(s_idx, t_idx)] = global_step
             actions.append(f"orth_grow(s{s_idx}.t{t_idx}:{r_cur}->{r_new}, svd={u_val:.2f})")
 
         # ------------------------------------------------------------------
+        # 2B. NON-LOCAL CHEMOTAXIS RANK EVOLUTION on Omega_16 (s=2) & Omega_32 (s=3)
+        # ------------------------------------------------------------------
+        for s_idx in (3, 2):
+            pde = stages[s_idx]
+            nl_op = getattr(pde, "nonlocal_op", None)
+            if nl_op is None or nl_op.rank == 0:
+                continue
+            # Prune dead non-local spectral modes first
+            last_nlg = self._nl_last_grown.get(s_idx, -10**9)
+            if (not self.continuous_mode or (global_step - last_nlg) >= self.grace_steps) and (
+                nl_op.rank - self.nonlocal_delta >= self.min_nonlocal_rank
+            ):
+                e_nl = nl_op.column_energies()
+                if e_nl.numel() == nl_op.rank and float(e_nl.mean().item()) > 1e-8:
+                    e_norm = e_nl / (e_nl.mean() + 1e-6)
+                    weak_nl = int((e_norm < self.prune_energy_ratio).sum().item())
+                    if weak_nl >= self.nonlocal_delta:
+                        r_old = nl_op.rank
+                        r_new = max(self.min_nonlocal_rank, r_old - self.nonlocal_delta)
+                        keep_nl = torch.topk(e_norm, k=r_new, largest=True).indices.sort().values
+                        _resize_nonlocal_module(nl_op, r_new, optimizer=optimizer, keep_indices=keep_nl)
+                        if ema_stages is not None:
+                            _resize_nonlocal_module(ema_stages[s_idx].nonlocal_op, r_new, optimizer=None, keep_indices=keep_nl)
+                        cur_total -= self._estimate_nonlocal_delta_params(pde, r_old - r_new)
+                        cur_gflops = max(0.0, cur_gflops - self._estimate_nonlocal_delta_gflops(s_idx, pde, r_old - r_new))
+                        nl_pruned_this_event.add(s_idx)
+                        self._nl_last_pruned[s_idx] = global_step
+                        actions.append(f"nl_prune(s{s_idx}:{r_old}->{r_new})")
+
+        nl_grew = False
+        for s_idx in (3, 2):
+            if nl_grew or s_idx in nl_pruned_this_event:
+                continue
+            pde = stages[s_idx]
+            nl_op = getattr(pde, "nonlocal_op", None)
+            if nl_op is None or self.max_nonlocal_ranks[s_idx] <= 0:
+                continue
+            last_nlp = self._nl_last_pruned.get(s_idx, -10**9)
+            if self.continuous_mode and (global_step - last_nlp) < self.grace_steps:
+                continue
+            r_cur = nl_op.rank
+            if r_cur <= 0 or r_cur + self.nonlocal_delta > self.max_nonlocal_ranks[s_idx]:
+                continue
+            u_nl = nl_op.effective_rank_utilization()
+            max_util = max(max_util, u_nl)
+            if u_nl < self.grow_util_thresh:
+                continue
+            nl_cost = self._estimate_nonlocal_delta_params(pde, self.nonlocal_delta)
+            nl_dgf = self._estimate_nonlocal_delta_gflops(s_idx, pde, self.nonlocal_delta)
+            if cur_total + nl_cost > budget_cap or cur_gflops + nl_dgf > gflops_cap:
+                continue
+            r_new = r_cur + self.nonlocal_delta
+            _resize_nonlocal_module(nl_op, r_new, optimizer=optimizer)
+            if ema_stages is not None:
+                _resize_nonlocal_module(ema_stages[s_idx].nonlocal_op, r_new, optimizer=None)
+            cur_total += nl_cost
+            cur_gflops += nl_dgf
+            self._nl_last_grown[s_idx] = global_step
+            actions.append(f"nl_grow(s{s_idx}:{r_cur}->{r_new}, svd={u_nl:.2f})")
+            nl_grew = True
+
+        # ------------------------------------------------------------------
         # 3. EQUILIBRIUM-DRIVEN DEPTH GROWTH on Omega_16 (s=2) or Omega_32 (s=3)
         # ------------------------------------------------------------------
-        # Prefer the higher-residual semantic scale (s=2 or s=3)
         depth_candidates = sorted([2, 3], key=lambda s: mean_res[s], reverse=True)
         for s_idx in depth_candidates:
             if mean_res[s_idx] <= self.residual_grow_thresh:
                 continue
             if cfg.stage_steps[s_idx] >= self.max_stage_steps[s_idx]:
                 continue
+            last_dc = self._stage_last_depth_change.get(s_idx, -10**9)
+            if self.continuous_mode and (global_step - last_dc) < self.grace_steps:
+                continue
             pde = stages[s_idx]
             init_r = max(self.min_rank, cfg.stage_base_ranks[s_idx] // 2)
             step_cost = self._estimate_step_params(pde, init_r)
-            if cur_total + step_cost > budget_cap:
+            step_gf = self._estimate_step_gflops(s_idx, pde, init_r)
+            if cur_total + step_cost > budget_cap or cur_gflops + step_gf > gflops_cap:
                 continue
 
             ins_idx = pde.num_steps
@@ -549,14 +851,30 @@ class OntogeneticPlasticityController:
                 ema_stages[s_idx].insert_developmental_step(ins_idx, rank=init_r)
                 ema_model.config.stage_steps[s_idx] = cfg.stage_steps[s_idx]
             cur_total += step_cost
+            cur_gflops += step_gf
             self._step_last_grown[(s_idx, ins_idx)] = global_step
+            self._stage_last_depth_change[s_idx] = global_step
             actions.append(f"grow_depth(s{s_idx}:{cfg.stage_steps[s_idx]-1}->{cfg.stage_steps[s_idx]}, res={mean_res[s_idx]:.2f})")
             break  # At most 1 depth step per evolution event
 
+        # ------------------------------------------------------------------
+        # 4. BALDWIN GENETIC ASSIMILATION at Maturation Crystallization
+        # ------------------------------------------------------------------
+        if is_crystallizing:
+            assimilated = 0
+            for s_idx, pde in enumerate(stages):
+                assimilated += pde.reaction.assimilate_baldwin(self.baldwin_gate_thresh)
+                if ema_stages is not None:
+                    ema_stages[s_idx].reaction.assimilate_baldwin(self.baldwin_gate_thresh)
+            if assimilated > 0:
+                actions.append(f"baldwin_assimilate(gates={assimilated})")
+
         # Sync config with live PDE stages
         cfg.stage_step_ranks = [pde.current_step_ranks() for pde in stages]
+        cfg.nonlocal_ranks = [pde.current_nonlocal_rank() for pde in stages]
         if ema_model is not None:
             ema_model.config.stage_step_ranks = [list(sr) for sr in cfg.stage_step_ranks]
+            ema_model.config.nonlocal_ranks = list(cfg.nonlocal_ranks)
 
         if not actions:
             actions.append("homeostasis_stable")
@@ -566,6 +884,7 @@ class OntogeneticPlasticityController:
         if is_crystallizing:
             self._crystallized = True
 
+        live_gflops = float(model.estimate_gflops(224)) if hasattr(model, "estimate_gflops") else cur_gflops
         event = PlasticityEvent(
             epoch=epoch,
             global_step=global_step,
@@ -579,6 +898,8 @@ class OntogeneticPlasticityController:
             envelope_budget=budget_cap,
             stage_residuals=[round(r, 4) for r in mean_res],
             max_svd_util=round(max_util, 3),
+            nonlocal_ranks=list(cfg.nonlocal_ranks),
+            gflops=round(live_gflops, 4),
         )
         self.history.append(event)
         return event
@@ -630,12 +951,17 @@ class OntogeneticPlasticityController:
             cur_p = int(model.total_parameter_count())  # type: ignore[attr-defined]
             best_u = 0.0
             can_afford = False
-            for pde in stages:
+            for s_idx, pde in enumerate(stages):
                 cost = self._estimate_rank_delta_params(pde, self.rank_delta)
                 if cur_p + cost <= env_budget:
                     can_afford = True
                 for m_in, m_out in zip(pde.reaction.epi_in, pde.reaction.epi_out):
                     best_u = max(best_u, 0.5 * (m_in.effective_rank_utilization() + m_out.effective_rank_utilization()))
+                nl_op = getattr(pde, "nonlocal_op", None)
+                if nl_op is not None and nl_op.rank > 0 and nl_op.rank + self.nonlocal_delta <= self.max_nonlocal_ranks[s_idx]:
+                    if cur_p + self._estimate_nonlocal_delta_params(pde, self.nonlocal_delta) <= env_budget:
+                        can_afford = True
+                    best_u = max(best_u, nl_op.effective_rank_utilization())
             if best_u >= self.sat_trigger_thresh and can_afford:
                 trigger = f"svd_saturation(util={best_u:.2f})"
 

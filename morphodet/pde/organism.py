@@ -52,6 +52,8 @@ class _MorphoPDEFieldBase(nn.Module):
                     expand_ratio=config.expand_ratio,
                     diffusion_kernel=config.diffusion_kernel,
                     step_ranks=ranks[s],
+                    use_strang=config.stage_strang[s],
+                    nonlocal_rank=config.nonlocal_ranks[s],
                 )
                 for s in range(4)
             ]
@@ -77,21 +79,31 @@ class _MorphoPDEFieldBase(nn.Module):
         return_trajectory: bool = False,
         collect_telemetry: bool = False,
         extra_steps: int = 0,
+        halt_thresh: float = 0.0,
     ) -> Dict[str, Any]:
         """Solve the 4-scale Renormalization-Group Damped-Wave Morphogenetic PDE."""
         cfg = self.config
         extra = max(0, int(extra_steps))
+        need_traj = return_trajectory or (halt_thresh > 0.0 and collect_telemetry)
 
         # Scale 0: Omega_4 (stride 4)
         u4_0 = self.stem(images)
         u4, eq0, r0, t0 = self.stages[0].integrate(
-            u4_0, num_steps=cfg.stage_steps[0], return_trajectory=return_trajectory, collect_telemetry=collect_telemetry
+            u4_0,
+            num_steps=cfg.stage_steps[0],
+            return_trajectory=need_traj,
+            collect_telemetry=collect_telemetry,
+            halt_thresh=halt_thresh,
         )
 
         # Scale 1: Omega_8 (stride 8)
         u8_0 = self.rg_down[0](u4)
         u8, eq1, r1, t1 = self.stages[1].integrate(
-            u8_0, num_steps=cfg.stage_steps[1], return_trajectory=return_trajectory, collect_telemetry=collect_telemetry
+            u8_0,
+            num_steps=cfg.stage_steps[1],
+            return_trajectory=need_traj,
+            collect_telemetry=collect_telemetry,
+            halt_thresh=halt_thresh,
         )
 
         # Scale 2: Omega_16 (stride 16) — primary semantic/object scale
@@ -99,8 +111,9 @@ class _MorphoPDEFieldBase(nn.Module):
         u16, eq2, r2, t2 = self.stages[2].integrate(
             u16_0,
             num_steps=cfg.stage_steps[2] + extra,
-            return_trajectory=return_trajectory,
+            return_trajectory=need_traj,
             collect_telemetry=collect_telemetry,
+            halt_thresh=halt_thresh,
         )
 
         # Scale 3: Omega_32 (stride 32) — macro semantic manifold
@@ -108,8 +121,9 @@ class _MorphoPDEFieldBase(nn.Module):
         u32, eq3, r3, t3 = self.stages[3].integrate(
             u32_0,
             num_steps=cfg.stage_steps[3] + extra,
-            return_trajectory=return_trajectory,
+            return_trajectory=need_traj,
             collect_telemetry=collect_telemetry,
+            halt_thresh=halt_thresh,
         )
 
         eq_total = 0.25 * (eq0 + eq1 + eq2 + eq3)
@@ -121,6 +135,9 @@ class _MorphoPDEFieldBase(nn.Module):
                 r2[-1] if r2 else 0.0,
                 r3[-1] if r3 else 0.0,
             ]
+            telemetry["stage_step_residuals"] = [r0, r1, r2, r3]
+            if need_traj:
+                telemetry["steps_executed"] = [len(t0), len(t1), len(t2), len(t3)]
 
         return {
             "fields": (u4, u8, u16, u32),
@@ -143,8 +160,49 @@ class _MorphoPDEFieldBase(nn.Module):
     def total_parameter_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
+    def estimate_gflops(self, img_size: int = 224) -> float:
+        """Analytical deployed GFLOPs (2 * MACs / 1e9) at ``img_size x img_size`` (0 runtime cost)."""
+        macs = 0.0
+        # 1. Reparameterized 3-layer RetinaStem
+        c0 = self.config.stage_channels[0]
+        mid_c = max(16, int(round(c0 * 0.75 / 8.0)) * 8)
+        h2 = img_size / 2.0
+        h4 = img_size / 4.0
+        macs += (3 * mid_c * 9) * (h2 * h2)
+        macs += (mid_c * c0 * 9) * (h4 * h4)
+        macs += (c0 * c0 * 9) * (h4 * h4)
+
+        # 2. 3 RGCoarseGrain transitions
+        chs = self.config.stage_channels
+        for s in range(3):
+            hs = img_size / float(2 ** (s + 3))
+            macs += (chs[s] * 9 + chs[s] * chs[s + 1]) * (hs * hs)
+
+        # 3. 4 RG-MorphoPDE stages
+        for s, pde in enumerate(self.stages):
+            hs = img_size / float(2 ** (s + 2))
+            hw = hs * hs
+            c = pde.channels
+            h_dim = pde.reaction.hidden
+            k2 = pde.diffusion.kernel_size ** 2
+            g = pde.diffusion.num_groups
+            diff_calls = 2 if pde.use_strang else 1
+            diff_macs = diff_calls * (c * k2 + g * 9) * hw
+            nl_r = pde.nonlocal_op.rank
+            nl_macs = (4 * c * nl_r * hw + 2 * nl_r * nl_r * hw) if nl_r > 0 else 0.0
+            base_react_macs = (c * (2 * h_dim) + h_dim * c) * hw
+            for t in range(pde.num_steps):
+                r_t = pde.reaction.epi_in[t].rank
+                lora_macs = ((c * r_t + r_t * 2 * h_dim) + (h_dim * r_t + r_t * c)) * hw if r_t > 0 else 0.0
+                macs += diff_macs + nl_macs + base_react_macs + lora_macs
+
+        # 4. Classifier head if present
+        if hasattr(self, "head_fc") and isinstance(self.head_fc, nn.Linear):
+            macs += float(self.head_fc.in_features * self.head_fc.out_features)
+        return float(2.0 * macs / 1e9)
+
     def reparameterize(self) -> "_MorphoPDEFieldBase":
-        """Structurally re-parameterize RetinaStem & RGCoarseGrain into single deploy Convs.
+        """Structurally re-parameterize RetinaStem, RGCoarseGrain, and assimilated PDE stages.
 
         Safe to call on an ``eval()`` model before inference, benchmarking, or ONNX export;
         algebraically identical to the multi-branch training graph (idempotent).
@@ -152,6 +210,8 @@ class _MorphoPDEFieldBase(nn.Module):
         self.stem.reparameterize()
         for down in self.rg_down:
             down.reparameterize()
+        for st in self.stages:
+            st.reparameterize()
         for m in self.modules():
             if isinstance(m, CenterSurroundConv):
                 m.reparameterize()
@@ -261,9 +321,13 @@ class MorphoPDENet(_MorphoPDEFieldBase):
         collect_telemetry: bool = False,
         extra_steps: int = 0,
         return_u0_16: bool = False,
+        halt_thresh: float = 0.0,
     ) -> torch.Tensor | Tuple[Any, ...]:
         solved = self.solve_field(
-            images, collect_telemetry=collect_telemetry, extra_steps=extra_steps
+            images,
+            collect_telemetry=collect_telemetry,
+            extra_steps=extra_steps,
+            halt_thresh=halt_thresh,
         )
         # Global spatial integral of final Omega_32 manifold -> direct classifier
         feat = self.head_norm(solved["u32"].mean(dim=(-2, -1)))

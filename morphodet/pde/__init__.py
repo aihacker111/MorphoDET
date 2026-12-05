@@ -7,6 +7,7 @@ from morphodet.pde.operator import (
     FoveaNeckOutput,
     MassActionReaction,
     MultiscaleFoveaNeck,
+    NonLocalChemotaxis,
     PatchStem,
     PeronaMalikDiffusion,
     RetinaStem,

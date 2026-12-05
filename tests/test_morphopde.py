@@ -11,7 +11,7 @@ from morphodet.pde import (
     OntogeneticPlasticityController,
     PDERegenerationHead,
 )
-from morphodet.pde.plasticity import _resize_lora_module
+from morphodet.pde.plasticity import _resize_lora_module, _resize_nonlocal_module
 from morphodet.utils.ema import ModelEMA
 
 
@@ -683,3 +683,145 @@ def test_plasticity_anti_pingpong_and_stage3_anti_starvation():
     sd.pop("step_last_pruned", None)
     ctrl.load_state_dict(sd)
     assert ctrl._step_last_pruned == {}
+
+
+def test_perona_malik_rational_conductance_and_nonlocal_chemotaxis():
+    """Verify exact Perona-Malik edge-stopping g(u) in (0, 1] and zero-shock NonLocal growth."""
+    from morphodet.pde import NonLocalChemotaxis, PeronaMalikDiffusion
+
+    torch.manual_seed(7)
+    pm = PeronaMalikDiffusion(channels=64, kernel_size=7, total_steps=2).eval()
+    flat = torch.ones(1, 64, 16, 16)
+    edge = flat.clone()
+    edge[:, :, :, 8:] = 5.0
+    with torch.no_grad():
+        g_flat = pm.compute_conductance(flat)
+        g_edge = pm.compute_conductance(edge)
+    assert float(g_flat.min().item()) > 0.999
+    assert float(g_flat.max().item()) <= 1.0 + 1e-6
+    # Sharp boundary must suppress diffusivity strictly below interior
+    assert float(g_edge[:, :, 8, 7:9].mean().item()) < 0.75
+    assert float(g_edge.min().item()) > 0.0
+
+    # NonLocalChemotaxis: zero-shock at birth + resolution invariance + zero-shock orthogonal growth
+    nl = NonLocalChemotaxis(channels=128, rank=16).eval()
+    opt = torch.optim.AdamW(nl.parameters(), lr=1e-3)
+    x14 = torch.randn(2, 128, 14, 14)
+    x40 = torch.randn(1, 128, 40, 40)
+    with torch.no_grad():
+        assert float(nl(x14).abs().max().item()) == 0.0
+        assert nl(x40).shape == x40.shape
+        # Populate trained out_proj orthogonally, check SVD util & zero-shock growth 16 -> 24
+        torch.nn.init.orthogonal_(nl.out_proj)
+        assert nl.effective_rank_utilization() > 0.85
+        y_before = nl(x14).clone()
+    _resize_nonlocal_module(nl, new_rank=24, optimizer=opt)
+    assert nl.rank == 24
+    with torch.no_grad():
+        y_after = nl(x14)
+    assert float((y_before - y_after).abs().max().item()) < 1e-5
+
+
+def test_baldwin_assimilation_exact_folding_and_equilibrium_halting():
+    """Verify Baldwin folding (<1e-5 exact FP32 equivalence) and inference equilibrium halting."""
+    torch.manual_seed(11)
+    cfg = MorphoPDEConfig.preset("pico")
+    model = MorphoPDENet(config=cfg, num_classes=1000).eval()
+    with torch.no_grad():
+        # Give Stage 0 LoRA non-zero learned weights, then assimilate its static gate
+        torch.nn.init.normal_(model.stages[0].reaction.epi_in[0].u, std=0.05)
+        torch.nn.init.normal_(model.stages[0].reaction.epi_out[0].u, std=0.05)
+        model.stages[0].reaction.epi_in[0].gene_gate.bias.fill_(0.3)
+        model.stages[0].reaction.assimilate_baldwin(gate_norm_thresh=0.1)
+
+    p_before = model.total_parameter_count()
+    x = torch.randn(2, 3, 224, 224)
+    with torch.no_grad():
+        y_before = model(x)
+    model.reparameterize()
+    p_after = model.total_parameter_count()
+    with torch.no_grad():
+        y_after = model(x)
+    # Stage 0 single-step LoRA folded into W_0 -> strictly fewer params & exact equivalence!
+    assert model.stages[0].reaction.epi_in[0].rank == 0
+    assert p_after < p_before
+    assert float((y_before - y_after).abs().max().item()) < 1e-4
+
+    # Inference Equilibrium Halting: high threshold halts early on Stage 2/3
+    with torch.no_grad():
+        _, tel_full = model(x[:1], collect_telemetry=True, halt_thresh=0.0)
+        _, tel_halt = model(x[:1], collect_telemetry=True, halt_thresh=1e6)
+    assert "steps_executed" in tel_halt
+    assert tel_halt["steps_executed"][2] == 2 < cfg.stage_steps[2]
+    assert tel_halt["steps_executed"][3] == 2 < cfg.stage_steps[3]
+    assert model.estimate_gflops(224) < 0.60
+
+
+def test_metabolic_evolution_nonlocal_depth_and_paper_report(tmp_path: Path):
+    """Verify 3-axis evolution (nl_grow, prune_depth, baldwin) + paper plot/LaTeX generation."""
+    from scripts.plot_training_report import generate_paper_plots
+
+    torch.manual_seed(42)
+    cfg = MorphoPDEConfig.preset("pico")
+    model = MorphoPDENet(config=cfg, num_classes=1000)
+    ema = ModelEMA(model, decay=0.99)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    ctrl = OntogeneticPlasticityController(
+        total_epochs=100,
+        max_total_params=cfg.max_total_params,
+        max_gflops=cfg.max_gflops,
+        total_steps=10_000,
+        warmup_steps=100,
+    )
+
+    with torch.no_grad():
+        for pde in model.stages:
+            for t in range(pde.num_steps):
+                pde.reaction.epi_in[t].u.fill_(1.0)
+                pde.reaction.epi_out[t].u.fill_(1.0)
+        # Saturate Stage 3 NonLocalChemotaxis -> triggers nl_grow(s3:32->40)
+        torch.nn.init.orthogonal_(model.stages[3].nonlocal_op.out_proj)
+
+    # Record ultra-low residual on Stage 1 -> triggers bi-directional prune_depth(s1:2->1)
+    ctrl.record_telemetry({"stage_residuals": [0.1, 0.002, 0.1, 0.1]})
+    ev1 = ctrl._run_surgery(
+        epoch=30,
+        global_step=3000,
+        trigger="dual_ema_plateau",
+        budget_cap=cfg.max_total_params,
+        is_crystallizing=False,
+        model=model,
+        optimizer=opt,
+        ema=ema,
+    )
+    assert any(a.startswith("prune_depth(s1:2->1") for a in ev1.actions)
+    assert any(a.startswith("nl_grow(s3:32->40") for a in ev1.actions)
+    assert model.config.stage_steps[1] == 1
+    assert model.config.nonlocal_ranks[3] == 40
+    assert model.total_parameter_count() <= cfg.max_total_params
+
+    # Crystallization triggers Baldwin Genetic Assimilation
+    ev2 = ctrl._run_surgery(
+        epoch=60,
+        global_step=6000,
+        trigger="maturation_crystallization",
+        budget_cap=cfg.max_total_params,
+        is_crystallizing=True,
+        model=model,
+        optimizer=opt,
+        ema=ema,
+    )
+    assert any(a.startswith("baldwin_assimilate(") for a in ev2.actions)
+    ctrl.save_history(tmp_path / "plasticity_history.json")
+
+    # Write mock metrics.csv and verify publication plot & LaTeX table generation
+    (tmp_path / "metrics.csv").write_text(
+        "epoch,lr,train_loss,regen_loss,val_loss,val_top1,val_top5,best_top1,params,gflops,epoch_time_s,dna\n"
+        f"1,3e-3,5.2,0.5,4.1,0.25,0.50,0.25,980000,0.51,300.0,{cfg.summary()}\n"
+        f"30,2.7e-3,3.1,0.3,1.8,0.62,0.84,0.62,{ev1.total_params},{ev1.gflops},310.0,{cfg.summary()}\n"
+        f"60,1.5e-3,2.6,0.2,1.3,0.71,0.90,0.71,{ev2.total_params},{ev2.gflops},295.0,{cfg.summary()}\n",
+        encoding="utf-8",
+    )
+    artifacts = generate_paper_plots(tmp_path, total_epochs=100, cooldown_epochs=10, max_total_params=cfg.max_total_params)
+    names = {p.name for p in artifacts}
+    assert {"training_curves.png", "training_curves.pdf", "evolution_dynamics.png", "morphology_heatmap.png", "paper_summary_table.tex"} <= names
