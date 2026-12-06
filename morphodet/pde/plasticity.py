@@ -641,8 +641,8 @@ class OntogeneticPlasticityController:
     def _estimate_step_params(self, pde: DampedWaveMorphoPDE, rank: int) -> int:
         c = pde.channels
         k = pde.diffusion.kernel_size
-        # Includes per-step RepDepthwiseConv (k^2 + 3^2 + 2*BN) + AdaGN/scales + LoRA + CFL
-        dw_p = c * (k * k + (9 if k > 3 else 0) + (4 if k > 3 else 2))
+        # Includes per-step linear RepDepthwiseConv (k^2 + 3^2) + AdaGN/scales + LoRA + CFL
+        dw_p = c * (k * k + (9 if k > 3 else 0))
         return dw_p + 4 * c + self._estimate_rank_delta_params(pde, rank) + 2
 
     @staticmethod

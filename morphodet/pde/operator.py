@@ -140,9 +140,11 @@ class StepEpigeneticLoRA(nn.Module):
 class RepDepthwiseConv(nn.Module):
     """Re-parameterizable Large-Kernel Depthwise Conv (``k×k + 3×3`` -> single ``k×k`` at deploy).
 
-    Training: ``BN(DWConv_k(x)) + BN(DWConv_3(x))`` sharpens center gradients (RepLKNet principle).
-    Deploy (``reparameterize``): FP64 exact algebraic folding into ONE ``DWConv_k(bias=True)``
-    with < 1e-5 FP32 equivalence and ZERO extra deploy params or FLOPs.
+    Pure linear multi-scale depthwise kernel (NO BatchNorm inside PDE stages — prevents Strang
+    post-diffusion variance explosion on small ``r_out`` and eliminates Inductor BN graph breaks!):
+      - Training: ``DWConv_k(x) + DWConv_3(x)`` sharpens center gradients (RepLKNet principle).
+      - Deploy (``reparameterize``): FP64 exact algebraic sum into ONE ``DWConv_k(bias=False)``
+        with < 1e-6 FP32 equivalence and ZERO extra deploy params or FLOPs.
     """
 
     def __init__(self, channels: int, kernel_size: int = 7) -> None:
@@ -153,38 +155,27 @@ class RepDepthwiseConv(nn.Module):
         self.dw_large: Optional[nn.Conv2d] = nn.Conv2d(
             channels, channels, kernel_size=kernel_size, padding=kernel_size // 2, groups=channels, bias=False
         )
-        self.bn_large: Optional[nn.BatchNorm2d] = nn.BatchNorm2d(channels)
         if kernel_size > 3:
             self.dw_small: Optional[nn.Conv2d] = nn.Conv2d(
                 channels, channels, kernel_size=3, padding=1, groups=channels, bias=False
             )
-            self.bn_small: Optional[nn.BatchNorm2d] = nn.BatchNorm2d(channels)
+            # Variance-preserving 1/sqrt(2) scaling so dw_large(x) + dw_small(x) preserves unit variance
+            with torch.no_grad():
+                self.dw_large.weight.mul_(1.0 / math.sqrt(2.0))
+                self.dw_small.weight.mul_(1.0 / math.sqrt(2.0))
         else:
             self.dw_small = None
-            self.bn_small = None
         self.fused_conv: Optional[nn.Conv2d] = None
-
-    @staticmethod
-    def _fuse_bn(w: torch.Tensor, bn: nn.BatchNorm2d) -> Tuple[torch.Tensor, torch.Tensor]:
-        wf = w.detach().double()
-        mean = bn.running_mean.detach().double()
-        var = bn.running_var.detach().double()
-        gamma = bn.weight.detach().double()
-        beta = bn.bias.detach().double()
-        scale = gamma / torch.sqrt(var + float(bn.eps))
-        return wf * scale.reshape(-1, 1, 1, 1), beta - mean * scale
 
     @torch.no_grad()
     def reparameterize(self) -> "RepDepthwiseConv":
         if self.reparameterized:
             return self
-        assert self.dw_large is not None and self.bn_large is not None
-        w_tot, b_tot = self._fuse_bn(self.dw_large.weight, self.bn_large)
-        if self.dw_small is not None and self.bn_small is not None:
-            ws, bs = self._fuse_bn(self.dw_small.weight, self.bn_small)
+        assert self.dw_large is not None
+        w_tot = self.dw_large.weight.detach().double()
+        if self.dw_small is not None:
             pad = (self.kernel_size - 3) // 2
-            w_tot = w_tot + F.pad(ws, [pad, pad, pad, pad])
-            b_tot = b_tot + bs
+            w_tot = w_tot + F.pad(self.dw_small.weight.detach().double(), [pad, pad, pad, pad])
         dtype = self.dw_large.weight.dtype
         device = self.dw_large.weight.device
         fused = nn.Conv2d(
@@ -193,25 +184,22 @@ class RepDepthwiseConv(nn.Module):
             kernel_size=self.kernel_size,
             padding=self.kernel_size // 2,
             groups=self.channels,
-            bias=True,
+            bias=False,
         ).to(device=device, dtype=dtype)
         fused.weight.copy_(w_tot.to(dtype=dtype))
-        fused.bias.copy_(b_tot.to(dtype=dtype))
         self.fused_conv = fused
         self.dw_large = None
-        self.bn_large = None
         self.dw_small = None
-        self.bn_small = None
         self.reparameterized = True
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.reparameterized and self.fused_conv is not None:
             return self.fused_conv(x)
-        assert self.dw_large is not None and self.bn_large is not None
-        out = self.bn_large(self.dw_large(x))
-        if self.dw_small is not None and self.bn_small is not None:
-            out = out + self.bn_small(self.dw_small(x))
+        assert self.dw_large is not None
+        out = self.dw_large(x)
+        if self.dw_small is not None:
+            out = out + self.dw_small(x)
         return out
 
 
@@ -286,9 +274,9 @@ class PeronaMalikDiffusion(nn.Module):
         b, c, h, w = x.shape
         g = self.num_groups
         x_grp = x.view(b, g, c // g, h, w).mean(dim=2)
-        grad_sq = self.edge_grad(x_grp).pow(2)
-        kappa = F.softplus(self.kappa_raw.to(dtype=x.dtype)) + 0.1
-        return 1.0 / (1.0 + grad_sq / (kappa * kappa))
+        grad_sq = self.edge_grad(x_grp).float().pow(2)
+        kappa = F.softplus(self.kappa_raw.float()) + 0.1
+        return (1.0 / (1.0 + grad_sq / (kappa * kappa))).to(dtype=x.dtype)
 
     def forward(self, x: torch.Tensor, step_idx: int) -> torch.Tensor:
         idx = min(step_idx, len(self.diff_scales) - 1)
