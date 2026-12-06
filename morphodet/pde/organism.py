@@ -335,7 +335,9 @@ class MorphoPDENet(_MorphoPDEFieldBase):
         )
         # Multi-Scale Equilibrium Readout: GAP(Omega_16) + GAP(Omega_32) breaks 256->1000 bottleneck!
         if self.multiscale_readout:
-            pooled = torch.cat([solved["u16"].mean(dim=(-2, -1)), solved["u32"].mean(dim=(-2, -1))], dim=1)
+            p16 = solved["u16"].float().mean(dim=(-2, -1))
+            p32 = solved["u32"].float().mean(dim=(-2, -1))
+            pooled = torch.cat([p16, p32], dim=1).to(dtype=solved["u32"].dtype)
         else:
             pooled = solved["u32"].mean(dim=(-2, -1))
         feat = self.head_norm(pooled)

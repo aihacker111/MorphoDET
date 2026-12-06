@@ -376,25 +376,23 @@ class NonLocalChemotaxis(nn.Module):
         n = h * w
         nh = self.num_heads
         rh = self.rank // nh
-        x_flat = x.flatten(2)  # [B, C, N]
         dt = x.dtype
-        q = torch.matmul(self.q_proj.to(dtype=dt), x_flat)  # [B, r, N]
-        k = torch.matmul(self.k_proj.to(dtype=dt), x_flat)  # [B, r, N]
-        v = torch.matmul(self.v_proj.to(dtype=dt), x_flat)  # [B, r, N]
+        # Native channels_last 1x1 projections (avoids NHWC->NCHW copy on x)
+        q = F.conv2d(x, self.q_proj.to(dtype=dt).unsqueeze(-1).unsqueeze(-1)).reshape(b * nh, rh, n)
+        k = F.conv2d(x, self.k_proj.to(dtype=dt).unsqueeze(-1).unsqueeze(-1)).reshape(b * nh, rh, n)
+        v = F.conv2d(x, self.v_proj.to(dtype=dt).unsqueeze(-1).unsqueeze(-1))
         if self.mode_gate is not None:
-            v = v * self.mode_gate.to(dtype=dt).view(1, -1, 1)
+            v = v * self.mode_gate.to(dtype=dt).view(1, -1, 1, 1)
+        v_bh = v.reshape(b * nh, rh, n)
 
-        q_h = q.view(b, nh, rh, n)
-        k_h = k.view(b, nh, rh, n)
-        v_h = v.view(b, nh, rh, n)
-        qn = F.normalize(q_h.float(), p=2, dim=-1, eps=1e-6)
-        kn = F.normalize(k_h.float(), p=2, dim=-1, eps=1e-6)
+        # FP32 3D bmm on tiny [B*H, r_h, N] (matches battle-tested v4 cuBLAS bmm path!)
+        qn = F.normalize(q.float(), p=2, dim=-1, eps=1e-6)
+        kn = F.normalize(k.float(), p=2, dim=-1, eps=1e-6)
         temp = self.log_temp.float().clamp(-0.7, 3.0).exp().view(1, nh, 1, 1)
-        # Multi-head bounded Fredholm Cross-Covariance Integral Kernel M_h = tanh(tau_h * Q_h @ K_h^T)
-        kernel = torch.tanh(torch.matmul(qn, kn.transpose(-2, -1)) * temp).to(dtype=dt)  # [B, H, r_h, r_h]
-        mixed = torch.matmul(kernel, v_h).reshape(b, self.rank, n)  # [B, r, N]
-        out = torch.matmul(self.out_proj.to(dtype=dt), mixed) * self.scale  # [B, C, N]
-        return out.view(b, c, h, w)
+        scores = torch.bmm(qn, kn.transpose(1, 2)).view(b, nh, rh, rh) * temp
+        kernel = torch.tanh(scores).reshape(b * nh, rh, rh)
+        mixed = torch.bmm(kernel, v_bh.float()).to(dtype=dt).reshape(b, self.rank, h, w)
+        return F.conv2d(mixed, self.out_proj.to(dtype=dt).unsqueeze(-1).unsqueeze(-1)) * self.scale
 
 
 class MassActionReaction(nn.Module):
@@ -514,10 +512,10 @@ class MassActionReaction(nn.Module):
         lo_in = self.epi_in[idx]
         proj = self.w_in(x) + lo_in(x, h_vec) if lo_in.rank > 0 else self.w_in(x)
         p, q = proj.chunk(2, dim=1)
-        # Bilinear Mass-Action Lifting + Biological GRN (Lateral Inhibition) + Endocrine modulation
+        # Bilinear Mass-Action Lifting + Biological GRN (RMS-safe in BF16/Triton) + Endocrine
         reacted = F.silu(p) * q
-        gx = reacted.float().pow(2).sum(dim=(-2, -1), keepdim=True).add(1e-12).sqrt()
-        nx = (gx / (gx.mean(dim=1, keepdim=True) + 1e-6)).to(dtype=reacted.dtype)
+        gx = torch.sqrt(reacted.float().square().mean(dim=(-2, -1), keepdim=True) + 1e-4)
+        nx = (gx / (gx.mean(dim=1, keepdim=True) + 1e-5)).to(dtype=reacted.dtype)
         reacted = reacted + self.grn_gamma.to(dtype=reacted.dtype) * (reacted * nx) + self.grn_beta.to(dtype=reacted.dtype)
         lo_out = self.epi_out[idx]
         flux = self.w_out(reacted) + lo_out(reacted, h_vec) if lo_out.rank > 0 else self.w_out(reacted)

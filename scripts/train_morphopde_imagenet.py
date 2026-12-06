@@ -729,6 +729,19 @@ def main() -> None:
             is_log_point = (step == 1) or (step % log_interval == 0) or (step == num_batches)
             if is_log_point:
                 cum_loss_val = float(running_loss_t.item())
+                if not math.isfinite(cum_loss_val):
+                    with torch.no_grad():
+                        dbg = model.solve_field(images_in[:4])
+                        st_info = " ".join(
+                            f"s{i}:max={f.float().abs().max().item():.2e}/fin={bool(torch.isfinite(f).all())}"
+                            for i, f in enumerate(dbg["fields"])
+                        )
+                    raise RuntimeError(
+                        f"Non-finite loss at Ep {epoch} step {step} | "
+                        f"ce={float(loss_ce.detach().item()):.4f} | "
+                        f"reg={float(loss_reg.detach().item()) if (regen_head is not None and cur_regen_w > 0.0) else 0.0:.4f} | "
+                        f"{st_info}"
+                    )
                 avg_l = cum_loss_val / step
 
                 # Continuous Intra-Epoch Autopoietic Self-Evolution (reuses this sync -> 0 extra CUDA sync!)
