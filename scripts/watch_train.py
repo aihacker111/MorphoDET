@@ -94,21 +94,108 @@ def _list_screen_sessions() -> List[str]:
         return []
 
 
-def _capture_screen(screen_name: str, max_lines: int = 45) -> Dict[str, Any]:
-    if not screen_name:
-        return {"active": False, "target": "", "text": "(No --screen specified; showing logs.txt below)", "sessions": _list_screen_sessions()}
-    if shutil.which("screen") is None:
-        return {"active": False, "target": screen_name, "text": "(GNU screen not found on this host)", "sessions": []}
+_TRAIN_BAR_RE = re.compile(
+    r"Epoch\s+(\d+)/(\d+)\s+\[.*?\]\s+(\d+)/(\d+)\s+([\d.]+)it/s\s+\(d=([\d.]+)ms\s+g=([\d.]+)ms\)\s+eta=(\S+)\s+lr=(\S+)\s+loss=(\S+)(?:\s+reg=(\S+))?"
+)
+_TRAIN_NOTTY_RE = re.compile(
+    r"Epoch\s+(\d+)/(\d+)\s+\[(\d+)/(\d+)\]\s+([\d.]+)it/s\s+\(d=([\d.]+)ms\s+g=([\d.]+)ms\)\s+eta=(\S+)\s+loss=(\S+)"
+)
+_VAL_BAR_RE = re.compile(
+    r"Epoch\s+(\d+)/(\d+)\s+Val\s+\[.*?\]\s+(\d+)/(\d+)\s+Top1=([\d.]+)%"
+)
+_EPOCH_DONE_RE = re.compile(r"Epoch\s+(\d+)/(\d+)\s+\([^)]+\)\s*\|")
 
-    sessions = _list_screen_sessions()
-    target = screen_name
-    if sessions and not any(s == screen_name or s.endswith(f".{screen_name}") for s in sessions):
-        # Try partial match
-        matches = [s for s in sessions if screen_name in s]
-        if matches:
-            target = matches[0]
 
-    tmp_file = Path(tempfile.gettempdir()) / f"morpho_screen_{os.getpid()}.txt"
+def _match_live_line(candidate: str) -> Optional[Dict[str, Any]]:
+    m_val = _VAL_BAR_RE.search(candidate)
+    if m_val:
+        ep, tot_ep, cur, tot, t1 = m_val.groups()
+        cur_i, tot_i = int(cur), max(1, int(tot))
+        return {
+            "mode": "val",
+            "epoch": int(ep),
+            "total_epochs": int(tot_ep),
+            "step": cur_i,
+            "total_steps": tot_i,
+            "pct": round(100.0 * cur_i / tot_i, 1),
+            "top1": float(t1),
+            "raw": candidate.strip(),
+        }
+    m_tr = _TRAIN_BAR_RE.search(candidate)
+    if m_tr:
+        ep, tot_ep, cur, tot, rate, d_ms, g_ms, eta, lr, loss, reg = m_tr.groups()
+        cur_i, tot_i = int(cur), max(1, int(tot))
+        return {
+            "mode": "train",
+            "epoch": int(ep),
+            "total_epochs": int(tot_ep),
+            "step": cur_i,
+            "total_steps": tot_i,
+            "pct": round(100.0 * cur_i / tot_i, 1),
+            "rate": rate,
+            "d_ms": d_ms,
+            "g_ms": g_ms,
+            "eta": eta,
+            "lr": lr,
+            "loss": loss,
+            "reg": reg or "",
+            "raw": candidate.strip(),
+        }
+    m_nt = _TRAIN_NOTTY_RE.search(candidate)
+    if m_nt:
+        ep, tot_ep, cur, tot, rate, d_ms, g_ms, eta, loss = m_nt.groups()
+        cur_i, tot_i = int(cur), max(1, int(tot))
+        return {
+            "mode": "train",
+            "epoch": int(ep),
+            "total_epochs": int(tot_ep),
+            "step": cur_i,
+            "total_steps": tot_i,
+            "pct": round(100.0 * cur_i / tot_i, 1),
+            "rate": rate,
+            "d_ms": d_ms,
+            "g_ms": g_ms,
+            "eta": eta,
+            "lr": "",
+            "loss": loss,
+            "reg": "",
+            "raw": candidate.strip(),
+        }
+    return None
+
+
+def _parse_live_progress(text: str) -> Optional[Dict[str, Any]]:
+    """Extract live in-epoch train/val progress bar state from GNU screen output.
+
+    Handles 80-column hard-wrapped lines from ``screen -X hardcopy`` and ignores
+    stale progress lines from earlier completed epochs.
+    """
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    # Locate the latest "Epoch ..." line; stop if it's already a finished epoch summary.
+    for i in range(len(lines) - 1, -1, -1):
+        if "Epoch " in lines[i]:
+            block = lines[i : min(len(lines), i + 3)]
+            joined_space = " ".join(ln.strip() for ln in block)
+            if _EPOCH_DONE_RE.search(joined_space):
+                return None
+            res = _match_live_line(joined_space)
+            if res is not None:
+                return res
+            joined_tight = "".join(ln.rstrip("\r\n") for ln in block)
+            res = _match_live_line(joined_tight)
+            if res is not None:
+                return res
+            # Keep looking one more Epoch line up only if this was e.g. "loading first batch..."
+            if "loading first batch" in joined_space.lower():
+                return None
+            return None
+    return None
+
+
+def _read_single_screen(target: str, max_lines: int = 45) -> Optional[str]:
+    tmp_file = Path(tempfile.gettempdir()) / f"morpho_screen_{os.getpid()}_{abs(hash(target)) % 10000}.txt"
     try:
         if tmp_file.exists():
             tmp_file.unlink()
@@ -120,7 +207,6 @@ def _capture_screen(screen_name: str, max_lines: int = 45) -> Dict[str, Any]:
             text=True,
         )
         if proc.returncode != 0 or not tmp_file.exists():
-            # Fallback without -h (some screen versions)
             subprocess.run(
                 ["screen", "-S", target, "-X", "hardcopy", str(tmp_file)],
                 stdout=subprocess.PIPE,
@@ -129,27 +215,75 @@ def _capture_screen(screen_name: str, max_lines: int = 45) -> Dict[str, Any]:
                 text=True,
             )
         if not tmp_file.exists():
-            return {
-                "active": False,
-                "target": target,
-                "text": f"(Could not capture screen '{target}'. Active sessions: {', '.join(sessions) or 'none'})",
-                "sessions": sessions,
-            }
+            return None
         raw = tmp_file.read_text(encoding="utf-8", errors="replace")
         lines = [ln.rstrip() for ln in raw.splitlines()]
-        # Strip trailing blank lines from terminal buffer
         while lines and not lines[-1].strip():
             lines.pop()
         tail = lines[-max_lines:] if len(lines) > max_lines else lines
-        return {"active": True, "target": target, "text": "\n".join(tail), "sessions": sessions}
-    except Exception as exc:
-        return {"active": False, "target": target, "text": f"(Screen capture error: {exc})", "sessions": sessions}
+        return "\n".join(tail)
+    except Exception:
+        return None
     finally:
         try:
             if tmp_file.exists():
                 tmp_file.unlink()
         except Exception:
             pass
+
+
+def _capture_screen(screen_name: str, max_lines: int = 45) -> Dict[str, Any]:
+    if shutil.which("screen") is None:
+        return {"active": False, "target": screen_name, "text": "(GNU screen not found)", "sessions": [], "live": None}
+
+    sessions = _list_screen_sessions()
+    if not sessions:
+        return {"active": False, "target": screen_name, "text": "(No active GNU screen sessions found)", "sessions": [], "live": None}
+
+    # Resolve target: exact/partial match, or auto-detect the screen running Epoch training!
+    candidates: List[str] = []
+    if screen_name and screen_name.lower() != "auto":
+        exact = [s for s in sessions if s == screen_name or s.endswith(f".{screen_name}")]
+        partial = [s for s in sessions if screen_name in s and s not in exact]
+        candidates.extend(exact + partial)
+
+    if not candidates:
+        # Auto-detect: scan all sessions (skip monitor itself) and prefer the one showing Epoch progress
+        best_target = ""
+        best_text = ""
+        best_live = None
+        for s in sessions:
+            if "monitor" in s.lower() or "watch" in s.lower():
+                continue
+            txt = _read_single_screen(s, max_lines=max_lines)
+            if txt is None:
+                continue
+            live = _parse_live_progress(txt)
+            if live is not None:
+                return {"active": True, "target": s, "text": txt, "sessions": sessions, "live": live}
+            if ("Epoch " in txt or "MorphoPDE" in txt) and not best_target:
+                best_target, best_text, best_live = s, txt, live
+        if best_target:
+            return {"active": True, "target": best_target, "text": best_text, "sessions": sessions, "live": best_live}
+        return {
+            "active": False,
+            "target": screen_name or "auto",
+            "text": f"(No screen matching '{screen_name or 'auto'}'. Active screens: {', '.join(sessions)})",
+            "sessions": sessions,
+            "live": None,
+        }
+
+    target = candidates[0]
+    txt = _read_single_screen(target, max_lines=max_lines)
+    if txt is None:
+        return {
+            "active": False,
+            "target": target,
+            "text": f"(Could not capture screen '{target}'. Active sessions: {', '.join(sessions)})",
+            "sessions": sessions,
+            "live": None,
+        }
+    return {"active": True, "target": target, "text": txt, "sessions": sessions, "live": _parse_live_progress(txt)}
 
 
 def _read_metrics(save_dir: Path) -> Dict[str, Any]:
@@ -260,6 +394,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .ev-item { font-size: 0.76rem; padding: 6px 8px; border-left: 3px solid var(--amber); background: #0f172a; border-radius: 4px; margin-bottom: 6px; font-family: ui-monospace, monospace; word-break: break-word; }
   .bar-bg { height: 6px; background: #1e293b; border-radius: 99px; overflow: hidden; margin-top: 6px; }
   .bar-fg { height: 100%; background: linear-gradient(90deg, #2563eb, #34d399); transition: width 0.3s; }
+  .live-bar-bg { height: 14px; background: #1e293b; border-radius: 99px; overflow: hidden; margin: 8px 0; border: 1px solid #334155; }
+  .live-bar-fg { height: 100%; background: linear-gradient(90deg, #0284c7, #38bdf8, #34d399); transition: width 0.4s ease; }
+  .live-bar-val { background: linear-gradient(90deg, #7c3aed, #a78bfa, #34d399); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .chip { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 4px 8px; font-size: 0.76rem; color: #e2e8f0; font-family: ui-monospace, monospace; }
+  .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); margin-right: 6px; vertical-align: middle; animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
 </style>
 </head>
 <body>
@@ -270,6 +411,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <button onclick="refreshNow()">Refresh</button>
   </div>
 </header>
+
+<div class="section" id="live-sec">
+  <div class="sec-head">
+    <span class="sec-title" id="live-title">Live Epoch Progress</span>
+    <span class="pill accent" id="live-pct">--</span>
+  </div>
+  <div class="live-bar-bg"><div class="live-bar-fg" id="live-bar" style="width:0%"></div></div>
+  <div class="chips" id="live-chips"><span class="sub">Waiting for live training screen...</span></div>
+</div>
 
 <div class="grid">
   <div class="card">
@@ -358,6 +508,35 @@ async function refreshNow() {
     scrBox.textContent = d.screen.text || "";
     scrBox.scrollTop = scrBox.scrollHeight;
 
+    const live = d.screen.live;
+    const liveBar = document.getElementById("live-bar");
+    if (live) {
+      liveBar.style.width = live.pct + "%";
+      if (live.mode === "val") {
+        liveBar.classList.add("live-bar-val");
+        document.getElementById("live-title").innerHTML = `<span class="live-dot"></span>Validating Epoch ${live.epoch}/${live.total_epochs}`;
+        document.getElementById("live-pct").textContent = `${live.step}/${live.total_steps} (${live.pct}%)`;
+        document.getElementById("live-chips").innerHTML = `<span class="chip">Val Top-1: <b class="green">${live.top1.toFixed(2)}%</b></span>`;
+      } else {
+        liveBar.classList.remove("live-bar-val");
+        document.getElementById("live-title").innerHTML = `<span class="live-dot"></span>Training Epoch ${live.epoch}/${live.total_epochs}`;
+        document.getElementById("live-pct").textContent = `${live.step}/${live.total_steps} (${live.pct}%)`;
+        let htmlChips =
+          `<span class="chip">Speed: <b class="accent">${live.rate} it/s</b></span>` +
+          `<span class="chip">ETA: <b class="amber">${live.eta}</b></span>` +
+          `<span class="chip">Loss: <b>${live.loss}</b></span>`;
+        if (live.reg) htmlChips += `<span class="chip">Reg: <b>${live.reg}</b></span>`;
+        if (live.lr) htmlChips += `<span class="chip">LR: <b>${live.lr}</b></span>`;
+        htmlChips += `<span class="chip">d=${live.d_ms}ms · g=${live.g_ms}ms</span>`;
+        document.getElementById("live-chips").innerHTML = htmlChips;
+      }
+    } else {
+      liveBar.style.width = "0%";
+      document.getElementById("live-title").textContent = "Live Epoch Progress";
+      document.getElementById("live-pct").textContent = d.screen.active ? "compiling / idle" : "no screen";
+      document.getElementById("live-chips").innerHTML = `<span class="sub">Active screens: ${(d.screen.sessions || []).join(", ") || "none"}</span>`;
+    }
+
     const logBox = document.getElementById("log-box");
     logBox.textContent = d.metrics.logs_tail || "(empty)";
     logBox.scrollTop = logBox.scrollHeight;
@@ -396,7 +575,7 @@ async function regenPlots() {
 }
 
 refreshNow();
-setInterval(refreshNow, 5000);
+setInterval(refreshNow, 2500);
 </script>
 </body>
 </html>
@@ -468,7 +647,7 @@ def _start_public_tunnel(port: int, token: str) -> Optional[subprocess.Popen]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live mobile training & GNU screen web monitor.")
     parser.add_argument("--save-dir", type=str, required=True, help="Training save dir (e.g. outputs/rg_morphopde_pico_1.2m_v5)")
-    parser.add_argument("--screen", type=str, default="", help="GNU screen session name to capture live (optional)")
+    parser.add_argument("--screen", type=str, default="auto", help="GNU screen session name (default 'auto' auto-detects training screen!)")
     parser.add_argument("--total-epochs", type=int, default=300, help="Total planned epochs for progress bar")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (use 127.0.0.1 with --public)")
     parser.add_argument("--port", type=int, default=8765, help="Local HTTP port")
