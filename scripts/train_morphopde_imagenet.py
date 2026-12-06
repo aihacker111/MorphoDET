@@ -711,15 +711,40 @@ def main() -> None:
             if (step % grad_accum == 0) or (step == num_batches):
                 scaler.unscale_(optimizer)
                 live_params = [p for g in optimizer.param_groups for p in g["params"]]
-                torch.nn.utils.clip_grad_norm_(live_params, max_norm=2.0)
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad(set_to_none=True)
-                scheduler.step()
-                global_step += 1
-                did_opt_step = True
-                if ema is not None:
-                    ema.update(model)
+                # Early-step exact NaN/Inf gradient pinpointer (BEFORE clip_grad_norm_ smears NaN!)
+                if epoch == start_epoch and step <= 25:
+                    bad_grads = []
+                    for pname, pp in list(model.named_parameters()) + (
+                        [(f"regen.{n}", p) for n, p in regen_head.named_parameters()] if regen_head is not None else []
+                    ):
+                        if pp.grad is not None and not torch.isfinite(pp.grad).all():
+                            bad_grads.append(
+                                f"{pname}(max={pp.grad.float().abs().max().item():.2e})"
+                            )
+                    if bad_grads:
+                        raise RuntimeError(
+                            f"Non-finite gradient BEFORE clip at Ep {epoch} step {step} | "
+                            f"loss={float(loss.detach().item()):.4f} ce={float(loss_ce.detach().item()):.4f} "
+                            f"reg={float(loss_reg.detach().item()) if (regen_head is not None and cur_regen_w > 0.0) else 0.0:.4f} | "
+                            f"culprits({len(bad_grads)})={bad_grads[:8]}"
+                        )
+                grad_norm = torch.nn.utils.clip_grad_norm_(live_params, max_norm=2.0)
+                if not torch.isfinite(grad_norm):
+                    optimizer.zero_grad(set_to_none=True)
+                    print(
+                        f"\n  [NaN Guard @ Ep {epoch:03d} step={step}] Skipping non-finite grad_norm={grad_norm.item()} "
+                        f"(loss={float(loss.detach().item()):.4f})",
+                        flush=True,
+                    )
+                else:
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    scheduler.step()
+                    global_step += 1
+                    did_opt_step = True
+                    if ema is not None:
+                        ema.update(model)
 
             running_loss_t = running_loss_t + loss.detach().float()
             t_done = time.perf_counter()
