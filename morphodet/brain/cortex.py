@@ -247,9 +247,12 @@ class PyramidalCorticalColumn(nn.Module):
         self.concept_dim = concept_dim
         self.cortical_grid = cortical_grid
 
-        # Learnable cortical spatial basis for top-down Apical prediction generation
-        self.spatial_basis = nn.Parameter(
-            torch.randn(1, cortical_dim, cortical_grid, cortical_grid) * 0.04
+        # Shift-equivariant Top-Down Apical pathway: coarse higher-order spatial map
+        # modulated by IT + Memory context, upsampled back to the cortical sheet.
+        self.td_coarse_proj = nn.Sequential(
+            nn.Conv2d(cortical_dim, cortical_dim, kernel_size=3, padding=1, padding_mode="replicate", groups=cortical_dim, bias=False),
+            nn.Conv2d(cortical_dim, cortical_dim, kernel_size=1, bias=False),
+            RMSNorm2d(cortical_dim),
         )
         self.topdown_film = nn.Sequential(
             nn.Linear(concept_dim, cortical_dim * 2),
@@ -278,10 +281,13 @@ class PyramidalCorticalColumn(nn.Module):
             nn.Linear(cortical_dim, cortical_dim),
         )
 
-        # Acetylcholine (ACh) Precision Gate: weights sensory evidence vs top-down prior
+        # Acetylcholine (ACh) Precision Gate: strictly positive precision in (0.15, 3.0)
+        # Protected from precision collapse by the exact Bayesian -log(Pi) barrier in VFE!
+        self.pi_min = 0.15
+        self.pi_max = 3.0
         self.ach_precision = nn.Conv2d(cortical_dim * 2, cortical_dim, kernel_size=1)
         nn.init.zeros_(self.ach_precision.weight)
-        nn.init.constant_(self.ach_precision.bias, 0.5)
+        nn.init.constant_(self.ach_precision.bias, -0.85)  # initial Pi ~= 1.0
 
         # Basal Dendrite: lateral cortical diffusion/waves + sensory & error integration
         self.basal_in = nn.Conv2d(cortical_dim * 3 + osc_channels, cortical_dim, kernel_size=1, bias=False)
@@ -328,21 +334,30 @@ class PyramidalCorticalColumn(nn.Module):
         Returns:
             ``(u_next, pred_error, spatial_surprise [B,1,G,G], free_energy [B], delta_norm [B])``
         """
-        b = u_prev.shape[0]
-        # 1. Top-Down Apical Prediction u_hat from higher-order IT + Memory context
+        b, _, h, w = u_prev.shape
+        # 1. Shift-equivariant Top-Down Apical Prediction u_hat from coarse cortical field + IT context
+        coarse_h, coarse_w = max(2, h // 2), max(2, w // 2)
+        u_coarse = F.adaptive_avg_pool2d(u_prev, (coarse_h, coarse_w))
+        u_coarse = self.td_coarse_proj(u_coarse)
         film = self.topdown_film(concept_ctx)
         scale, shift = film.chunk(2, dim=-1)
-        u_hat = self.spatial_basis.to(dtype=u_prev.dtype) * (1.0 + 0.5 * torch.tanh(scale)).view(b, -1, 1, 1)
-        u_hat = u_hat + shift.view(b, -1, 1, 1)
+        u_coarse = u_coarse * (1.0 + 0.5 * torch.tanh(scale)).view(b, -1, 1, 1) + shift.view(b, -1, 1, 1)
+        u_hat = F.interpolate(u_coarse, size=(h, w), mode="bilinear", align_corners=False)
         u_hat = self.topdown_refine(u_hat)
 
-        # 2. ACh Precision-Weighted Prediction Error (Free Energy)
-        precision = torch.sigmoid(self.ach_precision(torch.cat([basal_sensory, u_hat], dim=1)))
-        pred_error = precision * (basal_sensory - u_hat)
+        # 2. Exact Gaussian Variational Free Energy with ACh Precision Pi in (0.15, 3.0):
+        #    VFE = 0.5 * (Pi * (b - u_hat)^2 + log(Pi_max / Pi)) >= 0
+        #    Analytical optimum: Pi* = clip(1 / (b - u_hat)^2, pi_min, pi_max) -> ZERO precision collapse!
+        pi_f = self.pi_min + (self.pi_max - self.pi_min) * torch.sigmoid(
+            self.ach_precision(torch.cat([basal_sensory, u_hat], dim=1)).float()
+        )
+        raw_err = basal_sensory.float() - u_hat.float()
+        pred_error = (pi_f * raw_err).to(dtype=u_prev.dtype)
 
-        err_sq = pred_error.float().pow(2)
-        spatial_surprise = err_sq.mean(dim=1, keepdim=True)  # [B, 1, G, G] FP32
-        free_energy = spatial_surprise.mean(dim=(-3, -2, -1))  # [B] FP32
+        err_sq = raw_err.pow(2)
+        vfe_map = 0.5 * (pi_f * err_sq + torch.log(self.pi_max / pi_f))  # >= 0 everywhere
+        spatial_surprise = (pi_f * err_sq).mean(dim=1, keepdim=True)  # [B, 1, G, G] FP32
+        free_energy = vfe_map.mean(dim=(-3, -2, -1))  # [B] FP32 exact Variational Free Energy
 
         # 3. Basal Compartment + Lateral 7x7 Cortical Connectivity
         basal_cat = torch.cat([u_prev, pred_error, basal_sensory, phi.to(dtype=u_prev.dtype)], dim=1)
@@ -457,15 +472,24 @@ class ThalamocorticalGazeController(nn.Module):
             - F.softplus(self.w_ior.float()) * ior_f
         )
 
-        probs = F.softmax(efe_logits.view(b, h * w) / max(self.gaze_temp, 0.1), dim=-1)  # [B, HW]
-        coarse_xy = torch.matmul(probs, self.grid_xy.float().squeeze(0))  # [B, 2]
+        # Straight-Through Exact Peak Selection:
+        #   - Forward: exact 1-hot lock onto the single highest Expected-Free-Energy peak
+        #     (never averages two bimodal/symmetric objects into empty space between them!)
+        #   - Backward: smooth differentiable gradients through soft spatial distribution.
+        efe_flat = efe_logits.view(b, h * w)
+        peak_idx = efe_flat.argmax(dim=-1)
+        probs_hard = F.one_hot(peak_idx, num_classes=h * w).to(dtype=efe_flat.dtype)
+        probs_soft = F.softmax(efe_flat / max(self.gaze_temp, 0.25), dim=-1)
+        probs_st = probs_hard - probs_soft.detach() + probs_soft
+
+        coarse_xy = torch.matmul(probs_st, self.grid_xy.float().squeeze(0))  # [B, 2]
 
         fine = self.fine_action(torch.cat([concept.float(), coarse_xy], dim=-1).to(dtype=concept.dtype)).float()
         next_xy = (coarse_xy + 0.15 * torch.tanh(fine[:, :2])).clamp(-0.92, 0.92)
         next_scale = self.fovea_min_scale + (self.fovea_max_scale - self.fovea_min_scale) * torch.sigmoid(fine[:, 2:3])
 
         next_gaze = torch.cat([next_xy, next_scale], dim=-1)  # [B, 3] FP32
-        return next_gaze, probs.view(b, 1, h, w)
+        return next_gaze, probs_soft.view(b, 1, h, w)
 
 
 class LivingCorticalCycle(nn.Module):
@@ -550,15 +574,17 @@ class LivingCorticalCycle(nn.Module):
         b = u_prev.shape[0]
         dtype = u_prev.dtype
 
-        # 1. Associative memory recall from fast synapses M_{t-1}
-        mem_recall = self.memory.read(mem_prev, h_prev)
-        concept_ctx = h_prev + mem_recall
+        # 1. Causal Prior Recall from fast synapses M_{t-1} BEFORE observing current fovea
+        mem_prior = self.memory.read(mem_prev, h_prev)
+        concept_ctx = h_prev + mem_prior
 
-        # 2. Top-down foveal expectation BEFORE seeing fovea_vec (self-supervised PC signal)
+        # 2. Scale-invariant JEPA Cosine Predictive Coding expectation (bounded in [0, 4], no scale collapse)
         fovea_pred = self.cortex.predict_fovea(concept_ctx, gaze_cur)
-        pc_fovea_loss = F.mse_loss(fovea_pred.float(), fovea_vec.detach().float(), reduction="none").mean(dim=-1)
+        fp_n = F.normalize(fovea_pred.float(), p=2, dim=-1, eps=1e-5)
+        fv_n = F.normalize(fovea_vec.detach().float(), p=2, dim=-1, eps=1e-5)
+        pc_fovea_loss = 2.0 - 2.0 * (fp_n * fv_n).sum(dim=-1)
 
-        # 3. Basal sensory drive: peripheral wide-field + retinotopic high-res foveal splat
+        # 3. Basal sensory drive: peripheral wide-field + exact retinotopic high-res foveal warp
         basal_sensory = periph_feat + fovea_splat
 
         # 4. Two-compartment Basal x Apical predictive-coding cortical update
@@ -577,16 +603,18 @@ class LivingCorticalCycle(nn.Module):
         phi_next, sync_map, order_param = self.kuramoto(phi_prev, u_next)
 
         # 6. Dopamine surprise neuromodulator -> local Three-Factor Fast-Weight update
-        da_gate = torch.sigmoid(self.da_gain.float() * torch.log1p(free_energy + pc_fovea_loss) + self.da_bias.float())
+        surp_scalar = spatial_surprise.mean(dim=(-3, -2, -1))
+        da_gate = torch.sigmoid(self.da_gain.float() * torch.log1p(surp_scalar + pc_fovea_loss) + self.da_bias.float())
         mem_next, mem_error = self.memory.update(mem_prev, h_prev, fovea_vec, da_gate)
 
-        # 7. Phase-synchronized spatial pooling -> Higher-Order IT concept update
+        # 7. Posterior Recall from updated M_t + Phase-synchronized pooling -> IT concept update
+        mem_post = self.memory.read(mem_next, h_prev)
         pool_logits = self.sync_attn_conv(torch.cat([u_next, sync_map.to(dtype=dtype)], dim=1)).float()
         pool_w = F.softmax(pool_logits.view(b, -1), dim=-1).view(b, 1, u_next.shape[2], u_next.shape[3])
         u_pooled = (u_next.float() * pool_w).sum(dim=(-2, -1)).to(dtype=dtype)
 
         it_inp = torch.cat(
-            [h_prev, mem_recall, u_pooled, fovea_vec, gaze_cur.to(dtype=dtype)],
+            [h_prev, mem_post, u_pooled, fovea_vec, gaze_cur.to(dtype=dtype)],
             dim=-1,
         )
         z_gate = torch.sigmoid(self.it_gate(it_inp))
@@ -611,7 +639,7 @@ class LivingCorticalCycle(nn.Module):
             "ior": ior_next,
             "gaze_next": gaze_next,
             "u_pooled": u_pooled,
-            "mem_recall": mem_recall,
+            "mem_recall": mem_post,
             "free_energy": free_energy,
             "pc_fovea_loss": pc_fovea_loss,
             "mem_error": mem_error,

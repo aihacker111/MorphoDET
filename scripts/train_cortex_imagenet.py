@@ -169,7 +169,7 @@ def main() -> None:
     parser.add_argument("--crit-weight", type=float, default=0.03, help="Edge-of-chaos criticality homeostasis weight")
     parser.add_argument("--mixup-alpha", type=float, default=0.2)
     parser.add_argument("--cutmix-alpha", type=float, default=1.0)
-    parser.add_argument("--mixup-prob", type=float, default=0.5)
+    parser.add_argument("--mixup-prob", type=float, default=-1.0, help="MixUp/CutMix prob (-1 = 0.0 w/ OfflineKD else 0.5)")
     parser.add_argument("--crop-min-scale", type=float, default=0.20)
     parser.add_argument("--color-jitter", type=float, default=0.3)
     parser.add_argument("--three-aug-prob", type=float, default=0.15)
@@ -476,8 +476,10 @@ def main() -> None:
             t_idx = batch[2].to(device, non_blocking=pin) if len(batch) == 4 else None
             t_val = batch[3].to(device, non_blocking=pin) if len(batch) == 4 else None
 
-            mix_prob = 0.0 if phase_name == "CONSOLIDATION" else args.mixup_prob
-            images_in, targets_in, _ = mixup_cutmix_batch(
+            default_mix = 0.0 if has_offline_kd else 0.5
+            base_mix_prob = default_mix if args.mixup_prob < 0.0 else args.mixup_prob
+            mix_prob = 0.0 if phase_name == "CONSOLIDATION" else base_mix_prob
+            images_in, targets_in, used_mix = mixup_cutmix_batch(
                 images,
                 targets,
                 num_classes=num_classes,
@@ -487,13 +489,15 @@ def main() -> None:
                 label_smoothing=args.label_smoothing,
             )
 
+            # Never apply single-image offline teacher logits to MixUp/CutMix-blended batches!
+            use_kd_step = has_offline_kd and (not used_mix)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 living_out = train_model(images_in, num_ticks=active_ticks, return_all=True)
                 loss_total, loss_parts = criterion(
                     living_out,
                     targets_in,
-                    teacher_idx=t_idx if has_offline_kd else None,
-                    teacher_val=t_val if has_offline_kd else None,
+                    teacher_idx=t_idx if use_kd_step else None,
+                    teacher_val=t_val if use_kd_step else None,
                     pc_weight_override=args.pc_weight * pc_mult,
                 )
                 loss_scaled = loss_total / float(grad_accum)

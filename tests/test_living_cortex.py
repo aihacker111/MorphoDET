@@ -272,3 +272,102 @@ def test_train_cortex_imagenet_synthetic_cli(tmp_path: Path):
     assert (save_dir / "logs.txt").exists()
     assert (save_dir / "plots" / "training_curves.png").exists()
     assert (save_dir / "plots" / "living_dynamics.png").exists()
+
+
+def test_vfe_precision_collapse_impossible():
+    """Verify exact Bayesian -log(Pi) barrier prevents ACh precision collapse (Pi -> 0)."""
+    torch.manual_seed(0)
+    cfg = _tiny_cfg(num_ticks=2)
+    col = ActiveCortexNet(config=cfg, num_classes=10).cycle.cortex.eval()
+
+    u_prev = torch.randn(2, cfg.cortical_dim, cfg.cortical_grid, cfg.cortical_grid)
+    basal = u_prev.clone()  # Tiny/zero prediction error scenario
+    ctx = torch.randn(2, cfg.concept_dim)
+    phi = torch.randn(2, cfg.osc_channels, cfg.cortical_grid, cfg.cortical_grid)
+
+    with torch.no_grad():
+        # Construct exact zero-error basal == u_hat so only the -log(Pi) barrier acts
+        coarse_h, coarse_w = max(2, cfg.cortical_grid // 2), max(2, cfg.cortical_grid // 2)
+        u_c = col.td_coarse_proj(torch.nn.functional.adaptive_avg_pool2d(u_prev, (coarse_h, coarse_w)))
+        sc, sh = col.topdown_film(ctx).chunk(2, dim=-1)
+        u_c = u_c * (1.0 + 0.5 * torch.tanh(sc)).view(2, -1, 1, 1) + sh.view(2, -1, 1, 1)
+        u_hat = col.topdown_refine(torch.nn.functional.interpolate(u_c, size=(cfg.cortical_grid, cfg.cortical_grid), mode="bilinear", align_corners=False))
+
+        col.ach_precision.weight.zero_()
+        col.ach_precision.bias.fill_(-12.0)  # Pi -> pi_min (0.15, blind)
+        _, _, _, vfe_blind, _ = col(u_prev, u_hat, ctx, phi)
+
+        col.ach_precision.bias.fill_(+12.0)  # Pi -> pi_max (3.0, sharp)
+        _, _, _, vfe_sharp, _ = col(u_prev, u_hat, ctx, phi)
+
+    # With zero prediction error, blindness (Pi -> 0.15) incurs ~0.5*log(20) ~= 1.50 penalty!
+    assert (vfe_blind >= 0.0).all() and (vfe_sharp >= 0.0).all()
+    assert (vfe_blind > vfe_sharp + 1.0).all(), f"Expected VFE blindness penalty: blind={vfe_blind}, sharp={vfe_sharp}"
+
+
+def test_retinotopic_fovea_preserves_internal_spatial_structure():
+    """Verify exact inverse retinotopic warp preserves distinct top vs bottom features inside fovea."""
+    torch.manual_seed(1)
+    cfg = _tiny_cfg(num_ticks=2)
+    retina = ActiveCortexNet(config=cfg, num_classes=10).retina.eval()
+
+    # Construct image with bright red top half and dark blue bottom half
+    img = torch.zeros(1, 3, 96, 96)
+    img[:, 0, :48, :] = 2.0
+    img[:, 2, 48:, :] = -2.0
+    gaze = torch.tensor([[0.0, 0.0, 0.60]])
+
+    with torch.no_grad():
+        _, splat, _ = retina.attend_fovea(img, gaze)
+
+    # Top rows vs bottom rows inside the foveated window must differ strongly (not a flat splat!)
+    top_patch = splat[:, :, 2:4, 2:6].mean(dim=(-2, -1))
+    bot_patch = splat[:, :, 4:6, 2:6].mean(dim=(-2, -1))
+    diff = (top_patch - bot_patch).norm().item()
+    assert diff > 0.25, f"Fovea warp lost internal spatial structure! diff={diff:.4f}"
+
+
+def test_straight_through_gaze_locks_onto_bimodal_peak():
+    """Verify Straight-Through Peak Selection locks onto an actual peak instead of averaging
+    two symmetric objects into empty center background (0, 0)."""
+    torch.manual_seed(2)
+    cfg = _tiny_cfg(num_ticks=2)
+    thal = ActiveCortexNet(config=cfg, num_classes=10).cycle.thalamus.eval()
+
+    g = cfg.cortical_grid
+    u = torch.zeros(1, cfg.cortical_dim, g, g)
+    concept = torch.zeros(1, cfg.concept_dim)
+    sync_map = torch.ones(1, 1, g, g)
+    ior = torch.zeros(1, 1, g, g)
+
+    # Two strong symmetric surprise peaks at top-left (0, 0) and bottom-right (g-1, g-1)
+    surprise = torch.zeros(1, 1, g, g)
+    surprise[:, :, 0, 0] = 50.0
+    surprise[:, :, g - 1, g - 1] = 50.0
+
+    with torch.no_grad():
+        thal.w_surprise.fill_(5.0)
+        next_gaze, _ = thal(u, concept, surprise, sync_map, ior)
+
+    # Must lock cleanly onto one of the corners (|x| > 0.5 and |y| > 0.5), NOT empty center (0, 0)!
+    cx, cy = abs(float(next_gaze[0, 0])), abs(float(next_gaze[0, 1]))
+    assert cx > 0.5 and cy > 0.5, f"Gaze fell into empty middle between bimodal peaks: ({cx:.3f}, {cy:.3f})"
+
+
+def test_single_tick_final_memory_receives_gradient():
+    """Verify causal Predict -> Update -> Read order ensures even T=1 final tick reads M_1."""
+    torch.manual_seed(3)
+    cfg = _tiny_cfg(num_ticks=1)
+    model = ActiveCortexNet(config=cfg, num_classes=10)
+    x = torch.randn(2, 3, 96, 96)
+    y = torch.tensor([1, 5], dtype=torch.long)
+
+    out = model(x, num_ticks=1, return_all=True)
+    loss, _ = LivingCortexLoss()(out, y)
+    loss.backward()
+
+    assert model.cycle.memory.v_proj.weight.grad is not None
+    assert model.cycle.memory.v_proj.weight.grad.abs().sum().item() > 0.0
+    assert model.cycle.memory.k_proj.weight.grad is not None
+    assert model.cycle.memory.k_proj.weight.grad.abs().sum().item() > 0.0
+
