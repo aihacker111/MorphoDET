@@ -528,7 +528,7 @@ class MassActionReaction(nn.Module):
         p, q = proj.chunk(2, dim=1)
         # Bilinear Mass-Action Lifting + Biological GRN (Lateral Inhibition) + Endocrine modulation
         reacted = F.silu(p) * q
-        gx = torch.linalg.vector_norm(reacted.float(), ord=2, dim=(-2, -1), keepdim=True)
+        gx = reacted.float().pow(2).sum(dim=(-2, -1), keepdim=True).add(1e-12).sqrt()
         nx = (gx / (gx.mean(dim=1, keepdim=True) + 1e-6)).to(dtype=reacted.dtype)
         reacted = reacted + self.grn_gamma.to(dtype=reacted.dtype) * (reacted * nx) + self.grn_beta.to(dtype=reacted.dtype)
         lo_out = self.epi_out[idx]

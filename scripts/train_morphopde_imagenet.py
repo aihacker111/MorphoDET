@@ -528,6 +528,15 @@ def main() -> None:
             torch._dynamo.reset()
         except Exception:
             pass
+        # Work around PyTorch Inductor MixOrderReduction bug (AssertionError: 128 v.s. 256)
+        # when fusing multi-scale GAP (128+256) & GRN reductions on channels_last tensors.
+        try:
+            import torch._inductor.config as inductor_cfg
+
+            if hasattr(inductor_cfg, "triton") and hasattr(inductor_cfg.triton, "mix_order_reduction"):
+                inductor_cfg.triton.mix_order_reduction = False
+        except Exception:
+            pass
         c_model = torch.compile(model, mode="default")
         c_regen = torch.compile(regen_fast_mod, mode="default") if regen_fast_mod is not None else None
         return c_model, c_regen
