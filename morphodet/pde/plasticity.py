@@ -285,6 +285,12 @@ def _resize_nonlocal_module(
                 _remove_params_from_optimizer(optimizer, [old_p])
         return
 
+    nh = max(1, nl_op.num_heads)
+    if new_rank % nh != 0:
+        new_rank = max(nh, int(round(new_rank / nh)) * nh)
+    if new_rank == old_rank:
+        return
+
     new_q_d = torch.empty((new_rank, nl_op.channels), device=device, dtype=dtype)
     new_k_d = torch.empty((new_rank, nl_op.channels), device=device, dtype=dtype)
     new_v_d = torch.empty((new_rank, nl_op.channels), device=device, dtype=dtype)
@@ -295,29 +301,42 @@ def _resize_nonlocal_module(
     nn.init.kaiming_uniform_(new_v_d, a=math.sqrt(5))
 
     sel_idx: Optional[torch.Tensor] = None
+    grow_dst_idx: Optional[torch.Tensor] = None
     if old_rank > 0 and old_q is not None and old_k is not None and old_v is not None and old_o is not None:
-        # Exact 1/r scale compensation: (1/r_new) * (r_new/r_old * W_o_old) == (1/r_old) * W_o_old!
-        scale_comp = float(new_rank) / float(old_rank)
+        old_rh = old_rank // nh
+        new_rh = new_rank // nh
+        # Exact 1/r_h scale compensation per head -> <1e-6 zero-shock function preservation!
+        scale_comp = float(new_rh) / float(old_rh)
         if new_rank > old_rank:
-            dn = new_rank - old_rank
-            new_q_d[:old_rank].copy_(old_q)
-            new_q_d[old_rank:].copy_(_orthogonal_complement_rows(old_q, dn))
-            new_k_d[:old_rank].copy_(old_k)
-            new_k_d[old_rank:].copy_(_orthogonal_complement_rows(old_k, dn))
-            new_v_d[:old_rank].copy_(old_v)
-            new_v_d[old_rank:].copy_(_orthogonal_complement_rows(old_v, dn))
-            if old_g is not None:
-                new_g_d[:old_rank].copy_(old_g)
-            else:
-                new_g_d[:old_rank].fill_(1.0)
-            new_o_d[:, :old_rank].copy_(old_o * scale_comp)
-            # Zero newborn mode_gate & out_proj columns -> exact <1e-6 0-shock preservation!
+            dn_h = new_rh - old_rh
+            dst_parts = []
+            for h in range(nh):
+                o0, o1 = h * old_rh, (h + 1) * old_rh
+                n0, n1, n2 = h * new_rh, h * new_rh + old_rh, (h + 1) * new_rh
+                dst_parts.append(torch.arange(n0, n1, device=device))
+                new_q_d[n0:n1].copy_(old_q[o0:o1])
+                new_q_d[n1:n2].copy_(_orthogonal_complement_rows(old_q[o0:o1], dn_h))
+                new_k_d[n0:n1].copy_(old_k[o0:o1])
+                new_k_d[n1:n2].copy_(_orthogonal_complement_rows(old_k[o0:o1], dn_h))
+                new_v_d[n0:n1].copy_(old_v[o0:o1])
+                new_v_d[n1:n2].copy_(_orthogonal_complement_rows(old_v[o0:o1], dn_h))
+                if old_g is not None:
+                    new_g_d[n0:n1].copy_(old_g[o0:o1])
+                else:
+                    new_g_d[n0:n1].fill_(1.0)
+                new_o_d[:, n0:n1].copy_(old_o[:, o0:o1] * scale_comp)
+            grow_dst_idx = torch.cat(dst_parts, dim=0)
         else:
-            if keep_indices is None:
-                energies = nl_op.column_energies()
-                sel_idx = torch.topk(energies, k=new_rank, largest=True).indices.sort().values
-            else:
+            if keep_indices is not None and keep_indices.numel() == new_rank:
                 sel_idx = keep_indices.to(device=device)
+            else:
+                energies = nl_op.column_energies()
+                kept = []
+                for h in range(nh):
+                    o0, o1 = h * old_rh, (h + 1) * old_rh
+                    top_h = torch.topk(energies[o0:o1], k=new_rh, largest=True).indices.sort().values + o0
+                    kept.append(top_h)
+                sel_idx = torch.cat(kept, dim=0).to(device=device)
             new_q_d.copy_(old_q.index_select(0, sel_idx))
             new_k_d.copy_(old_k.index_select(0, sel_idx))
             new_v_d.copy_(old_v.index_select(0, sel_idx))
@@ -341,16 +360,44 @@ def _resize_nonlocal_module(
     nl_op.mode_gate = new_g
     nl_op.out_proj = new_o
 
+    def _replace_with_head_map(old_p: nn.Parameter, new_p: nn.Parameter, dim_resize: int) -> None:
+        assert optimizer is not None
+        if grow_dst_idx is None:
+            _replace_param_in_optimizer(optimizer, old_p, new_p, keep_indices=sel_idx, dim_to_resize=dim_resize)
+            return
+        # Remap AdamW momentum/variance cleanly per head when growing multi-head rank
+        old_state = optimizer.state.pop(old_p, None)
+        for group in optimizer.param_groups:
+            for i, p in enumerate(group["params"]):
+                if p is old_p:
+                    group["params"][i] = new_p
+                    break
+        if not old_state:
+            return
+        new_state: Dict[str, Any] = {}
+        for k, val in old_state.items():
+            if not isinstance(val, torch.Tensor) or val.ndim == 0:
+                new_state[k] = val.clone() if isinstance(val, torch.Tensor) else val
+                continue
+            buf = torch.zeros_like(new_p, dtype=val.dtype)
+            idx_d = grow_dst_idx.to(device=val.device)
+            if val.ndim == 1 or dim_resize == 0:
+                buf.index_copy_(0, idx_d, val)
+            else:
+                buf.index_copy_(1, idx_d, val)
+            new_state[k] = buf
+        optimizer.state[new_p] = new_state
+
     if optimizer is not None:
         if old_q is not None and old_k is not None and old_v is not None and old_o is not None:
-            _replace_param_in_optimizer(optimizer, old_q, new_q, keep_indices=sel_idx, dim_to_resize=0)
-            _replace_param_in_optimizer(optimizer, old_k, new_k, keep_indices=sel_idx, dim_to_resize=0)
-            _replace_param_in_optimizer(optimizer, old_v, new_v, keep_indices=sel_idx, dim_to_resize=0)
+            _replace_with_head_map(old_q, new_q, 0)
+            _replace_with_head_map(old_k, new_k, 0)
+            _replace_with_head_map(old_v, new_v, 0)
             if old_g is not None:
-                _replace_param_in_optimizer(optimizer, old_g, new_g, keep_indices=sel_idx, dim_to_resize=0)
+                _replace_with_head_map(old_g, new_g, 0)
             else:
                 _register_new_params_in_optimizer(optimizer, [new_g])
-            _replace_param_in_optimizer(optimizer, old_o, new_o, keep_indices=sel_idx, dim_to_resize=1)
+            _replace_with_head_map(old_o, new_o, 1)
         else:
             _register_new_params_in_optimizer(optimizer, [new_q, new_k, new_v, new_g, new_o])
 
@@ -377,8 +424,11 @@ class OntogeneticPlasticityController:
         nonlocal_delta: int = 8,
         max_gflops: float = 0.0,
         flops_penalty: float = 0.35,
+        kleiber_lambda: float = 2.2,
+        kleiber_gamma: float = 3.0,
+        kleiber_flops_weight: float = 2.5,
         prune_energy_ratio: float = 0.08,
-        grow_util_thresh: float = 0.85,
+        grow_util_thresh: float = 0.80,
         sat_trigger_thresh: float = 0.88,
         residual_grow_thresh: float = 0.22,
         residual_prune_thresh: float = 0.008,
@@ -389,6 +439,9 @@ class OntogeneticPlasticityController:
         self.max_total_params = int(max_total_params)
         self.max_gflops = float(max_gflops)
         self.flops_penalty = float(flops_penalty)
+        self.kleiber_lambda = float(kleiber_lambda)
+        self.kleiber_gamma = float(kleiber_gamma)
+        self.kleiber_flops_weight = float(kleiber_flops_weight)
         self.total_steps = max(0, int(total_steps))
         self.warmup_steps = max(0, int(warmup_steps))
         self.plateau_rel_thresh = float(plateau_rel_thresh)
@@ -445,6 +498,7 @@ class OntogeneticPlasticityController:
 
         # Continuous homeostatic state
         self._initial_total_params: Optional[int] = None
+        self._initial_gflops: Optional[float] = None
         self._last_evolve_step: int = -10**9
         self._step_last_grown: Dict[Tuple[int, int], int] = {}
         self._step_last_pruned: Dict[Tuple[int, int], int] = {}
@@ -466,6 +520,7 @@ class OntogeneticPlasticityController:
     def state_dict(self) -> Dict[str, Any]:
         return {
             "initial_total_params": self._initial_total_params,
+            "initial_gflops": self._initial_gflops,
             "last_evolve_step": self._last_evolve_step,
             "step_last_grown": {f"{s}:{t}": int(v) for (s, t), v in self._step_last_grown.items()},
             "step_last_pruned": {f"{s}:{t}": int(v) for (s, t), v in self._step_last_pruned.items()},
@@ -481,6 +536,7 @@ class OntogeneticPlasticityController:
 
     def load_state_dict(self, state: Dict[str, Any]) -> None:
         self._initial_total_params = state.get("initial_total_params")
+        self._initial_gflops = state.get("initial_gflops")
         self._last_evolve_step = int(state.get("last_evolve_step", -10**9))
         slg = state.get("step_last_grown", {})
         self._step_last_grown = {}
@@ -576,13 +632,18 @@ class OntogeneticPlasticityController:
     def _estimate_nonlocal_delta_gflops(stage_idx: int, pde: DampedWaveMorphoPDE, delta_rank: int, img_size: int = 224) -> float:
         hw = (img_size / float(2 ** (stage_idx + 2))) ** 2
         c = pde.channels
+        nh = max(1, pde.nonlocal_op.num_heads)
         r0 = pde.nonlocal_op.rank
         r1 = r0 + delta_rank
-        d_macs = pde.num_steps * (4 * c * delta_rank * hw + 2 * (r1 * r1 - r0 * r0) * hw)
+        d_macs = pde.num_steps * (4 * c * delta_rank * hw + (2.0 / nh) * (r1 * r1 - r0 * r0) * hw)
         return float(2.0 * d_macs / 1e9)
 
     def _estimate_step_params(self, pde: DampedWaveMorphoPDE, rank: int) -> int:
-        return 4 * pde.channels + self._estimate_rank_delta_params(pde, rank) + 2
+        c = pde.channels
+        k = pde.diffusion.kernel_size
+        # Includes per-step RepDepthwiseConv (k^2 + 3^2 + 2*BN) + AdaGN/scales + LoRA + CFL
+        dw_p = c * (k * k + (9 if k > 3 else 0) + (4 if k > 3 else 2))
+        return dw_p + 4 * c + self._estimate_rank_delta_params(pde, rank) + 2
 
     @staticmethod
     def _estimate_step_gflops(stage_idx: int, pde: DampedWaveMorphoPDE, rank: int, img_size: int = 224) -> float:
@@ -594,13 +655,36 @@ class OntogeneticPlasticityController:
         diff_calls = 2 if pde.use_strang else 1
         diff_macs = diff_calls * (c * k2 + g * 9) * hw
         nl_r = pde.nonlocal_op.rank
-        nl_macs = (4 * c * nl_r * hw + 2 * nl_r * nl_r * hw) if nl_r > 0 else 0.0
+        nl_h = max(1, pde.nonlocal_op.num_heads)
+        nl_macs = (4 * c * nl_r * hw + (2.0 / nl_h) * nl_r * nl_r * hw) if nl_r > 0 else 0.0
         react_macs = (c * 2 * h + h * c + rank * (c + 2 * h + h + c)) * hw
         return float(2.0 * (diff_macs + nl_macs + react_macs) / 1e9)
 
-    def _metabolic_fitness(self, svd_util: float, delta_gflops: float) -> float:
-        """FLOPs-aware Metabolic Fitness: prefers deep semantic stages over costly high-res stages."""
-        return float(svd_util) / (1.0 + self.flops_penalty * (max(0.0, delta_gflops) / 0.01))
+    def _kleiber_free_energy(
+        self,
+        utility: float,
+        base_util: float,
+        delta_params: int,
+        delta_gflops: float,
+        cur_params: int,
+        birth_params: int,
+        birth_gflops: float,
+    ) -> float:
+        """Kleiber Allometric Free-Energy Selection Law: ``dF(a) = G(a) - T(a | P, F)``.
+
+        Positive ``dF > 0`` selects high-value mutations; as the organism grows, smooth
+        allometric tax ``lambda_0 * (P/P_0)^gamma`` naturally drives ``dF <= 0`` without
+        needing a brittle hard FLOPs wall!
+        """
+        gain = max(0.0, float(utility) - float(base_util))
+        if self.kleiber_lambda <= 0.0:
+            return gain
+        size_ratio = max(1.0, float(cur_params) / float(max(1, birth_params)))
+        rel_cost = (float(max(0, delta_params)) / float(max(1, birth_params))) + (
+            self.kleiber_flops_weight * float(max(0.0, delta_gflops)) / float(max(1e-3, birth_gflops))
+        )
+        tax = self.kleiber_lambda * (size_ratio ** self.kleiber_gamma) * rel_cost
+        return gain - tax
 
     def _run_surgery(
         self,
@@ -621,21 +705,30 @@ class OntogeneticPlasticityController:
         has_res = [len(b) > 0 for b in self._stage_res]
         mean_res = [sum(b) / max(len(b), 1) if b else 0.0 for b in self._stage_res]
         cur_total = int(model.total_parameter_count())  # type: ignore[attr-defined]
-        cur_gflops = float(model.estimate_gflops(224)) if hasattr(model, "estimate_gflops") else 0.0
+        cur_gflops = float(model.estimate_gflops(224)) if hasattr(model, "estimate_gflops") else 0.55
+        if self._initial_total_params is None:
+            self._initial_total_params = cur_total
+        if self._initial_gflops is None or self._initial_gflops <= 0.0:
+            self._initial_gflops = max(0.05, cur_gflops)
+        birth_params = int(self._initial_total_params)
+        birth_gflops = float(self._initial_gflops)
         raw_gf_cap = self.max_gflops if self.max_gflops > 0.0 else float(getattr(cfg, "max_gflops", 0.0))
         gflops_cap = raw_gf_cap if raw_gf_cap > 0.0 else float("inf")
 
-        # Measure exact Eckart-Young-Mirsky SVD utilization across ALL (stage, step) pairs
+        # Measure exact Eckart-Young-Mirsky SVD utilization & Kleiber Free-Energy across ALL slots
         svd_utils: List[Tuple[int, int, float, float]] = []
         for s_idx, pde in enumerate(stages):
+            dp = self._estimate_rank_delta_params(pde, self.rank_delta)
             dgf = self._estimate_rank_delta_gflops(s_idx, pde, self.rank_delta)
             for t_idx in range(pde.num_steps):
                 u_val = 0.5 * (
                     pde.reaction.epi_in[t_idx].effective_rank_utilization()
                     + pde.reaction.epi_out[t_idx].effective_rank_utilization()
                 )
-                fitness = self._metabolic_fitness(u_val, dgf)
-                svd_utils.append((s_idx, t_idx, u_val, fitness))
+                fe = self._kleiber_free_energy(
+                    u_val, self.grow_util_thresh, dp, dgf, cur_total, birth_params, birth_gflops
+                )
+                svd_utils.append((s_idx, t_idx, u_val, fe))
         max_util = max((u for _, _, u, _ in svd_utils), default=0.0)
 
         actions: List[str] = []
@@ -712,13 +805,12 @@ class OntogeneticPlasticityController:
                 break
 
         # ------------------------------------------------------------------
-        # 2. METABOLIC ORTHOGONAL NEUROGENESIS (FLOPs-aware Fitness Ranking)
-        #    Anti-ping-pong: never regrow a slot pruned in this event or in cooldown.
-        #    Anti-starvation: reserve headroom for high-SVD deeper stages (s2/s3)!
+        # 2. KLEIBER FREE-ENERGY ORTHOGONAL NEUROGENESIS (dF = G - T > 0)
+        #    Self-limiting without hard FLOPs walls; anti-ping-pong + Stage-3 reservation!
         # ------------------------------------------------------------------
-        svd_utils.sort(key=lambda item: (round(item[3], 3), item[0]), reverse=True)
+        svd_utils.sort(key=lambda item: (round(item[3], 4), item[0]), reverse=True)
         grew_count = 0
-        for s_idx, t_idx, u_val, _fit in svd_utils:
+        for s_idx, t_idx, u_val, _fe0 in svd_utils:
             if grew_count >= 2:
                 break
             if t_idx >= stages[s_idx].num_steps:
@@ -736,12 +828,15 @@ class OntogeneticPlasticityController:
                 continue
             cost = self._estimate_rank_delta_params(pde, self.rank_delta)
             dgf = self._estimate_rank_delta_gflops(s_idx, pde, self.rank_delta)
+            # Re-evaluate live Kleiber Free-Energy at current size cur_total
+            fe_live = self._kleiber_free_energy(
+                u_val, self.grow_util_thresh, cost, dgf, cur_total, birth_params, birth_gflops
+            )
+            if fe_live <= 0.0:
+                continue
             if cur_gflops + dgf > gflops_cap:
                 continue
             if cur_total + cost > budget_cap:
-                # Anti-starvation reservation: if a strongly saturated semantic bottleneck
-                # still fits the global cap but is waiting on the concave envelope, pause
-                # rather than letting cheaper low-SVD stages consume the headroom!
                 if (
                     (not is_crystallizing)
                     and (u_val >= self.sat_trigger_thresh)
@@ -760,17 +855,16 @@ class OntogeneticPlasticityController:
             cur_gflops += dgf
             grew_count += 1
             self._step_last_grown[(s_idx, t_idx)] = global_step
-            actions.append(f"orth_grow(s{s_idx}.t{t_idx}:{r_cur}->{r_new}, svd={u_val:.2f})")
+            actions.append(f"orth_grow(s{s_idx}.t{t_idx}:{r_cur}->{r_new}, svd={u_val:.2f}, dF={fe_live:+.3f})")
 
         # ------------------------------------------------------------------
-        # 2B. NON-LOCAL CHEMOTAXIS RANK EVOLUTION on Omega_16 (s=2) & Omega_32 (s=3)
+        # 2B. MULTI-HEAD NON-LOCAL CHEMOTAXIS EVOLUTION on Omega_16 & Omega_32
         # ------------------------------------------------------------------
         for s_idx in (3, 2):
             pde = stages[s_idx]
             nl_op = getattr(pde, "nonlocal_op", None)
             if nl_op is None or nl_op.rank == 0:
                 continue
-            # Prune dead non-local spectral modes first
             last_nlg = self._nl_last_grown.get(s_idx, -10**9)
             if (not self.continuous_mode or (global_step - last_nlg) >= self.grace_steps) and (
                 nl_op.rank - self.nonlocal_delta >= self.min_nonlocal_rank
@@ -781,8 +875,16 @@ class OntogeneticPlasticityController:
                     weak_nl = int((e_norm < self.prune_energy_ratio).sum().item())
                     if weak_nl >= self.nonlocal_delta:
                         r_old = nl_op.rank
+                        nh = max(1, nl_op.num_heads)
                         r_new = max(self.min_nonlocal_rank, r_old - self.nonlocal_delta)
-                        keep_nl = torch.topk(e_norm, k=r_new, largest=True).indices.sort().values
+                        old_rh = r_old // nh
+                        new_rh = r_new // nh
+                        keep_parts = [
+                            torch.topk(e_norm[h * old_rh : (h + 1) * old_rh], k=new_rh, largest=True).indices.sort().values
+                            + h * old_rh
+                            for h in range(nh)
+                        ]
+                        keep_nl = torch.cat(keep_parts, dim=0)
                         _resize_nonlocal_module(nl_op, r_new, optimizer=optimizer, keep_indices=keep_nl)
                         if ema_stages is not None:
                             _resize_nonlocal_module(ema_stages[s_idx].nonlocal_op, r_new, optimizer=None, keep_indices=keep_nl)
@@ -812,6 +914,11 @@ class OntogeneticPlasticityController:
                 continue
             nl_cost = self._estimate_nonlocal_delta_params(pde, self.nonlocal_delta)
             nl_dgf = self._estimate_nonlocal_delta_gflops(s_idx, pde, self.nonlocal_delta)
+            fe_nl = self._kleiber_free_energy(
+                u_nl, self.grow_util_thresh, nl_cost, nl_dgf, cur_total, birth_params, birth_gflops
+            )
+            if fe_nl <= 0.0:
+                continue
             if cur_total + nl_cost > budget_cap or cur_gflops + nl_dgf > gflops_cap:
                 continue
             r_new = r_cur + self.nonlocal_delta
@@ -821,7 +928,7 @@ class OntogeneticPlasticityController:
             cur_total += nl_cost
             cur_gflops += nl_dgf
             self._nl_last_grown[s_idx] = global_step
-            actions.append(f"nl_grow(s{s_idx}:{r_cur}->{r_new}, svd={u_nl:.2f})")
+            actions.append(f"nl_grow(s{s_idx}:{r_cur}->{r_new}, svd={u_nl:.2f}, dF={fe_nl:+.3f})")
             nl_grew = True
 
         # ------------------------------------------------------------------
@@ -840,6 +947,11 @@ class OntogeneticPlasticityController:
             init_r = max(self.min_rank, cfg.stage_base_ranks[s_idx] // 2)
             step_cost = self._estimate_step_params(pde, init_r)
             step_gf = self._estimate_step_gflops(s_idx, pde, init_r)
+            fe_d = self._kleiber_free_energy(
+                mean_res[s_idx], self.residual_grow_thresh, step_cost, step_gf, cur_total, birth_params, birth_gflops
+            )
+            if fe_d <= 0.0:
+                continue
             if cur_total + step_cost > budget_cap or cur_gflops + step_gf > gflops_cap:
                 continue
 

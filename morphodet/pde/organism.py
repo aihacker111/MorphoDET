@@ -54,6 +54,7 @@ class _MorphoPDEFieldBase(nn.Module):
                     step_ranks=ranks[s],
                     use_strang=config.stage_strang[s],
                     nonlocal_rank=config.nonlocal_ranks[s],
+                    nonlocal_heads=config.nonlocal_heads,
                 )
                 for s in range(4)
             ]
@@ -189,7 +190,9 @@ class _MorphoPDEFieldBase(nn.Module):
             diff_calls = 2 if pde.use_strang else 1
             diff_macs = diff_calls * (c * k2 + g * 9) * hw
             nl_r = pde.nonlocal_op.rank
-            nl_macs = (4 * c * nl_r * hw + 2 * nl_r * nl_r * hw) if nl_r > 0 else 0.0
+            nl_h = max(1, pde.nonlocal_op.num_heads)
+            nl_rh = nl_r // nl_h if nl_r > 0 else 0
+            nl_macs = (4 * c * nl_r * hw + 2 * nl_h * nl_rh * nl_rh * hw) if nl_r > 0 else 0.0
             base_react_macs = (c * (2 * h_dim) + h_dim * c) * hw
             for t in range(pde.num_steps):
                 r_t = pde.reaction.epi_in[t].rank
@@ -308,7 +311,8 @@ class MorphoPDENet(_MorphoPDEFieldBase):
         cfg = config if config is not None else MorphoPDEConfig.preset("pico")
         super().__init__(cfg)
         self.num_classes = num_classes
-        out_c = cfg.out_channels
+        self.multiscale_readout = bool(cfg.multiscale_readout)
+        out_c = (cfg.stage_channels[2] + cfg.out_channels) if self.multiscale_readout else cfg.out_channels
         self.head_norm = nn.LayerNorm(out_c)
         self.head_drop = nn.Dropout(p=drop_rate)
         self.head_fc = nn.Linear(out_c, num_classes)
@@ -329,8 +333,12 @@ class MorphoPDENet(_MorphoPDEFieldBase):
             extra_steps=extra_steps,
             halt_thresh=halt_thresh,
         )
-        # Global spatial integral of final Omega_32 manifold -> direct classifier
-        feat = self.head_norm(solved["u32"].mean(dim=(-2, -1)))
+        # Multi-Scale Equilibrium Readout: GAP(Omega_16) + GAP(Omega_32) breaks 256->1000 bottleneck!
+        if self.multiscale_readout:
+            pooled = torch.cat([solved["u16"].mean(dim=(-2, -1)), solved["u32"].mean(dim=(-2, -1))], dim=1)
+        else:
+            pooled = solved["u32"].mean(dim=(-2, -1))
+        feat = self.head_norm(pooled)
         logits = self.head_fc(self.head_drop(feat))
         if collect_telemetry and return_u0_16:
             return logits, solved["telemetry"], solved["u0_16"]

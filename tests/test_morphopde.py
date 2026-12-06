@@ -188,7 +188,7 @@ def test_planarian_regeneration_and_bf16_amp_safety():
     total.backward()
     assert clf.stem.net[0].conv3x3.weight.grad is not None
     assert clf.stem.net[0].conv1x1.weight.grad is not None
-    assert clf.stages[2].diffusion.dw_conv.weight.grad is not None
+    assert clf.stages[2].diffusion.dw_convs[0].dw_large.weight.grad is not None
     assert clf.stages[2].reaction.w_in.weight.grad is not None
     assert regen.mask_token.grad is not None
     assert all(p.grad is None for p in ema.ema.parameters())
@@ -608,7 +608,8 @@ def test_full_vocab_topk_kd_and_step1_nonzero_gradients():
     loss = torch.nn.functional.cross_entropy(y, torch.tensor([3, 7]))
     loss.backward()
     for s_idx, stage in enumerate(net.stages):
-        assert stage.diffusion.dw_conv.weight.grad.abs().sum().item() > 0.0, f"Dead diffusion grad at stage {s_idx}"
+        for t_idx, dw in enumerate(stage.diffusion.dw_convs):
+            assert dw.dw_large.weight.grad.abs().sum().item() > 0.0, f"Dead diffusion grad at s{s_idx}.t{t_idx}"
         assert stage.reaction.w_in.weight.grad.abs().sum().item() > 0.0, f"Dead w_in grad at stage {s_idx}"
         assert stage.reaction.endocrine_enc[0].weight.grad.abs().sum().item() > 0.0, f"Dead endocrine grad at stage {s_idx}"
         assert stage.reaction.core_endocrine_gate.weight.grad.abs().sum().item() > 0.0, f"Dead endocrine gate grad at stage {s_idx}"
@@ -642,26 +643,26 @@ def test_plasticity_anti_pingpong_and_stage3_anti_starvation():
         torch.nn.init.orthogonal_(model.stages[3].reaction.epi_out[0].u)
         torch.nn.init.orthogonal_(model.stages[0].reaction.epi_in[0].u)
         torch.nn.init.orthogonal_(model.stages[0].reaction.epi_out[0].u)
-        # Make 4 columns of Stage 1 step 0 dead (<0.08 mean) while keeping other 4 strong -> triggers prune
-        model.stages[1].reaction.epi_in[0].u[:, :4].zero_()
-        model.stages[1].reaction.epi_out[0].u[:, :4].zero_()
+        # Make 4 columns of Stage 2 step 0 dead (<0.08 mean) while keeping other 4 strong -> triggers prune (8->4)
+        model.stages[2].reaction.epi_in[0].u[:, :4].zero_()
+        model.stages[2].reaction.epi_out[0].u[:, :4].zero_()
 
-    # Set envelope budget to cur_total + 2,500: even after pruning s1.t0 (-2.2K),
-    # headroom (~4.7K) fits Stage 0 (1.1K) but NOT Stage 3 (~8.6K)!
+    # Set envelope budget to cur_total + 1,500: even after pruning s2.t0 (~3.6K),
+    # headroom (~5.1K) fits Stage 0 (~1K) but NOT Stage 3 (~7K)!
     cur_p = model.total_parameter_count()
     ev = ctrl._run_surgery(
         epoch=50,
         global_step=125_000,
         trigger="dual_ema_plateau",
-        budget_cap=cur_p + 2500,
+        budget_cap=cur_p + 1500,
         is_crystallizing=False,
         model=model,
         optimizer=opt,
         ema=ema,
     )
-    # Anti-ping-pong: s1.t0 was pruned, MUST NOT be regrown in the same event!
-    assert any(a.startswith("prune(s1.t0:") for a in ev.actions)
-    assert not any(a.startswith("orth_grow(s1.t0:") for a in ev.actions)
+    # Anti-ping-pong: s2.t0 was pruned, MUST NOT be regrown in the same event!
+    assert any(a.startswith("prune(s2.t0:") for a in ev.actions)
+    assert not any(a.startswith("orth_grow(s2.t0:") for a in ev.actions)
     # Anti-starvation: Stage 0 MUST NOT steal headroom while saturated Stage 3 is waiting on envelope!
     assert not any(a.startswith("orth_grow(s0.t0:") for a in ev.actions)
 
@@ -779,7 +780,7 @@ def test_metabolic_evolution_nonlocal_depth_and_paper_report(tmp_path: Path):
             for t in range(pde.num_steps):
                 pde.reaction.epi_in[t].u.fill_(1.0)
                 pde.reaction.epi_out[t].u.fill_(1.0)
-        # Saturate Stage 3 NonLocalChemotaxis -> triggers nl_grow(s3:32->40)
+        # Saturate Stage 3 NonLocalChemotaxis -> triggers nl_grow(s3:24->32)
         torch.nn.init.orthogonal_(model.stages[3].nonlocal_op.out_proj)
 
     # Record ultra-low residual on Stage 1 -> triggers bi-directional prune_depth(s1:2->1)
@@ -795,9 +796,9 @@ def test_metabolic_evolution_nonlocal_depth_and_paper_report(tmp_path: Path):
         ema=ema,
     )
     assert any(a.startswith("prune_depth(s1:2->1") for a in ev1.actions)
-    assert any(a.startswith("nl_grow(s3:32->40") for a in ev1.actions)
+    assert any(a.startswith("nl_grow(s3:24->32") for a in ev1.actions)
     assert model.config.stage_steps[1] == 1
-    assert model.config.nonlocal_ranks[3] == 40
+    assert model.config.nonlocal_ranks[3] == 32
     assert model.total_parameter_count() <= cfg.max_total_params
 
     # Crystallization triggers Baldwin Genetic Assimilation
@@ -825,3 +826,62 @@ def test_metabolic_evolution_nonlocal_depth_and_paper_report(tmp_path: Path):
     artifacts = generate_paper_plots(tmp_path, total_epochs=100, cooldown_epochs=10, max_total_params=cfg.max_total_params)
     names = {p.name for p in artifacts}
     assert {"training_curves.png", "training_curves.pdf", "evolution_dynamics.png", "morphology_heatmap.png", "paper_summary_table.tex"} <= names
+
+
+def test_repdwconv_exact_folding_and_kleiber_self_limiting():
+    """Verify RepDepthwiseConv FP64 folding (<1e-5) and Kleiber Free-Energy self-limiting equilibrium."""
+    from morphodet.pde import RepDepthwiseConv
+
+    torch.manual_seed(33)
+    rep = RepDepthwiseConv(channels=64, kernel_size=7)
+    x = torch.randn(2, 64, 16, 16)
+    # Run training forward passes to populate non-trivial BN running stats
+    for _ in range(3):
+        rep(torch.randn(2, 64, 16, 16) * 2.0 + 0.5)
+    rep.eval()
+    p_before = sum(p.numel() for p in rep.parameters())
+    with torch.no_grad():
+        y_before = rep(x)
+    rep.reparameterize()
+    p_after = sum(p.numel() for p in rep.parameters())
+    with torch.no_grad():
+        y_after = rep(x)
+    assert p_after < p_before
+    assert float((y_before - y_after).abs().max().item()) < 1e-5
+
+    # Kleiber Free-Energy Law: high-FLOPs low-SVD early stage rejected; deep saturated Stage 3 accepted at birth;
+    # and when organism grows large (P/P_0 = 1.6), moderate SVD is naturally self-limited (dF <= 0)!
+    ctrl = OntogeneticPlasticityController(
+        total_epochs=300, max_total_params=2_000_000, kleiber_lambda=2.2, kleiber_gamma=3.0, kleiber_flops_weight=2.5
+    )
+    fe_s3_birth = ctrl._kleiber_free_energy(0.98, 0.80, 7048, 0.0007, 1_100_000, 1_100_000, 0.54)
+    fe_s0_low = ctrl._kleiber_free_energy(0.84, 0.80, 1128, 0.0052, 1_100_000, 1_100_000, 0.54)
+    fe_s3_large = ctrl._kleiber_free_energy(0.86, 0.80, 7048, 0.0007, 1_760_000, 1_100_000, 0.54)
+    assert fe_s3_birth > 0.10
+    assert fe_s0_low < 0.0
+    assert fe_s3_large <= 0.0
+
+
+def test_repnext_cosine_lr_and_regen_decay():
+    """Verify exact RepNeXt/timm Cosine LR schedule (warmup_lr -> peak -> min_lr tail) & regen decay."""
+    from scripts.train_morphopde_imagenet import build_lr_lambda, compute_epoch_regen_weight
+
+    fn = build_lr_lambda(
+        warmup_steps=500,
+        total_steps=30_000,
+        base_lr=3e-3,
+        warmup_lr=1e-6,
+        min_lr=1e-5,
+        lr_cooldown_steps=1000,
+    )
+    assert abs(fn(0) * 3e-3 - 1e-6) < 1e-9
+    assert abs(fn(500) * 3e-3 - 3e-3) < 1e-9
+    # Flat min_lr=1e-5 throughout final lr_cooldown_steps (29,000..30,000)
+    assert abs(fn(29_000) * 3e-3 - 1e-5) < 1e-9
+    assert abs(fn(29_999) * 3e-3 - 1e-5) < 1e-9
+
+    # Regen weight holds during Plastic (Ep <= 180), decays in Crystallized (Ep 240), and hits 0 in Cool-Down
+    assert abs(compute_epoch_regen_weight(0.15, 100, 300, 286) - 0.15) < 1e-9
+    mid_w = compute_epoch_regen_weight(0.15, 240, 300, 286)
+    assert 0.02 < mid_w < 0.14
+    assert compute_epoch_regen_weight(0.15, 286, 300, 286) == 0.0

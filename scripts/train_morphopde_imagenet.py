@@ -77,16 +77,47 @@ def render_bar(current: int, total: int, width: int = 20) -> str:
     return "[" + "█" * filled + "░" * (width - filled) + f"] {current:02d}/{total:02d}"
 
 
-def build_lr_lambda(warmup_steps: int, total_steps: int, min_lr_ratio: float = 0.005):
+def build_lr_lambda(
+    warmup_steps: int,
+    total_steps: int,
+    base_lr: float = 3e-3,
+    warmup_lr: float = 1e-6,
+    min_lr: float = 1e-5,
+    lr_cooldown_steps: int = 0,
+):
+    """Exact RepNeXt / timm CosineLRScheduler: linear warmup -> cosine decay -> flat min_lr tail."""
+    peak = max(float(base_lr), 1e-8)
+    warm_ratio = min(1.0, max(0.0, float(warmup_lr) / peak))
+    min_ratio = min(1.0, max(0.0, float(min_lr) / peak))
+    decay_end = max(warmup_steps + 1, total_steps - max(0, int(lr_cooldown_steps)))
+
     def _lr_scale(step: int) -> float:
         if warmup_steps > 0 and step < warmup_steps:
-            return float(step + 1) / float(warmup_steps)
-        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+            frac = float(step) / float(warmup_steps)
+            return warm_ratio + (1.0 - warm_ratio) * frac
+        if step >= decay_end:
+            return min_ratio
+        progress = float(step - warmup_steps) / float(max(1, decay_end - warmup_steps))
         progress = min(1.0, max(0.0, progress))
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+        return min_ratio + (1.0 - min_ratio) * cosine
 
     return _lr_scale
+
+
+def compute_epoch_regen_weight(base_weight: float, epoch: int, total_epochs: int, cooldown_start: int) -> float:
+    """Hold Planarian Regen during Plastic phase, cosine-decay in Crystallized, 0 in Cool-Down."""
+    if base_weight <= 0.0:
+        return 0.0
+    if epoch >= cooldown_start:
+        return 0.0
+    cryst_ep = max(1, int(round(total_epochs * 0.60)))
+    if epoch <= cryst_ep or cooldown_start <= cryst_ep:
+        return float(base_weight)
+    prog = float(epoch - cryst_ep) / float(max(1, cooldown_start - cryst_ep))
+    prog = min(1.0, max(0.0, prog))
+    cos_scale = 0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * prog))
+    return float(base_weight) * cos_scale
 
 
 def main() -> None:
@@ -108,14 +139,17 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=150)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--grad-accum", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=2e-3)
-    parser.add_argument("--weight-decay", type=float, default=0.015, help="Tuned for sub-1M backbones (avoid crushing tiny weights)")
-    parser.add_argument("--warmup-epochs", type=int, default=2)
+    parser.add_argument("--lr", type=float, default=3e-3, help="Peak LR (RepNeXt uses 4e-3@bs2048, 2.5e-3..3e-3@bs512)")
+    parser.add_argument("--weight-decay", type=float, default=0.01, help="Tuned for ~1.2M backbones to prevent underfit")
+    parser.add_argument("--warmup-epochs", type=int, default=5, help="RepNeXt/timm linear warmup epochs")
+    parser.add_argument("--warmup-lr", type=float, default=1e-6, help="RepNeXt/timm initial warmup LR")
+    parser.add_argument("--min-lr", type=float, default=1e-5, help="RepNeXt/timm cosine floor LR")
+    parser.add_argument("--lr-cooldown-epochs", type=int, default=10, help="RepNeXt/timm flat min-lr tail epochs")
     parser.add_argument("--cooldown-epochs", type=int, default=15, help="Final epochs with clean aug cool-down (+1% Top-1)")
     parser.add_argument("--mixup", type=float, default=0.4)
     parser.add_argument("--cutmix", type=float, default=1.0)
     parser.add_argument("--color-jitter", type=float, default=0.20)
-    parser.add_argument("--three-aug-prob", type=float, default=0.30, help="DeiT-III 3-Augment prob on GPU (Grayscale/Solarize/Blur)")
+    parser.add_argument("--three-aug-prob", type=float, default=0.15, help="DeiT-III 3-Augment prob on GPU (tuned for ~1.2M KD)")
     parser.add_argument("--random-erase", type=float, default=0.05)
     parser.add_argument("--crop-min-scale", type=float, default=0.20, help="Min crop scale (0.20 matches CenterCrop teacher KD cleanly)")
     parser.add_argument(
@@ -129,18 +163,24 @@ def main() -> None:
         help="Enable safe torch.compile Triton fusion (auto-resets cleanly on structural evolution)",
     )
     parser.add_argument("--label-smoothing", type=float, default=0.1)
-    parser.add_argument("--drop-rate", type=float, default=0.05)
+    parser.add_argument("--drop-rate", type=float, default=0.02)
     parser.add_argument("--ema-decay", type=float, default=0.9995)
     parser.add_argument("--no-ema", action="store_true")
 
-    # First-principles ALife controls (all independently toggleable for CVPR ablations)
+    # First-principles ALife controls (all independently toggleable for ICCV ablations)
     parser.add_argument("--no-plasticity", action="store_true", help="Disable Online Ontogenetic Self-Evolution (ablation)")
     parser.add_argument(
         "--fixed-milestones",
         action="store_true",
         help="Use legacy fixed-epoch milestones instead of Continuous Intra-Epoch Self-Evolution (ablation)",
     )
-    parser.add_argument("--regen-weight", type=float, default=0.20, help="Planarian PDE Regeneration loss weight (0 = OFF)")
+    parser.add_argument(
+        "--kleiber-lambda",
+        type=float,
+        default=-1.0,
+        help="Kleiber Free-Energy metabolic tax lambda (<0 uses tier preset; 0 disables tax)",
+    )
+    parser.add_argument("--regen-weight", type=float, default=0.15, help="Planarian PDE Regeneration loss weight (0 = OFF)")
     parser.add_argument("--regen-mask-ratio", type=float, default=0.40)
     parser.add_argument("--regen-subsample", type=float, default=0.25)
 
@@ -316,8 +356,17 @@ def main() -> None:
     opt_steps_per_epoch = max(1, math.ceil(num_batches / grad_accum))
     total_steps = args.epochs * opt_steps_per_epoch
     warmup_steps = min(args.warmup_epochs * opt_steps_per_epoch, max(0, total_steps // 4))
+    lr_cool_steps = min(args.lr_cooldown_epochs * opt_steps_per_epoch, max(0, total_steps // 5))
     scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lr_lambda=build_lr_lambda(warmup_steps, total_steps, min_lr_ratio=0.005)
+        optimizer,
+        lr_lambda=build_lr_lambda(
+            warmup_steps=warmup_steps,
+            total_steps=total_steps,
+            base_lr=args.lr,
+            warmup_lr=args.warmup_lr,
+            min_lr=args.min_lr,
+            lr_cooldown_steps=lr_cool_steps,
+        ),
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
     ema = (
@@ -326,11 +375,15 @@ def main() -> None:
         else None
     )
 
+    eff_kleiber_lambda = cfg.kleiber_lambda if args.kleiber_lambda < 0.0 else float(args.kleiber_lambda)
     plasticity: Optional[OntogeneticPlasticityController] = (
         OntogeneticPlasticityController(
             total_epochs=args.epochs,
             max_total_params=cfg.max_total_params,
             max_gflops=cfg.max_gflops,
+            kleiber_lambda=eff_kleiber_lambda,
+            kleiber_gamma=cfg.kleiber_gamma,
+            kleiber_flops_weight=cfg.kleiber_flops_weight,
             total_steps=(0 if args.fixed_milestones else total_steps),
             warmup_steps=warmup_steps,
         )
@@ -543,6 +596,7 @@ def main() -> None:
                     f"(3-Augment=0, color_jitter=0, random_erase=0, crop_min_scale=0.50)",
                     flush=True,
                 )
+        cur_regen_w = compute_epoch_regen_weight(args.regen_weight, epoch, args.epochs, cooldown_start)
         t0 = time.perf_counter()
         model.train()
         if regen_head is not None:
@@ -609,7 +663,7 @@ def main() -> None:
                 or (plasticity is not None and plasticity.should_collect_telemetry(global_step + 1))
             )
 
-            want_u0_16 = (regen_head is not None) and (not used_mix)
+            want_u0_16 = (regen_head is not None) and (cur_regen_w > 0.0) and (not used_mix)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 u0_16_reuse: Optional[torch.Tensor] = None
                 if do_tel:
@@ -633,12 +687,12 @@ def main() -> None:
                 else:
                     loss = loss_ce
 
-                if regen_head is not None:
+                if regen_head is not None and cur_regen_w > 0.0:
                     if u0_16_reuse is not None and compiled_regen is not None:
                         loss_reg = compiled_regen(u0_16_reuse)
                     else:
                         loss_reg = regen_head(images, student=model, target=(ema.ema if ema is not None else model))
-                    loss = loss + args.regen_weight * loss_reg
+                    loss = loss + cur_regen_w * loss_reg
                     running_regen_t = running_regen_t + loss_reg.detach().float()
 
                 loss_to_backward = loss / float(window_size)

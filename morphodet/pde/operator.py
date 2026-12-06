@@ -137,15 +137,91 @@ class StepEpigeneticLoRA(nn.Module):
         return F.conv2d(z, uw) * self.scale
 
 
-class PeronaMalikDiffusion(nn.Module):
-    """True Physical Anisotropic Perona-Malik Diffusion on Grouped Spatial Edge Field.
+class RepDepthwiseConv(nn.Module):
+    """Re-parameterizable Large-Kernel Depthwise Conv (``k×k + 3×3`` -> single ``k×k`` at deploy).
 
-    Implements the classical Perona-Malik (1990) rational edge-stopping diffusivity law:
+    Training: ``BN(DWConv_k(x)) + BN(DWConv_3(x))`` sharpens center gradients (RepLKNet principle).
+    Deploy (``reparameterize``): FP64 exact algebraic folding into ONE ``DWConv_k(bias=True)``
+    with < 1e-5 FP32 equivalence and ZERO extra deploy params or FLOPs.
+    """
+
+    def __init__(self, channels: int, kernel_size: int = 7) -> None:
+        super().__init__()
+        self.channels = int(channels)
+        self.kernel_size = int(kernel_size)
+        self.reparameterized = False
+        self.dw_large: Optional[nn.Conv2d] = nn.Conv2d(
+            channels, channels, kernel_size=kernel_size, padding=kernel_size // 2, groups=channels, bias=False
+        )
+        self.bn_large: Optional[nn.BatchNorm2d] = nn.BatchNorm2d(channels)
+        if kernel_size > 3:
+            self.dw_small: Optional[nn.Conv2d] = nn.Conv2d(
+                channels, channels, kernel_size=3, padding=1, groups=channels, bias=False
+            )
+            self.bn_small: Optional[nn.BatchNorm2d] = nn.BatchNorm2d(channels)
+        else:
+            self.dw_small = None
+            self.bn_small = None
+        self.fused_conv: Optional[nn.Conv2d] = None
+
+    @staticmethod
+    def _fuse_bn(w: torch.Tensor, bn: nn.BatchNorm2d) -> Tuple[torch.Tensor, torch.Tensor]:
+        wf = w.detach().double()
+        mean = bn.running_mean.detach().double()
+        var = bn.running_var.detach().double()
+        gamma = bn.weight.detach().double()
+        beta = bn.bias.detach().double()
+        scale = gamma / torch.sqrt(var + float(bn.eps))
+        return wf * scale.reshape(-1, 1, 1, 1), beta - mean * scale
+
+    @torch.no_grad()
+    def reparameterize(self) -> "RepDepthwiseConv":
+        if self.reparameterized:
+            return self
+        assert self.dw_large is not None and self.bn_large is not None
+        w_tot, b_tot = self._fuse_bn(self.dw_large.weight, self.bn_large)
+        if self.dw_small is not None and self.bn_small is not None:
+            ws, bs = self._fuse_bn(self.dw_small.weight, self.bn_small)
+            pad = (self.kernel_size - 3) // 2
+            w_tot = w_tot + F.pad(ws, [pad, pad, pad, pad])
+            b_tot = b_tot + bs
+        dtype = self.dw_large.weight.dtype
+        device = self.dw_large.weight.device
+        fused = nn.Conv2d(
+            self.channels,
+            self.channels,
+            kernel_size=self.kernel_size,
+            padding=self.kernel_size // 2,
+            groups=self.channels,
+            bias=True,
+        ).to(device=device, dtype=dtype)
+        fused.weight.copy_(w_tot.to(dtype=dtype))
+        fused.bias.copy_(b_tot.to(dtype=dtype))
+        self.fused_conv = fused
+        self.dw_large = None
+        self.bn_large = None
+        self.dw_small = None
+        self.bn_small = None
+        self.reparameterized = True
+        return self
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.reparameterized and self.fused_conv is not None:
+            return self.fused_conv(x)
+        assert self.dw_large is not None and self.bn_large is not None
+        out = self.bn_large(self.dw_large(x))
+        if self.dw_small is not None and self.bn_small is not None:
+            out = out + self.bn_small(self.dw_small(x))
+        return out
+
+
+class PeronaMalikDiffusion(nn.Module):
+    """Non-Autonomous Per-Step Anisotropic Perona-Malik Diffusion with Rep-Kernels.
+
+    Implements the Perona-Malik (1990) rational edge-stopping diffusivity law with
+    Neumann boundary conditions and step-differentiated spatial kernels ``DWConv_{k,t}``:
         ``g(u) = 1 / (1 + (nabla_edge(u_bar_G) / kappa)^2) in (0, 1]``
-        ``D_t(u) = d_t * (DWConv_k(u) * g(u))``
-    Computing ``g(u)`` on ``G = min(4, C)`` channel groups (initialized to a 2D Laplacian
-    high-pass operator) cuts conductance FLOPs & memory bandwidth by 8x-64x while producing
-    sharp, physically faithful object boundary maps.
+        ``D_t(u) = d_t * (RepDWConv_{k,t}(u) * g(u))``
     """
 
     def __init__(self, channels: int, kernel_size: int = 7, total_steps: int = 4) -> None:
@@ -154,13 +230,9 @@ class PeronaMalikDiffusion(nn.Module):
         self.kernel_size = int(kernel_size)
         self.num_groups = 4 if (channels >= 4 and channels % 4 == 0) else (2 if channels % 2 == 0 else 1)
 
-        self.dw_conv = nn.Conv2d(
-            channels,
-            channels,
-            kernel_size=kernel_size,
-            padding=kernel_size // 2,
-            groups=channels,
-            bias=False,
+        # Non-Autonomous per-step RepDepthwiseConv (7x7 + 3x3 -> 1x 7x7 at deploy, 0 extra FLOPs!)
+        self.dw_convs = nn.ModuleList(
+            [RepDepthwiseConv(channels, kernel_size=kernel_size) for _ in range(max(1, total_steps))]
         )
         # Compact G-group spatial edge gradient operator initialized to 2D discrete Laplacian
         # Uses Neumann (replicate) boundary conditions so flat image borders have zero fake edges!
@@ -182,20 +254,32 @@ class PeronaMalikDiffusion(nn.Module):
             [nn.Parameter(torch.ones(1, channels, 1, 1)) for _ in range(max(1, total_steps))]
         )
 
-    def insert_step(self, insert_idx: int, device: torch.device, dtype: torch.dtype) -> nn.Parameter:
+    def insert_step(self, insert_idx: int, device: torch.device, dtype: torch.dtype) -> List[nn.Parameter]:
+        dw_new = RepDepthwiseConv(self.channels, kernel_size=self.kernel_size).to(device=device, dtype=dtype)
+        dws = list(self.dw_convs)
+        dws.insert(insert_idx, dw_new)
+        self.dw_convs = nn.ModuleList(dws)
         p = nn.Parameter(torch.ones(1, self.channels, 1, 1, device=device, dtype=dtype))
         items = list(self.diff_scales)
         items.insert(insert_idx, p)
         self.diff_scales = nn.ParameterList(items)
-        return p
+        return list(dw_new.parameters()) + [p]
 
-    def remove_step(self, remove_idx: int) -> Optional[nn.Parameter]:
+    def remove_step(self, remove_idx: int) -> List[nn.Parameter]:
         if len(self.diff_scales) <= 1:
-            return None
+            return []
+        dws = list(self.dw_convs)
+        rem_dw = dws.pop(remove_idx)
+        self.dw_convs = nn.ModuleList(dws)
         items = list(self.diff_scales)
-        removed = items.pop(remove_idx)
+        rem_sc = items.pop(remove_idx)
         self.diff_scales = nn.ParameterList(items)
-        return removed
+        return list(rem_dw.parameters()) + [rem_sc]
+
+    def reparameterize(self) -> "PeronaMalikDiffusion":
+        for dw in self.dw_convs:
+            dw.reparameterize()
+        return self
 
     def compute_conductance(self, x: torch.Tensor) -> torch.Tensor:
         """Return exact Perona-Malik rational edge-stopping conductance ``g(u) in (0, 1]``."""
@@ -210,7 +294,7 @@ class PeronaMalikDiffusion(nn.Module):
         idx = min(step_idx, len(self.diff_scales) - 1)
         b, c, h, w = x.shape
         g = self.num_groups
-        diffused = self.dw_conv(x)
+        diffused = self.dw_convs[idx](x)
         cond_g = self.compute_conductance(x)  # [B, G, H, W] in (0, 1]
         gated = (diffused.view(b, g, c // g, h, w) * cond_g.unsqueeze(2)).view(b, c, h, w)
         scale = self.diff_scales[idx].to(dtype=x.dtype)
@@ -218,22 +302,24 @@ class PeronaMalikDiffusion(nn.Module):
 
 
 class NonLocalChemotaxis(nn.Module):
-    """Evolvable Factorized Fredholm Non-Local Integral Operator ``K_phi(u)``.
+    """Multi-Head Evolvable Factorized Fredholm Non-Local Integral Operator ``K_phi(u)``.
 
-    Models long-range chemotactic coupling across the full spatial domain ``Omega``:
-        ``M = tanh(tau * Q_hat @ K_hat^T) in (-1, 1)^{r x r}``
-        ``K_phi(u) = (1 / r) * W_o (M (diag(gamma) V))``
-    Strictly linear ``O(HW * C * r)`` in spatial pixels, resolution-invariant (1:1 transfer
-    from 224x224 ImageNet to 640x640 COCO), bounded in BF16/FP16, and **exact zero-shock
-    (<1e-6)** under Orthogonal Neurogenesis (newborn ``W_o[:, new] = 0`` & ``gamma[new] = 0``
-    wake up immediately on iteration #1 via cross-mode gradients!).
+    Models multi-mode long-range chemotactic coupling across ``H`` parallel heads:
+        ``M_h = tanh(tau_h * Q_hat_h @ K_hat_h^T) in (-1, 1)^{r_h x r_h}``
+        ``K_phi(u) = (1 / r_h) * W_o (M (diag(gamma) V))``
+    Cuts kernel-matmul FLOPs by ``H`` (4x), allows diverse interaction ranges per head,
+    is strictly resolution-invariant, and maintains **exact zero-shock (<1e-6)** under
+    head-balanced Orthogonal Neurogenesis.
     """
 
-    def __init__(self, channels: int, rank: int = 0) -> None:
+    def __init__(self, channels: int, rank: int = 0, num_heads: int = 4) -> None:
         super().__init__()
         self.channels = int(channels)
         self.rank = max(0, int(rank))
-        self.log_temp = nn.Parameter(torch.tensor(math.log(2.0)))
+        self.num_heads = max(1, int(num_heads))
+        if self.rank > 0 and self.rank % self.num_heads != 0:
+            self.num_heads = math.gcd(self.rank, self.num_heads)
+        self.log_temp = nn.Parameter(torch.full((self.num_heads, 1, 1), math.log(2.0)))
         if self.rank > 0:
             self.q_proj: Optional[nn.Parameter] = nn.Parameter(torch.empty(self.rank, self.channels))
             self.k_proj: Optional[nn.Parameter] = nn.Parameter(torch.empty(self.rank, self.channels))
@@ -251,8 +337,12 @@ class NonLocalChemotaxis(nn.Module):
             self.register_parameter("out_proj", None)
 
     @property
+    def head_rank(self) -> int:
+        return self.rank // max(1, self.num_heads) if self.rank > 0 else 0
+
+    @property
     def scale(self) -> float:
-        return 1.0 / float(max(1, self.rank))
+        return 1.0 / float(max(1, self.head_rank))
 
     def column_energies(self) -> torch.Tensor:
         if self.rank == 0 or self.out_proj is None or self.v_proj is None:
@@ -264,7 +354,7 @@ class NonLocalChemotaxis(nn.Module):
             return u_norm * v_norm * g_abs * self.scale
 
     def singular_values(self) -> torch.Tensor:
-        """Exact singular values of ``(1/r) * out_proj @ diag(mode_gate) @ v_proj`` via thin QR-SVD."""
+        """Exact singular values of ``(1/r_h) * out_proj @ diag(mode_gate) @ v_proj`` via thin QR-SVD."""
         if self.rank == 0 or self.out_proj is None or self.v_proj is None:
             return torch.empty(0)
         with torch.no_grad():
@@ -295,6 +385,9 @@ class NonLocalChemotaxis(nn.Module):
         ):
             return x.new_zeros(x.shape)
         b, c, h, w = x.shape
+        n = h * w
+        nh = self.num_heads
+        rh = self.rank // nh
         x_flat = x.flatten(2)  # [B, C, N]
         dt = x.dtype
         q = torch.matmul(self.q_proj.to(dtype=dt), x_flat)  # [B, r, N]
@@ -302,12 +395,16 @@ class NonLocalChemotaxis(nn.Module):
         v = torch.matmul(self.v_proj.to(dtype=dt), x_flat)  # [B, r, N]
         if self.mode_gate is not None:
             v = v * self.mode_gate.to(dtype=dt).view(1, -1, 1)
-        qn = F.normalize(q.float(), p=2, dim=-1, eps=1e-6)
-        kn = F.normalize(k.float(), p=2, dim=-1, eps=1e-6)
-        temp = self.log_temp.float().clamp(-0.7, 3.0).exp()
-        # Bounded Fredholm Cross-Covariance Integral Kernel M = tanh(tau * Q_hat @ K_hat^T)
-        kernel = torch.tanh(torch.bmm(qn, kn.transpose(1, 2)) * temp).to(dtype=dt)
-        mixed = torch.bmm(kernel, v)  # [B, r, N]
+
+        q_h = q.view(b, nh, rh, n)
+        k_h = k.view(b, nh, rh, n)
+        v_h = v.view(b, nh, rh, n)
+        qn = F.normalize(q_h.float(), p=2, dim=-1, eps=1e-6)
+        kn = F.normalize(k_h.float(), p=2, dim=-1, eps=1e-6)
+        temp = self.log_temp.float().clamp(-0.7, 3.0).exp().view(1, nh, 1, 1)
+        # Multi-head bounded Fredholm Cross-Covariance Integral Kernel M_h = tanh(tau_h * Q_h @ K_h^T)
+        kernel = torch.tanh(torch.matmul(qn, kn.transpose(-2, -1)) * temp).to(dtype=dt)  # [B, H, r_h, r_h]
+        mixed = torch.matmul(kernel, v_h).reshape(b, self.rank, n)  # [B, r, N]
         out = torch.matmul(self.out_proj.to(dtype=dt), mixed) * self.scale  # [B, C, N]
         return out.view(b, c, h, w)
 
@@ -343,6 +440,10 @@ class MassActionReaction(nn.Module):
         self.core_endocrine_gate = nn.Conv2d(self.hormone_dim, channels, kernel_size=1, bias=True)
         nn.init.trunc_normal_(self.core_endocrine_gate.weight, std=0.02)
         nn.init.zeros_(self.core_endocrine_gate.bias)
+
+        # Biological Global Response Normalization (Lateral Inhibition — eliminates feature collapse!)
+        self.grn_gamma = nn.Parameter(torch.zeros(1, self.hidden, 1, 1))
+        self.grn_beta = nn.Parameter(torch.zeros(1, self.hidden, 1, 1))
 
         # Per-step State-Dependent Epigenetic Gene Banks
         self.epi_in = nn.ModuleList(
@@ -425,8 +526,11 @@ class MassActionReaction(nn.Module):
         lo_in = self.epi_in[idx]
         proj = self.w_in(x) + lo_in(x, h_vec) if lo_in.rank > 0 else self.w_in(x)
         p, q = proj.chunk(2, dim=1)
-        # Bilinear Mass-Action Lifting + Mean-Field Endocrine global flux modulation
+        # Bilinear Mass-Action Lifting + Biological GRN (Lateral Inhibition) + Endocrine modulation
         reacted = F.silu(p) * q
+        gx = torch.linalg.vector_norm(reacted.float(), ord=2, dim=(-2, -1), keepdim=True)
+        nx = (gx / (gx.mean(dim=1, keepdim=True) + 1e-6)).to(dtype=reacted.dtype)
+        reacted = reacted + self.grn_gamma.to(dtype=reacted.dtype) * (reacted * nx) + self.grn_beta.to(dtype=reacted.dtype)
         lo_out = self.epi_out[idx]
         flux = self.w_out(reacted) + lo_out(reacted, h_vec) if lo_out.rank > 0 else self.w_out(reacted)
         return flux * (1.0 + torch.tanh(self.core_endocrine_gate(h)))
@@ -443,6 +547,7 @@ class DampedWaveMorphoPDE(nn.Module):
         step_ranks: Sequence[int] = (8, 8, 8),
         use_strang: bool = True,
         nonlocal_rank: int = 0,
+        nonlocal_heads: int = 4,
     ) -> None:
         super().__init__()
         self.channels = channels
@@ -462,7 +567,7 @@ class DampedWaveMorphoPDE(nn.Module):
         self.diffusion = PeronaMalikDiffusion(
             channels, kernel_size=diffusion_kernel, total_steps=len(step_ranks)
         )
-        self.nonlocal_op = NonLocalChemotaxis(channels, rank=nonlocal_rank)
+        self.nonlocal_op = NonLocalChemotaxis(channels, rank=nonlocal_rank, num_heads=nonlocal_heads)
         self.nl_scales = nn.ParameterList(
             [nn.Parameter(torch.ones(1, channels, 1, 1)) for _ in step_ranks]
         )
@@ -513,7 +618,7 @@ class DampedWaveMorphoPDE(nn.Module):
         self.norm_betas = nn.ParameterList(nbs)
         new_params.extend([p_ng, p_nb])
 
-        new_params.append(self.diffusion.insert_step(insert_idx, ref.device, ref.dtype))
+        new_params.extend(self.diffusion.insert_step(insert_idx, ref.device, ref.dtype))
         p_nl = nn.Parameter(torch.ones(1, self.channels, 1, 1, device=ref.device, dtype=ref.dtype))
         nls = list(self.nl_scales)
         nls.insert(insert_idx, p_nl)
@@ -544,9 +649,7 @@ class DampedWaveMorphoPDE(nn.Module):
         self.norm_gammas = nn.ParameterList(ngs)
         self.norm_betas = nn.ParameterList(nbs)
 
-        rem_d = self.diffusion.remove_step(idx)
-        if rem_d is not None:
-            removed.append(rem_d)
+        removed.extend(self.diffusion.remove_step(idx))
         nls = list(self.nl_scales)
         removed.append(nls.pop(idx))
         self.nl_scales = nn.ParameterList(nls)
@@ -560,6 +663,7 @@ class DampedWaveMorphoPDE(nn.Module):
         return removed
 
     def reparameterize(self) -> "DampedWaveMorphoPDE":
+        self.diffusion.reparameterize()
         self.reaction.reparameterize()
         return self
 

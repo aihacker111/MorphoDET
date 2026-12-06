@@ -10,6 +10,7 @@ from morphodet.pde.operator import (
     NonLocalChemotaxis,
     PatchStem,
     PeronaMalikDiffusion,
+    RepDepthwiseConv,
     RetinaStem,
     RGCoarseGrain,
     StepEpigeneticLoRA,

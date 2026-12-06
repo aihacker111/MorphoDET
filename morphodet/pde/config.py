@@ -24,15 +24,18 @@ class MorphoPDEConfig:
 
     # 4-Scale Renormalization-Group Hierarchy: Omega_4, Omega_8, Omega_16, Omega_32
     stage_channels: List[int] = field(default_factory=lambda: [32, 64, 128, 256])
-    stage_steps: List[int] = field(default_factory=lambda: [1, 2, 5, 4])
-    stage_base_ranks: List[int] = field(default_factory=lambda: [8, 8, 8, 8])
+    stage_steps: List[int] = field(default_factory=lambda: [1, 2, 4, 4])
+    stage_base_ranks: List[int] = field(default_factory=lambda: [4, 4, 8, 8])
     expand_ratio: float = 1.5
     diffusion_kernel: int = 7
     # Scale-adaptive operator splitting: 2nd-order Strang on primary multi-scale Omega_16,
     # Lie-Trotter on ultra-fine Omega_4/Omega_8 and full-FOV Omega_32 (7x7 covers 100% canvas!)
     stage_strang: List[bool] = field(default_factory=lambda: [False, False, True, False])
-    # Evolvable Non-Local Chemotactic Integral Operator spectral ranks per stage (0 = disabled)
-    nonlocal_ranks: List[int] = field(default_factory=lambda: [0, 0, 16, 32])
+    # Evolvable Multi-Head Non-Local Chemotactic Integral Operator spectral ranks per stage
+    nonlocal_ranks: List[int] = field(default_factory=lambda: [0, 0, 16, 24])
+    nonlocal_heads: int = 4
+    # Multi-Scale Equilibrium Readout (GAP(Omega_16) + GAP(Omega_32) -> breaks 256->1000 bottleneck!)
+    multiscale_readout: bool = True
 
     # Per-stage, per-step dynamic epigenetic ranks (mutated live by Continuous Self-Evolution!)
     stage_step_ranks: Optional[List[List[int]]] = None
@@ -44,9 +47,13 @@ class MorphoPDEConfig:
     num_heads: int = 4
     keep_ratio: float = 0.25  # Vitality top-K ratio for detector telemetry & visualization
 
-    # Strict Conservation Ceilings on TOTAL ImageNet-1K params & GFLOPs (@224x224)
-    max_total_params: int = 1_200_000
-    max_gflops: float = 0.65
+    # Kleiber Free-Energy Metabolic Scaling (self-limiting without brittle hard FLOPs walls!)
+    # Safety ceiling prevents runaway OOM while Kleiber tax naturally equilibrates size.
+    max_total_params: int = 1_300_000
+    max_gflops: float = 0.0  # 0.0 = no hard FLOPs wall (regulated smoothly by Kleiber tax!)
+    kleiber_lambda: float = 2.2
+    kleiber_gamma: float = 3.0
+    kleiber_flops_weight: float = 2.5
     tier: str = "pico"
 
     def __post_init__(self) -> None:
@@ -131,60 +138,75 @@ class MorphoPDEConfig:
 
     @classmethod
     def preset(cls, tier: str) -> "MorphoPDEConfig":
-        """Return calibrated RG-MorphoPDE presets with built-in metabolic evolution headroom."""
+        """Return calibrated RG-MorphoPDE v5 presets with Kleiber Free-Energy speciation."""
         t = tier.lower().strip()
         if t == "micro":
-            # Ultra-tiny edge tier: <= 0.65M TOTAL ImageNet params (incl. 1000-cls head!)
+            # Ultra-tiny edge species: starts ~0.62M deploy, Kleiber self-equilibrates ~0.65-0.70M
             return cls(
                 tier="micro",
                 stage_channels=[24, 48, 96, 192],
                 stage_steps=[1, 2, 4, 3],
-                stage_base_ranks=[8, 8, 8, 8],
+                stage_base_ranks=[4, 4, 8, 8],
                 expand_ratio=1.5,
                 diffusion_kernel=7,
                 stage_strang=[False, False, True, False],
-                nonlocal_ranks=[0, 0, 12, 24],
+                nonlocal_ranks=[0, 0, 12, 16],
+                nonlocal_heads=4,
+                multiscale_readout=False,
                 num_agents=100,
                 agent_steps=3,
                 forage_points=4,
                 num_heads=4,
-                max_total_params=650_000,
-                max_gflops=0.35,
+                max_total_params=720_000,
+                max_gflops=0.0,
+                kleiber_lambda=3.4,
+                kleiber_gamma=3.0,
+                kleiber_flops_weight=2.5,
             )
         if t == "pico":
-            # HERO 1.2M tier: <= 1.20M TOTAL ImageNet params & ~0.50 GFLOPs (faster than EdgeNeXt-XXS!)
+            # HERO ~1.2M species: starts ~1.04M (0.54G), Kleiber self-equilibrates ~1.18-1.26M
             return cls(
                 tier="pico",
                 stage_channels=[32, 64, 128, 256],
-                stage_steps=[1, 2, 5, 4],
-                stage_base_ranks=[8, 8, 8, 8],
+                stage_steps=[1, 2, 4, 4],
+                stage_base_ranks=[4, 4, 8, 8],
                 expand_ratio=1.5,
                 diffusion_kernel=7,
                 stage_strang=[False, False, True, False],
-                nonlocal_ranks=[0, 0, 16, 32],
+                nonlocal_ranks=[0, 0, 16, 24],
+                nonlocal_heads=4,
+                multiscale_readout=True,
                 num_agents=120,
                 agent_steps=3,
                 forage_points=4,
                 num_heads=4,
-                max_total_params=1_200_000,
-                max_gflops=0.62,
+                max_total_params=1_350_000,
+                max_gflops=0.0,
+                kleiber_lambda=2.2,
+                kleiber_gamma=3.0,
+                kleiber_flops_weight=2.5,
             )
         if t == "nano":
-            # High-accuracy tier: <= 2.40M TOTAL ImageNet params (still < RepNeXt 2.72M!)
+            # High-accuracy species: starts ~1.95M, Kleiber self-equilibrates ~2.2-2.4M
             return cls(
                 tier="nano",
                 stage_channels=[48, 96, 192, 384],
-                stage_steps=[1, 2, 6, 4],
-                stage_base_ranks=[8, 8, 8, 8],
+                stage_steps=[1, 2, 5, 4],
+                stage_base_ranks=[4, 4, 8, 8],
                 expand_ratio=1.5,
                 diffusion_kernel=7,
                 stage_strang=[False, False, True, False],
-                nonlocal_ranks=[0, 0, 24, 48],
+                nonlocal_ranks=[0, 0, 24, 32],
+                nonlocal_heads=4,
+                multiscale_readout=True,
                 num_agents=150,
                 agent_steps=3,
                 forage_points=4,
                 num_heads=6,
-                max_total_params=2_400_000,
-                max_gflops=1.25,
+                max_total_params=2_600_000,
+                max_gflops=0.0,
+                kleiber_lambda=1.1,
+                kleiber_gamma=3.0,
+                kleiber_flops_weight=2.5,
             )
         raise ValueError(f"Unknown MorphoPDE tier '{tier}'. Choose from: micro, pico, nano.")
