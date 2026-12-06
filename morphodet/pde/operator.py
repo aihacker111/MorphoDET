@@ -581,9 +581,10 @@ class DampedWaveMorphoPDE(nn.Module):
 
     def _norm_at(self, x: torch.Tensor, step_idx: int) -> torch.Tensor:
         idx = min(step_idx, len(self.norm_gammas) - 1)
-        g = self.norm_gammas[idx].to(dtype=x.dtype)
-        b = self.norm_betas[idx].to(dtype=x.dtype)
-        return self.norm(x) * g + b
+        # Always compute GroupNorm stats & affine in FP32 (prevents TorchInductor BF16 backward NaN!)
+        g = self.norm_gammas[idx].float()
+        b = self.norm_betas[idx].float()
+        return (self.norm(x.float()) * g + b).to(dtype=x.dtype)
 
     def insert_developmental_step(
         self,
