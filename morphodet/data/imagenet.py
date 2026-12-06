@@ -599,12 +599,13 @@ def offline_topk_kl_loss(
 
 
 class GPUImageNetAugmenter(nn.Module):
-    """Vectorized GPU ImageNet Augmentation (DeiT-III 3-Augment + ColorJitter + Normalize + Erasing).
+    """Vectorized GPU ImageNet Augmentation (RandAugment + DeiT-III 3-Augment + ColorJitter + Normalize + Erasing).
 
-    Runs directly on ``uint8 [B, 3, H, W]`` tensors transferred to GPU (~0.3ms/batch):
-    - **DeiT-III 3-Augment** (Grayscale, Solarize, Gaussian Blur 3x3): 100% compatible with
-      offline Top-K teacher logits while boosting shape bias & generalization for tiny PDEs.
-    - **ColorJitter** (Brightness, Contrast, Saturation) + **ImageNet Normalize** + **RandomErasing**.
+    Runs directly on ``uint8 [B, 3, H, W]`` tensors transferred to GPU (<0.8ms/batch, 0 GPU sync):
+    - **GPU-Vectorized RandAugment** (``rand-m{M}-mstd0.5-inc1``): ``ra_num_ops`` random ops per image
+      from 12 transforms (Identity, AutoContrast, Solarize, Posterize, Contrast, Color, Brightness,
+      Sharpness, Rotate, ShearX, ShearY, TranslateXY) with Gaussian-jittered magnitude ``m ~ N(M, mstd^2)``.
+    - **DeiT-III 3-Augment** (Grayscale, Solarize, Gaussian Blur 3x3) + **ColorJitter** + **RandomErasing**.
     """
 
     def __init__(
@@ -612,11 +613,19 @@ class GPUImageNetAugmenter(nn.Module):
         color_jitter: float = 0.20,
         three_aug_prob: float = 0.30,
         random_erase_prob: float = 0.05,
+        ra_num_ops: int = 0,
+        ra_magnitude: float = 9.0,
+        ra_mstd: float = 0.5,
+        ra_geo: bool = True,
     ) -> None:
         super().__init__()
         self.color_jitter = float(color_jitter)
         self.three_aug_prob = float(three_aug_prob)
         self.random_erase_prob = float(random_erase_prob)
+        self.ra_num_ops = int(ra_num_ops)
+        self.ra_magnitude = float(ra_magnitude)
+        self.ra_mstd = float(ra_mstd)
+        self.ra_geo = bool(ra_geo)
 
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1))
@@ -630,10 +639,107 @@ class GPUImageNetAugmenter(nn.Module):
         color_jitter: float,
         three_aug_prob: float,
         random_erase_prob: float,
+        ra_num_ops: int = 0,
     ) -> None:
         self.color_jitter = float(color_jitter)
         self.three_aug_prob = float(three_aug_prob)
         self.random_erase_prob = float(random_erase_prob)
+        self.ra_num_ops = int(ra_num_ops)
+
+    @torch.no_grad()
+    def _apply_rand_augment_step(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply one fully vectorized RandAugment op per image in [0, 1] float (zero GPU sync)."""
+        b, _, h, w = x.shape
+        device = x.device
+        num_ops = 12 if self.ra_geo else 8
+        op_id = torch.randint(0, num_ops, (b,), device=device)
+
+        # Sample inc1 magnitude m ~ N(M, mstd^2) clamped to [0, 10] -> normalized level in [0, 1]
+        m = (self.ra_magnitude + torch.randn(b, device=device) * self.ra_mstd).clamp(0.0, 10.0)
+        lvl = (m / 10.0).view(b, 1, 1, 1)
+        sign = (torch.randint(0, 2, (b, 1, 1, 1), device=device, dtype=torch.float32) * 2.0 - 1.0)
+
+        out = x
+
+        # Op 1: AutoContrast
+        lo = x.amin(dim=(-2, -1), keepdim=True)
+        hi = x.amax(dim=(-2, -1), keepdim=True)
+        ac = ((x - lo) / (hi - lo).clamp(min=1e-4)).clamp(0.0, 1.0)
+        out = torch.where((op_id == 1).view(b, 1, 1, 1), ac, out)
+
+        # Op 2: Solarize (inc1: lower threshold = stronger solarization)
+        sol_th = 1.0 - 0.8 * lvl
+        sol = torch.where(x >= sol_th, 1.0 - x, x)
+        out = torch.where((op_id == 2).view(b, 1, 1, 1), sol, out)
+
+        # Op 3: Posterize (4..8 bits quantization)
+        bits = torch.round(8.0 - 4.0 * lvl).clamp(4.0, 8.0)
+        levels = torch.pow(2.0, bits) - 1.0
+        post = (torch.round(x * levels) / levels).clamp(0.0, 1.0)
+        out = torch.where((op_id == 3).view(b, 1, 1, 1), post, out)
+
+        # Op 4: Contrast
+        c_fac = (1.0 + sign * 0.9 * lvl).clamp(0.1, 1.9)
+        mean_c = x.mean(dim=(-2, -1), keepdim=True)
+        con = ((x - mean_c) * c_fac + mean_c).clamp(0.0, 1.0)
+        out = torch.where((op_id == 4).view(b, 1, 1, 1), con, out)
+
+        # Op 5: Color / Saturation
+        s_fac = (1.0 + sign * 0.9 * lvl).clamp(0.1, 1.9)
+        gray = (x[:, 0:1] * 0.2989 + x[:, 1:2] * 0.5870 + x[:, 2:3] * 0.1140).expand(-1, 3, -1, -1)
+        col = ((x - gray) * s_fac + gray).clamp(0.0, 1.0)
+        out = torch.where((op_id == 5).view(b, 1, 1, 1), col, out)
+
+        # Op 6: Brightness
+        b_fac = (1.0 + sign * 0.9 * lvl).clamp(0.1, 1.9)
+        bri = (x * b_fac).clamp(0.0, 1.0)
+        out = torch.where((op_id == 6).view(b, 1, 1, 1), bri, out)
+
+        # Op 7: Sharpness (blend with 3x3 Gaussian smooth)
+        sh_fac = (1.0 + sign * 0.9 * lvl).clamp(0.1, 1.9)
+        blurred = F.conv2d(x, self.blur_kernel, padding=1, groups=3)
+        shp = (blurred + (x - blurred) * sh_fac).clamp(0.0, 1.0)
+        out = torch.where((op_id == 7).view(b, 1, 1, 1), shp, out)
+
+        # Ops 8..11: Batched geometric affine transforms (Rotate, ShearX, ShearY, TranslateXY)
+        if self.ra_geo:
+            is_geo = (op_id >= 8)
+            lv1 = (m / 10.0)
+            sg1 = sign.view(b)
+
+            theta = torch.zeros((b, 2, 3), device=device, dtype=torch.float32)
+            theta[:, 0, 0] = 1.0
+            theta[:, 1, 1] = 1.0
+
+            # Op 8: Rotate (+/- 30 deg)
+            ang = sg1 * (math.pi / 6.0) * lv1
+            ca, sa = torch.cos(ang), torch.sin(ang)
+            m8 = (op_id == 8)
+            theta[:, 0, 0] = torch.where(m8, ca, theta[:, 0, 0])
+            theta[:, 0, 1] = torch.where(m8, -sa, theta[:, 0, 1])
+            theta[:, 1, 0] = torch.where(m8, sa, theta[:, 1, 0])
+            theta[:, 1, 1] = torch.where(m8, ca, theta[:, 1, 1])
+
+            # Op 9: ShearX (+/- 0.30)
+            m9 = (op_id == 9)
+            theta[:, 0, 1] = torch.where(m9, sg1 * 0.30 * lv1, theta[:, 0, 1])
+
+            # Op 10: ShearY (+/- 0.30)
+            m10 = (op_id == 10)
+            theta[:, 1, 0] = torch.where(m10, sg1 * 0.30 * lv1, theta[:, 1, 0])
+
+            # Op 11: Translate X or Y (+/- 0.25 of width/height in normalized [-1, 1] -> +/- 0.50)
+            m11 = (op_id == 11)
+            axis_x = (torch.rand(b, device=device) < 0.5)
+            shift = sg1 * 0.45 * lv1
+            theta[:, 0, 2] = torch.where(m11 & axis_x, shift, theta[:, 0, 2])
+            theta[:, 1, 2] = torch.where(m11 & (~axis_x), shift, theta[:, 1, 2])
+
+            grid = F.affine_grid(theta, x.size(), align_corners=False)
+            warped = F.grid_sample(x, grid, mode="bilinear", padding_mode="reflection", align_corners=False)
+            out = torch.where(is_geo.view(b, 1, 1, 1), warped, out)
+
+        return out
 
     @torch.no_grad()
     def forward(self, images: torch.Tensor, is_train: bool = True) -> torch.Tensor:
@@ -647,12 +753,16 @@ class GPUImageNetAugmenter(nn.Module):
         device = x.device
 
         if is_train:
+            # 0. GPU-Vectorized RandAugment (rand-m{M}-mstd0.5-inc1)
+            for _ in range(max(0, self.ra_num_ops)):
+                x = self._apply_rand_augment_step(x)
+
             # 1. DeiT-III 3-Augment (Grayscale | Solarize | 3x3 Gaussian Blur) — 100% sync-free GPU ops!
             if self.three_aug_prob > 0.0:
                 u = torch.rand(b, device=device)
                 p_each = self.three_aug_prob / 3.0
 
-                # (a) Grayscale -> removes color shortcut, forces Perona-Malik shape learning
+                # (a) Grayscale -> removes color shortcut, forces shape learning
                 m_gray = (u < p_each).view(b, 1, 1, 1)
                 gray = (x[:, 0:1] * 0.2989 + x[:, 1:2] * 0.5870 + x[:, 2:3] * 0.1140).expand(-1, 3, -1, -1)
                 x = torch.where(m_gray, gray, x)

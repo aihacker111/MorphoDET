@@ -371,3 +371,32 @@ def test_single_tick_final_memory_receives_gradient():
     assert model.cycle.memory.k_proj.weight.grad is not None
     assert model.cycle.memory.k_proj.weight.grad.abs().sum().item() > 0.0
 
+
+def test_gpu_vectorized_rand_augment():
+    """Verify GPU-vectorized RandAugment (rand-m9-mstd0.5-inc1) preserves shape, finiteness, and cool-down."""
+    from morphodet.data.imagenet import GPUImageNetAugmenter
+
+    torch.manual_seed(7)
+    aug = GPUImageNetAugmenter(
+        color_jitter=0.2,
+        three_aug_prob=0.15,
+        random_erase_prob=0.15,
+        ra_num_ops=2,
+        ra_magnitude=9.0,
+        ra_mstd=0.5,
+        ra_geo=True,
+    )
+    x_u8 = torch.randint(0, 256, (16, 3, 64, 64), dtype=torch.uint8)
+    y_train = aug(x_u8, is_train=True)
+    y_val = aug(x_u8, is_train=False)
+
+    assert y_train.shape == (16, 3, 64, 64) and y_val.shape == (16, 3, 64, 64)
+    assert torch.isfinite(y_train).all() and torch.isfinite(y_val).all()
+    assert not torch.allclose(y_train, y_val), "RandAugment train output should differ from clean val!"
+
+    # Cool-down disables all random augmentations -> matches clean val exactly
+    aug.set_augment(color_jitter=0.0, three_aug_prob=0.0, random_erase_prob=0.0, ra_num_ops=0)
+    y_cool = aug(x_u8, is_train=True)
+    assert torch.allclose(y_cool, y_val, atol=1e-5)
+
+

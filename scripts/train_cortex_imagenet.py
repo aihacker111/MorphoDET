@@ -174,6 +174,11 @@ def main() -> None:
     parser.add_argument("--color-jitter", type=float, default=0.3)
     parser.add_argument("--three-aug-prob", type=float, default=0.15)
     parser.add_argument("--random-erase", type=float, default=0.15)
+    parser.add_argument("--rand-augment", action="store_true", help="Enable GPU-vectorized RandAugment (rand-m{M}-mstd0.5-inc1)")
+    parser.add_argument("--ra-num-ops", type=int, default=2, help="RandAugment number of sequential ops (default 2)")
+    parser.add_argument("--ra-magnitude", type=float, default=7.0, help="RandAugment magnitude in [0, 10] (7=compact, 9=rand-m9)")
+    parser.add_argument("--ra-mstd", type=float, default=0.5, help="RandAugment magnitude std (default 0.5)")
+    parser.add_argument("--ra-no-geo", action="store_true", help="Disable geometric Rotate/Shear/Translate inside RandAugment")
     parser.add_argument("--distill-alpha", type=float, default=0.0, help="Offline Top-K KD weight (0 = pure labels)")
     parser.add_argument("--distill-temp", type=float, default=1.5)
 
@@ -240,10 +245,11 @@ def main() -> None:
             img_size=args.img_size,
             is_train=True,
             crop_min_scale=args.crop_min_scale,
-            color_jitter=args.color_jitter,
-            random_erase_prob=args.random_erase,
+            color_jitter=0.0,
+            random_erase_prob=0.0,
+            return_uint8=True,
         )
-        val_ds = ImageFolderDataset(data_root / "val", img_size=args.img_size, is_train=False)
+        val_ds = ImageFolderDataset(data_root / "val", img_size=args.img_size, is_train=False, return_uint8=True)
         num_classes = train_ds.num_classes
 
     nw = args.num_workers if device.type == "cuda" else 0
@@ -263,11 +269,16 @@ def main() -> None:
         num_batches = max(1, len(train_loader))
         num_val_batches = max(1, len(val_loader))
 
-    use_gpu_aug = use_shards
+    use_gpu_aug = args.dataset == "imagenet"
+    ra_ops_active = args.ra_num_ops if args.rand_augment else 0
     gpu_aug = GPUImageNetAugmenter(
         color_jitter=args.color_jitter,
         three_aug_prob=args.three_aug_prob,
         random_erase_prob=args.random_erase,
+        ra_num_ops=ra_ops_active,
+        ra_magnitude=args.ra_magnitude,
+        ra_mstd=args.ra_mstd,
+        ra_geo=(not args.ra_no_geo),
     ).to(device)
 
     # Config & Resume
@@ -409,11 +420,13 @@ def main() -> None:
     train_model = _build_runner()
     init_gflops = estimate_gflops(model, img_size=args.img_size, device=device)
 
+    ra_tag = f"ON:N={ra_ops_active},M={args.ra_magnitude:.1f}" if ra_ops_active > 0 else "OFF"
     hdr_msg = (
         f"Training Active Living Cortex ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| total={model.total_parameter_count():,d} | GFLOPs={init_gflops:.3f} "
         f"| img={args.img_size} | bs={eff_bs} | classes={num_classes} "
         f"| OfflineKD={'ON:' + str(args.distill_alpha) if has_offline_kd else 'OFF'} "
+        f"| RandAug={ra_tag} | 3Aug={args.three_aug_prob} "
         f"| Compile={'ON' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
         f"| {cfg.summary()}"
     )
@@ -442,7 +455,7 @@ def main() -> None:
         if phase_name == "CONSOLIDATION":
             if hasattr(train_ds, "set_augment"):
                 train_ds.set_augment(color_jitter=0.0, random_erase_prob=0.0, crop_min_scale=0.50)
-            gpu_aug.set_augment(color_jitter=0.0, three_aug_prob=0.0, random_erase_prob=0.0)
+            gpu_aug.set_augment(color_jitter=0.0, three_aug_prob=0.0, random_erase_prob=0.0, ra_num_ops=0)
             if not cooldown_announced:
                 cooldown_announced = True
                 p_msg = f"  [Phase 3: CONSOLIDATION @ Ep {epoch:03d}] Clean augmentation enabled, ticks={active_ticks}"
