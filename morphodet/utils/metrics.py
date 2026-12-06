@@ -63,21 +63,11 @@ def estimate_gflops(
         num_elements = output.numel() // module.out_features
         macs[0] += num_elements * module.in_features * module.out_features
 
-    def epi_lora_hook(module: nn.Module, inputs: Tuple[torch.Tensor, ...], output: torch.Tensor) -> None:
-        # Count compact low-rank F.conv2d(x->r) + F.conv2d(r->out) MACs inside StepEpigeneticLoRA
-        r = getattr(module, "rank", 0)
-        if r <= 0:
-            return
-        b, _, h, w = output.shape
-        macs[0] += b * h * w * (module.in_channels * r + r * module.out_channels)
-
     for m in model.modules():
         if isinstance(m, nn.Conv2d):
             handles.append(m.register_forward_hook(conv_hook))
         elif isinstance(m, nn.Linear):
             handles.append(m.register_forward_hook(linear_hook))
-        elif m.__class__.__name__ == "StepEpigeneticLoRA":
-            handles.append(m.register_forward_hook(epi_lora_hook))
 
     was_training = model.training
     model.eval()

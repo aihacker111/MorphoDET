@@ -10,7 +10,7 @@ from morphodet.losses import (
     box_xyxy_to_cxcywh,
     generalized_box_iou,
 )
-from morphodet.pde import MorphoPDEConfig, MorphoPDEDetector
+from morphodet.brain import ActiveCortexDetector, LivingCortexConfig
 
 
 def test_box_roundtrip_and_giou():
@@ -25,14 +25,23 @@ def test_box_roundtrip_and_giou():
 
 
 def test_matcher_and_criterion_with_empty_and_nonempty_targets():
-    cfg = MorphoPDEConfig(
-        stage_channels=[16, 32, 48, 64],
-        stage_steps=[1, 1, 2, 1],
-        stage_base_ranks=[4, 4, 4, 4],
+    cfg = LivingCortexConfig(
+        cortical_dim=48,
+        concept_dim=96,
+        cortical_grid=8,
+        peripheral_size=32,
+        fovea_size=24,
+        num_osc_groups=4,
+        osc_dim=4,
+        mem_heads=2,
+        mem_key_dim=16,
+        mem_val_dim=16,
+        num_ticks=3,
+        det_channels=48,
         num_agents=32,
         agent_steps=2,
     )
-    model = MorphoPDEDetector(config=cfg, num_classes=5)
+    model = ActiveCortexDetector(config=cfg, num_classes=5)
     criterion = MorphoDetCriterion(num_classes=5)
 
     images = torch.randn(2, 3, 128, 128)
@@ -62,7 +71,7 @@ def test_matcher_and_criterion_with_empty_and_nonempty_targets():
     assert losses["loss_total"].item() > 0.0
 
     # Dense O2M training-only aux head
-    o2m_head = DenseO2MAuxHead(in_channels=cfg.channels, num_classes=5)
+    o2m_head = DenseO2MAuxHead(in_channels=cfg.det_channels, num_classes=5)
     o2m_losses = o2m_head(outputs["foveated_features"], targets)
     assert torch.isfinite(o2m_losses["loss_o2m"])
 
@@ -122,14 +131,23 @@ def test_elementwise_giou_and_crowd_memory_safety():
     assert feat.grad is not None
 
     # 150-object crowd target must bound CDN queries <= 200
-    cfg = MorphoPDEConfig(
-        stage_channels=[16, 32, 48, 64],
-        stage_steps=[1, 1, 2, 1],
-        stage_base_ranks=[4, 4, 4, 4],
+    cfg = LivingCortexConfig(
+        cortical_dim=48,
+        concept_dim=96,
+        cortical_grid=8,
+        peripheral_size=32,
+        fovea_size=24,
+        num_osc_groups=4,
+        osc_dim=4,
+        mem_heads=2,
+        mem_key_dim=16,
+        mem_val_dim=16,
+        num_ticks=3,
+        det_channels=48,
         num_agents=32,
         agent_steps=2,
     )
-    model = MorphoPDEDetector(config=cfg, num_classes=80)
+    model = ActiveCortexDetector(config=cfg, num_classes=80)
     crowd_targets = [
         {
             "boxes": torch.rand(150, 4).clamp(0.05, 0.95),

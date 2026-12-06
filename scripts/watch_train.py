@@ -374,7 +374,7 @@ def _read_metrics(save_dir: Path) -> Dict[str, Any]:
     plots_dir = save_dir / "plots"
     plot_files = []
     if plots_dir.exists():
-        for name in ("training_curves.png", "evolution_dynamics.png", "morphology_heatmap.png"):
+        for name in ("training_curves.png", "living_dynamics.png", "evolution_dynamics.png", "morphology_heatmap.png"):
             p = plots_dir / name
             if p.exists():
                 plot_files.append({"name": name, "mtime": int(p.stat().st_mtime)})
@@ -767,7 +767,7 @@ def main() -> None:
 
             if parsed.path.startswith("/plots/"):
                 fname = Path(parsed.path).name
-                if fname not in ("training_curves.png", "evolution_dynamics.png", "morphology_heatmap.png"):
+                if fname not in ("training_curves.png", "living_dynamics.png", "evolution_dynamics.png", "morphology_heatmap.png"):
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
                 fpath = save_dir / "plots" / fname

@@ -1,0 +1,274 @@
+"""Mathematical, biological, and systems verification suite for Active Living Cortex."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import torch
+
+from morphodet.brain import (
+    ActiveCortexDetector,
+    ActiveCortexNet,
+    LivingCortexConfig,
+    LivingCortexLoss,
+)
+
+
+def _tiny_cfg(num_ticks: int = 4) -> LivingCortexConfig:
+    return LivingCortexConfig(
+        tier="pico",
+        peripheral_size=32,
+        fovea_size=24,
+        cortical_grid=8,
+        cortical_dim=48,
+        concept_dim=96,
+        cortex_kernel_size=5,
+        num_osc_groups=4,
+        osc_dim=4,
+        mem_heads=2,
+        mem_key_dim=16,
+        mem_val_dim=16,
+        num_ticks=num_ticks,
+        det_channels=48,
+        num_agents=32,
+        agent_steps=2,
+    )
+
+
+def test_presets_shapes_json_and_efficiency():
+    """Verify all tier presets (pico, nano, small), JSON round-trip, and GFLOPs budgets."""
+    for tier, max_params, max_gflops in [
+        ("pico", 3_000_000, 1.2),
+        ("nano", 7_000_000, 2.5),
+        ("small", 18_000_000, 5.5),
+    ]:
+        cfg = LivingCortexConfig.preset(tier)
+        cfg2 = LivingCortexConfig.from_json(cfg.to_json())
+        assert cfg == cfg2
+
+        net = ActiveCortexNet(config=cfg, num_classes=1000).eval()
+        p = net.total_parameter_count()
+        gf = net.estimate_gflops(img_size=224)
+        assert p < max_params, f"{tier} params too high: {p:,d}"
+        assert 0.1 < gf < max_gflops, f"{tier} GFLOPs unexpected: {gf:.3f}"
+
+        with torch.no_grad():
+            x = torch.randn(1, 3, 224, 224)
+            logits = net(x)
+            assert logits.shape == (1, 1000)
+            assert torch.isfinite(logits).all()
+
+
+def test_end_to_end_differentiability_all_organs():
+    """Verify gradients flow cleanly into Retina (periph+fovea), Cortex (Basal+Apical),
+    Kuramoto frequencies, Fast Memory, and differentiable Thalamus active gaze."""
+    torch.manual_seed(0)
+    cfg = _tiny_cfg(num_ticks=4)
+    model = ActiveCortexNet(config=cfg, num_classes=10)
+    criterion = LivingCortexLoss(pc_weight=0.25, gaze_weight=0.1, crit_weight=0.05)
+
+    x = torch.randn(2, 3, 96, 96)
+    y = torch.tensor([2, 7], dtype=torch.long)
+
+    out = model(x, return_all=True)
+    loss, parts = criterion(out, y)
+    assert torch.isfinite(loss)
+    for k, v in parts.items():
+        assert torch.isfinite(v), f"Non-finite loss part {k}: {v}"
+    loss.backward()
+
+    # Check every major brain organ receives finite non-zero gradients
+    organ_checks = {
+        "peripheral_retina": model.retina.periph_net[0].conv.weight.grad,
+        "fovea_retina": model.retina.fovea_net[0].conv.weight.grad,
+        "apical_topdown": model.cycle.cortex.topdown_film[0].weight.grad,
+        "basal_lateral": model.cycle.cortex.basal_dw.weight.grad,
+        "kuramoto_omega": model.cycle.kuramoto.omega_raw.grad,
+        "fast_memory_k": model.cycle.memory.k_proj.weight.grad,
+        "thalamus_gaze": model.cycle.thalamus.salience_conv[0].weight.grad,
+        "classifier": model.classifier.weight.grad,
+    }
+    for name, grad in organ_checks.items():
+        assert grad is not None, f"Missing gradient in {name}"
+        assert torch.isfinite(grad).all(), f"Non-finite gradient in {name}"
+        assert grad.abs().sum().item() > 0.0, f"Zero gradient in {name}"
+
+
+def test_kuramoto_hypersphere_invariance_long_horizon():
+    """Verify exact ||phi||_2 = 1 conservation on S^{d-1} even when unrolled 6x longer (T=24)."""
+    torch.manual_seed(7)
+    cfg = _tiny_cfg(num_ticks=4)
+    model = ActiveCortexNet(config=cfg, num_classes=10).eval()
+
+    x = torch.randn(2, 3, 96, 96)
+    with torch.no_grad():
+        out = model.forward_living(x, num_ticks=24)
+
+    phi = out["phi"]  # [B, G*D, H, W]
+    b, _, h, w = phi.shape
+    phi_g = phi.view(b, cfg.num_osc_groups, cfg.osc_dim, h, w)
+    norms = phi_g.norm(p=2, dim=2)
+    assert torch.allclose(norms, torch.ones_like(norms), atol=1e-4), f"Max norm err: {(norms - 1).abs().max()}"
+    assert (out["order_param_seq"] >= 0.0).all() and (out["order_param_seq"] <= 1.0 + 1e-5).all()
+    assert (out["sync_map"] >= 0.0).all() and (out["sync_map"] <= 1.0 + 1e-5).all()
+    assert torch.isfinite(out["logits_seq"]).all()
+
+
+def test_zero_backprop_streaming_fast_memory_contraction():
+    """Verify Tripartite Fast Memory M_t stays strictly bounded over a 40-image test-time
+    stream with ZERO backprop & ZERO labels, and responds more strongly to surprise."""
+    torch.manual_seed(42)
+    cfg = _tiny_cfg(num_ticks=3)
+    model = ActiveCortexNet(config=cfg, num_classes=10).eval()
+
+    mem = None
+    norms = []
+    with torch.no_grad():
+        for i in range(40):
+            img = torch.randn(1, 3, 96, 96) * (1.0 + 0.5 * (i % 3))
+            out = model.forward_living(img, memory=mem)
+            mem = out["memory"].detach()
+            assert torch.isfinite(mem).all()
+            norms.append(float(mem.norm().item()))
+
+    assert max(norms) > 0.01, "Fast memory failed to store any episodic state!"
+    assert max(norms) < 50.0, f"Fast memory exploded over streaming horizon: max norm={max(norms)}"
+
+    # Verify three-factor Dopamine surprise sensitivity: larger surprise -> larger delta ||M_next - lam*M||
+    with torch.no_grad():
+        m0 = model.cycle.memory.init_memory(2, torch.device("cpu"))
+        h = torch.randn(2, cfg.concept_dim)
+        fv = torch.randn(2, cfg.cortical_dim)
+        m_low, _ = model.cycle.memory.update(m0, h, fv, dopamine=torch.tensor([0.1, 0.1]))
+        m_high, _ = model.cycle.memory.update(m0, h, fv, dopamine=torch.tensor([0.95, 0.95]))
+        assert m_high.norm().item() > m_low.norm().item() * 2.0
+
+
+def test_autonomous_early_halting_and_variable_ticks():
+    """Verify Test-Time Compute Scaling (variable T) and autonomous certainty-based early halting."""
+    torch.manual_seed(11)
+    cfg = _tiny_cfg(num_ticks=6)
+    model = ActiveCortexNet(config=cfg, num_classes=10).eval()
+    x = torch.randn(2, 3, 96, 96)
+
+    with torch.no_grad():
+        # Force high certainty on a known class so halting triggers early
+        model.classifier.bias.fill_(-10.0)
+        model.classifier.bias[0] = 15.0
+        out_halt = model.forward_living(x, num_ticks=8, halt_thresh=0.80, min_halt_ticks=2)
+        assert out_halt["ticks_used"] == 2
+        assert out_halt["logits_seq"].shape == (2, 2, 10)
+
+        # Disabled halting runs full T=10 ticks cleanly
+        out_full = model.forward_living(x, num_ticks=10, halt_thresh=0.0)
+        assert out_full["ticks_used"] == 10
+        assert out_full["logits_seq"].shape == (2, 10, 10)
+
+
+def test_cortical_lesion_self_healing():
+    """Zero out 40% of cortical columns at tick 1 and verify healthy recovery by tick 6."""
+    torch.manual_seed(99)
+    cfg = _tiny_cfg(num_ticks=6)
+    model = ActiveCortexNet(config=cfg, num_classes=10).eval()
+    x = torch.randn(2, 3, 96, 96)
+
+    with torch.no_grad():
+        healthy = model.forward_living(x, num_ticks=6)
+        lesioned = model.forward_living(x, num_ticks=6, lesion_tick=1, lesion_frac=0.40)
+
+    assert torch.isfinite(lesioned["u"]).all()
+    assert torch.isfinite(lesioned["logits"]).all()
+    # Cortical field RMS energy recovers close to healthy range after 4 healing ticks
+    h_rms = healthy["u"].pow(2).mean().sqrt().item()
+    l_rms = lesioned["u"].pow(2).mean().sqrt().item()
+    assert 0.5 * h_rms <= l_rms <= 1.5 * h_rms, f"Lesion failed to stabilize: healthy={h_rms:.3f}, healed={l_rms:.3f}"
+
+
+def test_living_loss_convergence_and_kd():
+    """Verify LivingCortexLoss (with offline KD) optimizes cleanly and reduces loss."""
+    torch.manual_seed(123)
+    cfg = _tiny_cfg(num_ticks=4)
+    model = ActiveCortexNet(config=cfg, num_classes=8)
+    criterion = LivingCortexLoss(pc_weight=0.2, gaze_weight=0.08, crit_weight=0.03, distill_alpha=0.5)
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
+
+    x = torch.randn(4, 3, 96, 96)
+    y = torch.tensor([0, 2, 5, 7], dtype=torch.long)
+    t_idx = torch.arange(4).unsqueeze(0).expand(4, 4)
+    t_val = torch.randn(4, 4)
+
+    losses = []
+    for _ in range(6):
+        opt.zero_grad()
+        out = model(x, return_all=True)
+        loss, _ = criterion(out, y, teacher_idx=t_idx, teacher_val=t_val)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        losses.append(float(loss.item()))
+
+    assert losses[-1] < losses[0], f"Loss did not decrease: {losses[0]:.4f} -> {losses[-1]:.4f}"
+
+
+def test_imagenet_to_coco_backbone_transfer_and_bf16():
+    """Verify 1:1 ImageNet backbone transfer into ActiveCortexDetector + BF16 forward/backward."""
+    torch.manual_seed(5)
+    cfg = _tiny_cfg(num_ticks=3)
+    clf = ActiveCortexNet(config=cfg, num_classes=1000)
+    det = ActiveCortexDetector(config=cfg, num_classes=80)
+
+    miss, unexp = det.brain.load_backbone_state_dict(clf.backbone_state_dict(), strict=False)
+    # Only classifier/readout_norm belong to the classification head
+    assert all(k.startswith(("classifier.", "readout_norm.")) for k in miss), f"Unexpected missing keys: {miss}"
+    assert len(unexp) == 0, f"Unexpected keys: {unexp}"
+
+    # Verify BF16 autocast stability on CPU (catches any BF16 norm/einsum/grid_sample dtype bugs!)
+    x = torch.randn(2, 3, 96, 96)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out = clf(x, return_all=True)
+        loss, _ = LivingCortexLoss()(out, torch.tensor([1, 4]))
+    assert torch.isfinite(loss)
+    loss.backward()
+    for n, p in clf.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"BF16 NaN/Inf grad in {n}"
+
+
+def test_train_cortex_imagenet_synthetic_cli(tmp_path: Path):
+    """End-to-end smoke test of scripts/train_cortex_imagenet.py on synthetic data."""
+    save_dir = tmp_path / "run_smoke"
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve().parents[1] / "scripts" / "train_cortex_imagenet.py"),
+        "--dataset",
+        "synthetic",
+        "--tier",
+        "pico",
+        "--num-ticks",
+        "3",
+        "--img-size",
+        "96",
+        "--epochs",
+        "2",
+        "--phase1-epochs",
+        "1",
+        "--cooldown-epochs",
+        "1",
+        "--batch-size",
+        "16",
+        "--plot-interval",
+        "2",
+        "--device",
+        "cpu",
+        "--save-dir",
+        str(save_dir),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    assert res.returncode == 0, f"CLI failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert (save_dir / "best_cortex.pt").exists()
+    assert (save_dir / "metrics.csv").exists()
+    assert (save_dir / "logs.txt").exists()
+    assert (save_dir / "plots" / "training_curves.png").exists()
+    assert (save_dir / "plots" / "living_dynamics.png").exists()

@@ -1,36 +1,32 @@
-"""MorphoDet / RG-MorphoPDE: First-Principles ALife x Physics x Math Vision & Object Detection."""
+"""MorphoDet: Active Living Cortex — First-Principles Autonomous Brain-Inspired Vision."""
 
-from morphodet.pde import (
-    CenterSurroundConv,
-    DampedWaveMorphoPDE,
-    FoveaNeckOutput,
-    MorphoPDEConfig,
-    MorphoPDEDetector,
-    MorphoPDENet,
-    MultiscaleFoveaNeck,
-    OntogeneticPlasticityController,
-    PatchStem,
-    PDERegenerationHead,
-    PlasticityEvent,
-    RetinaStem,
-    RGCoarseGrain,
+from morphodet.brain import (
+    ActiveCortexDetector,
+    ActiveCortexNet,
+    FoveatedRetina,
+    KuramotoOscillatorSheet,
+    LivingCortexConfig,
+    LivingCortexLoss,
+    LivingCorticalCycle,
+    PyramidalCorticalColumn,
+    RMSNorm2d,
+    ThalamocorticalGazeController,
+    TripartiteLivingMemory,
 )
 
-__version__ = "2.1.0"
+__version__ = "3.0.0"
 
 __all__ = [
-    "MorphoPDEConfig",
-    "CenterSurroundConv",
-    "RetinaStem",
-    "PatchStem",
-    "RGCoarseGrain",
-    "DampedWaveMorphoPDE",
-    "MultiscaleFoveaNeck",
-    "FoveaNeckOutput",
-    "MorphoPDENet",
-    "MorphoPDEDetector",
-    "PDERegenerationHead",
-    "OntogeneticPlasticityController",
-    "PlasticityEvent",
+    "LivingCortexConfig",
+    "RMSNorm2d",
+    "FoveatedRetina",
+    "KuramotoOscillatorSheet",
+    "TripartiteLivingMemory",
+    "PyramidalCorticalColumn",
+    "ThalamocorticalGazeController",
+    "LivingCorticalCycle",
+    "LivingCortexLoss",
+    "ActiveCortexNet",
+    "ActiveCortexDetector",
     "__version__",
 ]
