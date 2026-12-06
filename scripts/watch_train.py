@@ -456,7 +456,7 @@ def _start_public_tunnel(port: int, token: str) -> Optional[subprocess.Popen]:
         )
         threading.Thread(
             target=_watch_stream,
-            args=(proc, r"https://[a-zA-Z0-9\-\.]+\.(?:lhr\.life|localhost\.run)", "localhost.run"),
+            args=(proc, r"https://[a-zA-Z0-9\-]+\.lhr\.life", "localhost.run"),
             daemon=True,
         ).start()
         return proc
