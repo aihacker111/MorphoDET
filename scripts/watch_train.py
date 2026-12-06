@@ -194,7 +194,7 @@ def _parse_live_progress(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _read_single_screen(target: str, max_lines: int = 45) -> Optional[str]:
+def _read_single_screen(target: str, max_lines: int = 45, hint: str = "") -> Optional[Dict[str, Any]]:
     tmp_file = Path(tempfile.gettempdir()) / f"morpho_screen_{os.getpid()}_{abs(hash(target)) % 10000}.txt"
     try:
         if tmp_file.exists():
@@ -221,7 +221,19 @@ def _read_single_screen(target: str, max_lines: int = 45) -> Optional[str]:
         while lines and not lines[-1].strip():
             lines.pop()
         tail = lines[-max_lines:] if len(lines) > max_lines else lines
-        return "\n".join(tail)
+        tail_text = "\n".join(tail)
+        # Find latest completed epoch in tail to cross-check against metrics.csv
+        last_done_ep: Optional[int] = None
+        for ln in reversed(tail):
+            md = _EPOCH_DONE_RE.search(ln)
+            if md:
+                last_done_ep = int(md.group(1))
+                break
+        return {
+            "text": tail_text,
+            "has_hint": bool(hint and hint in raw),
+            "last_done_ep": last_done_ep,
+        }
     except Exception:
         return None
     finally:
@@ -232,7 +244,12 @@ def _read_single_screen(target: str, max_lines: int = 45) -> Optional[str]:
             pass
 
 
-def _capture_screen(screen_name: str, max_lines: int = 45) -> Dict[str, Any]:
+def _capture_screen(
+    screen_name: str,
+    max_lines: int = 45,
+    save_dir_name: str = "",
+    latest_epoch: Optional[int] = None,
+) -> Dict[str, Any]:
     if shutil.which("screen") is None:
         return {"active": False, "target": screen_name, "text": "(GNU screen not found)", "sessions": [], "live": None}
 
@@ -240,7 +257,7 @@ def _capture_screen(screen_name: str, max_lines: int = 45) -> Dict[str, Any]:
     if not sessions:
         return {"active": False, "target": screen_name, "text": "(No active GNU screen sessions found)", "sessions": [], "live": None}
 
-    # Resolve target: exact/partial match, or auto-detect the screen running Epoch training!
+    # Resolve target: exact/partial match, or smart auto-detect matching save_dir & latest_epoch!
     candidates: List[str] = []
     if screen_name and screen_name.lower() != "auto":
         exact = [s for s in sessions if s == screen_name or s.endswith(f".{screen_name}")]
@@ -248,23 +265,39 @@ def _capture_screen(screen_name: str, max_lines: int = 45) -> Dict[str, Any]:
         candidates.extend(exact + partial)
 
     if not candidates:
-        # Auto-detect: scan all sessions (skip monitor itself) and prefer the one showing Epoch progress
-        best_target = ""
-        best_text = ""
-        best_live = None
+        best_score = -10**9
+        best_res: Optional[Dict[str, Any]] = None
         for s in sessions:
             if "monitor" in s.lower() or "watch" in s.lower():
                 continue
-            txt = _read_single_screen(s, max_lines=max_lines)
-            if txt is None:
+            snap = _read_single_screen(s, max_lines=max_lines, hint=save_dir_name)
+            if snap is None:
                 continue
+            txt = snap["text"]
             live = _parse_live_progress(txt)
+            score = 0
+            if snap["has_hint"]:
+                score += 100
             if live is not None:
-                return {"active": True, "target": s, "text": txt, "sessions": sessions, "live": live}
-            if ("Epoch " in txt or "MorphoPDE" in txt) and not best_target:
-                best_target, best_text, best_live = s, txt, live
-        if best_target:
-            return {"active": True, "target": best_target, "text": best_text, "sessions": sessions, "live": best_live}
+                score += 15
+                if latest_epoch is not None:
+                    # Active training epoch is usually latest_epoch + 1 (or latest_epoch during val)
+                    if live["epoch"] in (latest_epoch, latest_epoch + 1):
+                        score += 60
+                    elif abs(live["epoch"] - (latest_epoch + 1)) > 2:
+                        score -= 50
+            if snap["last_done_ep"] is not None and latest_epoch is not None:
+                if abs(snap["last_done_ep"] - latest_epoch) <= 1:
+                    score += 40
+                else:
+                    score -= 30
+            if "Epoch " in txt or "MorphoPDE" in txt:
+                score += 10
+            if score > best_score and (score > 0 or live is not None or "Epoch " in txt):
+                best_score = score
+                best_res = {"active": True, "target": s, "text": txt, "sessions": sessions, "live": live}
+        if best_res is not None:
+            return best_res
         return {
             "active": False,
             "target": screen_name or "auto",
@@ -274,8 +307,8 @@ def _capture_screen(screen_name: str, max_lines: int = 45) -> Dict[str, Any]:
         }
 
     target = candidates[0]
-    txt = _read_single_screen(target, max_lines=max_lines)
-    if txt is None:
+    snap = _read_single_screen(target, max_lines=max_lines, hint=save_dir_name)
+    if snap is None:
         return {
             "active": False,
             "target": target,
@@ -283,7 +316,7 @@ def _capture_screen(screen_name: str, max_lines: int = 45) -> Dict[str, Any]:
             "sessions": sessions,
             "live": None,
         }
-    return {"active": True, "target": target, "text": txt, "sessions": sessions, "live": _parse_live_progress(txt)}
+    return {"active": True, "target": target, "text": snap["text"], "sessions": sessions, "live": _parse_live_progress(snap["text"])}
 
 
 def _read_metrics(save_dir: Path) -> Dict[str, Any]:
@@ -386,6 +419,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .sec-title { font-size: 0.92rem; font-weight: 700; color: #e2e8f0; }
   button { background: #1d4ed8; color: #fff; border: none; border-radius: 8px; padding: 6px 12px; font-size: 0.78rem; font-weight: 600; cursor: pointer; }
   button:active { opacity: 0.8; }
+  select { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 4px 8px; font-size: 0.75rem; }
   pre { background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; line-height: 1.38; overflow-x: auto; white-space: pre; color: #cbd5e1; max-height: 360px; overflow-y: auto; }
   .gpu-row { display: flex; flex-wrap: wrap; gap: 8px; }
   .gpu-chip { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 8px 10px; font-size: 0.78rem; flex: 1 1 210px; }
@@ -447,7 +481,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <div class="section">
   <div class="sec-head">
     <span class="sec-title">Live Screen Terminal</span>
-    <span class="pill" id="scr-pill">--</span>
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+      <select id="scr-select" onchange="onScreenChange()">
+        <option value="">Auto (match save-dir)</option>
+      </select>
+      <span class="pill" id="scr-pill">--</span>
+    </div>
   </div>
   <pre id="scr-box">Loading screen output...</pre>
 </div>
@@ -481,11 +520,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <script>
 const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
 const TOTAL_EP = __TOTAL_EPOCHS__;
+let SELECTED_SCREEN = "";
 function q(path) { return TOKEN ? path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(TOKEN) : path; }
+function onScreenChange() {
+  SELECTED_SCREEN = document.getElementById("scr-select").value;
+  refreshNow();
+}
 
 async function refreshNow() {
   try {
-    const r = await fetch(q("/api/status"));
+    const statusPath = SELECTED_SCREEN ? "/api/status?screen=" + encodeURIComponent(SELECTED_SCREEN) : "/api/status";
+    const r = await fetch(q(statusPath));
     if (!r.ok) { document.getElementById("status-pill").textContent = "Auth / Error " + r.status; return; }
     const d = await r.json();
     document.getElementById("status-pill").textContent = "Updated " + d.metrics.timestamp;
@@ -503,6 +548,14 @@ async function refreshNow() {
       document.getElementById("dna-pill").textContent = lat.dna || "--";
     }
 
+    const sel = document.getElementById("scr-select");
+    const sessList = d.screen.sessions || [];
+    const curOpts = Array.from(sel.options).slice(1).map(o => o.value).join("|");
+    if (curOpts !== sessList.join("|")) {
+      sel.innerHTML = '<option value="">Auto (match save-dir)</option>' +
+        sessList.map(s => `<option value="${s.replace(/"/g, "&quot;")}">${s}</option>`).join("");
+      sel.value = SELECTED_SCREEN;
+    }
     document.getElementById("scr-pill").textContent = d.screen.target ? ("screen: " + d.screen.target) : "no screen";
     const scrBox = document.getElementById("scr-box");
     scrBox.textContent = d.screen.text || "";
@@ -696,9 +749,17 @@ def main() -> None:
                 return
 
             if parsed.path == "/api/status":
+                qs = parse_qs(parsed.query)
+                req_screen = (qs.get("screen") or [""])[0].strip() or args.screen
+                metrics = _read_metrics(save_dir)
+                latest_ep = metrics["latest"]["epoch"] if metrics.get("latest") else None
                 data = {
-                    "metrics": _read_metrics(save_dir),
-                    "screen": _capture_screen(args.screen),
+                    "metrics": metrics,
+                    "screen": _capture_screen(
+                        req_screen,
+                        save_dir_name=save_dir.name,
+                        latest_epoch=latest_ep,
+                    ),
                     "gpus": _read_gpu_stats(),
                 }
                 self._send_json(data)
