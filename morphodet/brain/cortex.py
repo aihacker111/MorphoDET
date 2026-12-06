@@ -86,9 +86,13 @@ class KuramotoOscillatorSheet(nn.Module):
         phi_in = phi.to(dtype=u.dtype)
 
         # Coupling drive = lateral phase interaction + cortical semantic forcing
+        # Mexican-Hat global inhibition (subtract 0.5 * spatial mean) prevents trivial
+        # global phase collapse (R -> 1.0) and promotes figure-ground phase segregation!
         c_lat = self.cross_couple(self.local_couple(phi_in))
         c_sem = self.semantic_drive(u)
-        c_tot = (c_lat + c_sem).float().view(b, self.num_groups, self.osc_dim, h, w)
+        c_raw = (c_lat + c_sem).float()
+        c_raw = c_raw - 0.5 * c_raw.mean(dim=(-2, -1), keepdim=True)
+        c_tot = c_raw.view(b, self.num_groups, self.osc_dim, h, w)
 
         phi_f = phi.float().view(b, self.num_groups, self.osc_dim, h, w)
 
@@ -314,9 +318,10 @@ class PyramidalCorticalColumn(nn.Module):
             nn.Tanh(),
         )
 
-        # Learnable per-channel leak rate gamma in (0.15, 0.85) for criticality stability
-        self.raw_leak = nn.Parameter(torch.zeros(1, cortical_dim, 1, 1))
-        self.out_norm = RMSNorm2d(cortical_dim)
+        # Pre-Norm Residual ODE step: guarantees an exact identity gradient highway across ticks!
+        self.pre_norm = RMSNorm2d(cortical_dim)
+        self.raw_leak = nn.Parameter(torch.full((1, cortical_dim, 1, 1), -1.2))  # init dt ~= 0.16
+        nn.init.normal_(self.basal_mlp[-1].weight, std=0.02)
 
     def predict_fovea(self, concept: torch.Tensor, gaze: torch.Tensor) -> torch.Tensor:
         """Top-down expectation of what the fovea should observe at gaze=(cx, cy, s)."""
@@ -335,9 +340,11 @@ class PyramidalCorticalColumn(nn.Module):
             ``(u_next, pred_error, spatial_surprise [B,1,G,G], free_energy [B], delta_norm [B])``
         """
         b, _, h, w = u_prev.shape
+        u_n = self.pre_norm(u_prev)
+
         # 1. Shift-equivariant Top-Down Apical Prediction u_hat from coarse cortical field + IT context
         coarse_h, coarse_w = max(2, h // 2), max(2, w // 2)
-        u_coarse = F.adaptive_avg_pool2d(u_prev, (coarse_h, coarse_w))
+        u_coarse = F.adaptive_avg_pool2d(u_n, (coarse_h, coarse_w))
         u_coarse = self.td_coarse_proj(u_coarse)
         film = self.topdown_film(concept_ctx)
         scale, shift = film.chunk(2, dim=-1)
@@ -360,7 +367,7 @@ class PyramidalCorticalColumn(nn.Module):
         free_energy = vfe_map.mean(dim=(-3, -2, -1))  # [B] FP32 exact Variational Free Energy
 
         # 3. Basal Compartment + Lateral 7x7 Cortical Connectivity
-        basal_cat = torch.cat([u_prev, pred_error, basal_sensory, phi.to(dtype=u_prev.dtype)], dim=1)
+        basal_cat = torch.cat([u_n, pred_error, basal_sensory, phi.to(dtype=u_prev.dtype)], dim=1)
         basal_x = self.basal_in(basal_cat)
         basal_lat = self.basal_mlp(self.basal_norm(basal_x + self.basal_dw(basal_x)))
 
@@ -368,9 +375,9 @@ class PyramidalCorticalColumn(nn.Module):
         coincidence = 1.0 + 0.5 * self.apical_gate(u_hat)
         drive = coincidence * basal_lat
 
-        # 5. Criticality-Preserving Damped Relaxation
-        gamma = (0.15 + 0.70 * torch.sigmoid(self.raw_leak)).to(dtype=u_prev.dtype)
-        u_next = self.out_norm((1.0 - gamma) * u_prev + gamma * drive)
+        # 5. Pre-Norm Residual ODE Update (identity gradient highway + bounded step size)
+        dt = (0.05 + 0.45 * torch.sigmoid(self.raw_leak)).to(dtype=u_prev.dtype)
+        u_next = u_prev + dt * drive
 
         # Track update magnitude ratio for edge-of-chaos criticality monitoring
         delta_norm = (u_next.float() - u_prev.float()).pow(2).mean(dim=(-3, -2, -1)).sqrt()
@@ -411,10 +418,11 @@ class ThalamocorticalGazeController(nn.Module):
         )
         self.td_query = nn.Linear(concept_dim, cortical_dim)
 
-        # Learnable non-negative weights for surprise, phase boundary, and IOR suppression
-        self.w_surprise = nn.Parameter(torch.tensor(0.6))
-        self.w_boundary = nn.Parameter(torch.tensor(0.4))
-        self.w_ior = nn.Parameter(torch.tensor(1.8))
+        # Learnable non-negative weights for surprise, phase boundary, and gentle IOR suppression
+        # (gentle IOR avoids kicking gaze out into empty border corners on ticks 2..4!)
+        self.w_surprise = nn.Parameter(torch.tensor(0.35))
+        self.w_boundary = nn.Parameter(torch.tensor(0.25))
+        self.w_ior = nn.Parameter(torch.tensor(0.05))  # softplus(0.05) ~= 0.72, gentle IOR
 
         # Fine sub-grid coordinate adjustment & adaptive zoom scale
         self.fine_action = nn.Sequential(
@@ -428,6 +436,8 @@ class ThalamocorticalGazeController(nn.Module):
         lin = torch.linspace(-1.0 + 1.0 / cortical_grid, 1.0 - 1.0 / cortical_grid, cortical_grid)
         cy, cx = torch.meshgrid(lin, lin, indexing="ij")
         self.register_buffer("grid_xy", torch.stack([cx, cy], dim=-1).view(1, cortical_grid * cortical_grid, 2), persistent=False)
+        # Mild biological center prior (-0.25 * r^2) keeps early exploration on scene foreground
+        self.register_buffer("center_prior", (-0.25 * (cx * cx + cy * cy)).view(1, 1, cortical_grid, cortical_grid), persistent=False)
 
     def init_gaze(self, batch_size: int, device: torch.device) -> torch.Tensor:
         """Initial central glimpse covering ~50% of the visual field."""
@@ -464,32 +474,27 @@ class ThalamocorticalGazeController(nn.Module):
         )
         base_logits = self.salience_conv(sal_in).float()
 
-        # Expected Free Energy curiosity field minus Inhibition of Return
+        # Expected Free Energy curiosity field + mild center prior - gentle IOR
         efe_logits = (
             base_logits
+            + self.center_prior.float()
             + F.softplus(self.w_surprise.float()) * surp_log
             + F.softplus(self.w_boundary.float()) * phase_boundary
             - F.softplus(self.w_ior.float()) * ior_f
         )
 
-        # Straight-Through Exact Peak Selection:
-        #   - Forward: exact 1-hot lock onto the single highest Expected-Free-Energy peak
-        #     (never averages two bimodal/symmetric objects into empty space between them!)
-        #   - Backward: smooth differentiable gradients through soft spatial distribution.
+        # Smooth C^infty sharp-temperature spatial attention (exact analytical gradients,
+        # zero discontinuous argmax thrashing at higher learning rates!)
         efe_flat = efe_logits.view(b, h * w)
-        peak_idx = efe_flat.argmax(dim=-1)
-        probs_hard = F.one_hot(peak_idx, num_classes=h * w).to(dtype=efe_flat.dtype)
-        probs_soft = F.softmax(efe_flat / max(self.gaze_temp, 0.25), dim=-1)
-        probs_st = probs_hard - probs_soft.detach() + probs_soft
-
-        coarse_xy = torch.matmul(probs_st, self.grid_xy.float().squeeze(0))  # [B, 2]
+        probs = F.softmax(efe_flat / 0.35, dim=-1)
+        coarse_xy = torch.matmul(probs, self.grid_xy.float().squeeze(0))  # [B, 2]
 
         fine = self.fine_action(torch.cat([concept.float(), coarse_xy], dim=-1).to(dtype=concept.dtype)).float()
-        next_xy = (coarse_xy + 0.15 * torch.tanh(fine[:, :2])).clamp(-0.92, 0.92)
+        next_xy = (coarse_xy + 0.15 * torch.tanh(fine[:, :2])).clamp(-0.82, 0.82)
         next_scale = self.fovea_min_scale + (self.fovea_max_scale - self.fovea_min_scale) * torch.sigmoid(fine[:, 2:3])
 
         next_gaze = torch.cat([next_xy, next_scale], dim=-1)  # [B, 3] FP32
-        return next_gaze, probs_soft.view(b, 1, h, w)
+        return next_gaze, probs.view(b, 1, h, w)
 
 
 class LivingCorticalCycle(nn.Module):
@@ -545,16 +550,19 @@ class LivingCorticalCycle(nn.Module):
         self.da_gain = nn.Parameter(torch.tensor(1.5))
         self.da_bias = nn.Parameter(torch.tensor(0.0))
 
-        # Higher-order IT Concept recurrent integrator (gated SwiGLU-style GRU)
+        # Higher-order IT Concept Pre-Norm Residual ODE integrator
         it_in = cfg.cortical_dim * 2 + cfg.concept_dim * 2 + 3
+        self.it_pre_norm = nn.LayerNorm(cfg.concept_dim)
         self.it_gate = nn.Linear(it_in, cfg.concept_dim)
+        nn.init.constant_(self.it_gate.bias, -1.0)
         self.it_cand = nn.Sequential(
             nn.Linear(it_in, cfg.concept_dim * 2),
             nn.LayerNorm(cfg.concept_dim * 2),
             nn.SiLU(inplace=True),
             nn.Linear(cfg.concept_dim * 2, cfg.concept_dim),
         )
-        self.it_norm = nn.LayerNorm(cfg.concept_dim)
+        nn.init.normal_(self.it_cand[-1].weight, std=0.02)
+        nn.init.zeros_(self.it_cand[-1].bias)
 
     def forward(
         self,
@@ -607,19 +615,20 @@ class LivingCorticalCycle(nn.Module):
         da_gate = torch.sigmoid(self.da_gain.float() * torch.log1p(surp_scalar + pc_fovea_loss) + self.da_bias.float())
         mem_next, mem_error = self.memory.update(mem_prev, h_prev, fovea_vec, da_gate)
 
-        # 7. Posterior Recall from updated M_t + Phase-synchronized pooling -> IT concept update
+        # 7. Posterior Recall from updated M_t + Phase-synchronized pooling -> Pre-Norm Residual IT ODE
         mem_post = self.memory.read(mem_next, h_prev)
         pool_logits = self.sync_attn_conv(torch.cat([u_next, sync_map.to(dtype=dtype)], dim=1)).float()
         pool_w = F.softmax(pool_logits.view(b, -1), dim=-1).view(b, 1, u_next.shape[2], u_next.shape[3])
         u_pooled = (u_next.float() * pool_w).sum(dim=(-2, -1)).to(dtype=dtype)
 
+        h_n = self.it_pre_norm(h_prev)
         it_inp = torch.cat(
-            [h_prev, mem_post, u_pooled, fovea_vec, gaze_cur.to(dtype=dtype)],
+            [h_n, mem_post, u_pooled, fovea_vec, gaze_cur.to(dtype=dtype)],
             dim=-1,
         )
         z_gate = torch.sigmoid(self.it_gate(it_inp))
         h_cand = self.it_cand(it_inp)
-        h_next = self.it_norm((1.0 - z_gate) * h_prev + z_gate * h_cand)
+        h_next = h_prev + z_gate * h_cand
 
         # 8. Thalamocortical Active Gaze selection & IOR update
         ior_next = self.cfg.ior_decay * ior_prev.float() + gaze_mask.float()

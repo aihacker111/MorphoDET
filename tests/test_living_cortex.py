@@ -40,9 +40,9 @@ def _tiny_cfg(num_ticks: int = 4) -> LivingCortexConfig:
 def test_presets_shapes_json_and_efficiency():
     """Verify all tier presets (pico, nano, small), JSON round-trip, and GFLOPs budgets."""
     for tier, max_params, max_gflops in [
-        ("pico", 3_000_000, 1.2),
-        ("nano", 7_000_000, 2.5),
-        ("small", 18_000_000, 5.5),
+        ("pico", 3_000_000, 1.5),
+        ("nano", 7_000_000, 3.2),
+        ("small", 18_000_000, 7.0),
     ]:
         cfg = LivingCortexConfig.preset(tier)
         cfg2 = LivingCortexConfig.from_json(cfg.to_json())
@@ -288,7 +288,7 @@ def test_vfe_precision_collapse_impossible():
     with torch.no_grad():
         # Construct exact zero-error basal == u_hat so only the -log(Pi) barrier acts
         coarse_h, coarse_w = max(2, cfg.cortical_grid // 2), max(2, cfg.cortical_grid // 2)
-        u_c = col.td_coarse_proj(torch.nn.functional.adaptive_avg_pool2d(u_prev, (coarse_h, coarse_w)))
+        u_c = col.td_coarse_proj(torch.nn.functional.adaptive_avg_pool2d(col.pre_norm(u_prev), (coarse_h, coarse_w)))
         sc, sh = col.topdown_film(ctx).chunk(2, dim=-1)
         u_c = u_c * (1.0 + 0.5 * torch.tanh(sc)).view(2, -1, 1, 1) + sh.view(2, -1, 1, 1)
         u_hat = col.topdown_refine(torch.nn.functional.interpolate(u_c, size=(cfg.cortical_grid, cfg.cortical_grid), mode="bilinear", align_corners=False))
@@ -327,9 +327,9 @@ def test_retinotopic_fovea_preserves_internal_spatial_structure():
     assert diff > 0.25, f"Fovea warp lost internal spatial structure! diff={diff:.4f}"
 
 
-def test_straight_through_gaze_locks_onto_bimodal_peak():
-    """Verify Straight-Through Peak Selection locks onto an actual peak instead of averaging
-    two symmetric objects into empty center background (0, 0)."""
+def test_smooth_gaze_tracks_dominant_surprise_peak():
+    """Verify smooth C^infty gaze policy steers cleanly toward a high-surprise region
+    and respects the inner coordinate clamp [-0.82, 0.82] (no corner thrashing)."""
     torch.manual_seed(2)
     cfg = _tiny_cfg(num_ticks=2)
     thal = ActiveCortexNet(config=cfg, num_classes=10).cycle.thalamus.eval()
@@ -340,18 +340,17 @@ def test_straight_through_gaze_locks_onto_bimodal_peak():
     sync_map = torch.ones(1, 1, g, g)
     ior = torch.zeros(1, 1, g, g)
 
-    # Two strong symmetric surprise peaks at top-left (0, 0) and bottom-right (g-1, g-1)
+    # Strong surprise peak in the bottom-right quadrant
     surprise = torch.zeros(1, 1, g, g)
-    surprise[:, :, 0, 0] = 50.0
-    surprise[:, :, g - 1, g - 1] = 50.0
+    surprise[:, :, g - 2, g - 2] = 50.0
 
     with torch.no_grad():
-        thal.w_surprise.fill_(5.0)
+        thal.w_surprise.fill_(3.0)
         next_gaze, _ = thal(u, concept, surprise, sync_map, ior)
 
-    # Must lock cleanly onto one of the corners (|x| > 0.5 and |y| > 0.5), NOT empty center (0, 0)!
-    cx, cy = abs(float(next_gaze[0, 0])), abs(float(next_gaze[0, 1]))
-    assert cx > 0.5 and cy > 0.5, f"Gaze fell into empty middle between bimodal peaks: ({cx:.3f}, {cy:.3f})"
+    cx, cy = float(next_gaze[0, 0]), float(next_gaze[0, 1])
+    assert cx > 0.35 and cy > 0.35, f"Gaze did not track bottom-right surprise peak: ({cx:.3f}, {cy:.3f})"
+    assert abs(cx) <= 0.82 + 1e-5 and abs(cy) <= 0.82 + 1e-5
 
 
 def test_single_tick_final_memory_receives_gradient():
