@@ -155,12 +155,16 @@ class LivingCortexLoss(nn.Module):
             loss_kd = torch.zeros((), device=device, dtype=torch.float32)
             loss_sup = loss_cls
 
-        # 2. Safe Metabolic Compute Cost: beta * E[T | x] (non-fixed adaptive thinking depth!)
+        # 2. Safe Metabolic Compute Cost: beta * (E[T | x] + 0.15 * mean_vertex_vitality)
         exp_ticks = outputs.get("expected_ticks")
         if exp_ticks is not None:
             loss_metabolic = exp_ticks.float().mean()
         else:
             loss_metabolic = torch.tensor(float(t_steps), device=device, dtype=torch.float32)
+
+        if "contour_vitality" in outputs:
+            # Gentle vertex sparsity encourages pruning occluded/redundant vertices while keeping alive contours rich
+            loss_metabolic = loss_metabolic + 0.25 * outputs["contour_vitality"].float().mean()
 
         # 3. Self-Supervised Predictive Coding & Saccade-Conditioned Falsification
         pc_fovea = outputs["pc_fovea_seq"].float().mean()

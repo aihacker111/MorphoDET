@@ -114,6 +114,12 @@ def test_end_to_end_differentiability_all_organs():
         "s1_salience": model.retina.s1_salience_head[0].weight.grad,
         "s1_classifier": model.s1_classifier.weight.grad,
         "v4_basal": model.cycle.cortex.basal_dw.weight.grad,
+        "nem_fourier_curve": model.cycle.debate.contours.fourier_head[-1].weight.grad,
+        "nem_ring_conv": model.cycle.debate.contours.ring_dw.weight.grad,
+        "nem_vertex_falsify": model.cycle.debate.contours.vertex_falsify_pred[0].weight.grad,
+        "nem_vitality_gate": model.cycle.debate.contours.vitality_gate[-1].weight.grad,
+        "nem_sem_force": model.cycle.debate.contours.sem_force_head[-1].weight.grad,
+        "nem_alpha_ext": model.cycle.debate.contours.raw_alpha_ext.grad,
         "debate_fovea_q": model.cycle.debate.fov_q.weight.grad,
         "debate_falsify": model.cycle.debate.falsify_pred[0].weight.grad,
         "debate_joint_sdpa": model.cycle.debate.debate_qkv.weight.grad,
@@ -144,7 +150,39 @@ def test_asymmetric_high_res_fovea_exclusivity():
     diff = (out_full["logits"] - out_nofov["logits"]).abs().mean().item()
     assert diff > 1e-3, f"Fovea detail cache had negligible effect: diff={diff:.6f}"
     assert out_full["hyp_logits_seq"].shape == (2, 3, cfg.num_hypotheses, 10)
-    assert out_full["fovea_coords_seq"].shape == (2, 3, cfg.fovea_topk, 2)
+    # Verify progressive adaptive subdivision grew vertex count across ticks: 8 -> 12 -> 16
+    p_counts = [v.shape[2] for v in out_full["contour_verts_list"]]
+    assert p_counts == [8, 12, 16], f"Unexpected batched contour subdivision sequence: {p_counts}"
+
+
+def test_nem_contours_unbounded_subdivision_and_boundary_force():
+    """Verify NEM-Contours adaptively spawns variable unbounded vertices at inference (no fixed count)
+    and external physical boundary force F_ext attracts vertices uphill toward boundary ridges."""
+    torch.manual_seed(13)
+    cfg = _tiny_cfg(num_ticks=4)
+    model = ActiveCortexNet(config=cfg, num_classes=10).eval()
+    x = torch.randn(1, 3, 96, 96)
+
+    with torch.no_grad():
+        # Strict high threshold -> smooth edges do not split -> stays at P=8
+        out_coarse = model.forward_living(x, num_ticks=4, subdivide_thresh=99.0, max_verts=64)
+        # Sensitive low threshold -> edges split adaptively across ticks -> grows unboundedly (8 -> 16 -> 32 -> 64!)
+        out_fine = model.forward_living(x, num_ticks=4, subdivide_thresh=0.01, max_verts=64)
+
+    p_coarse = [v.shape[2] for v in out_coarse["contour_verts_list"]]
+    p_fine = [v.shape[2] for v in out_fine["contour_verts_list"]]
+    assert p_coarse[-1] == 8, f"High threshold should keep coarse 8 verts, got {p_coarse}"
+    assert p_fine[-1] > p_coarse[-1] * 3, f"Low threshold should spawn many dynamic verts: {p_fine}"
+    assert torch.isfinite(out_fine["logits"]).all()
+
+    # Exact physical boundary attraction check: peak at (+0.5, +0.5) must pull origin (0, 0) toward (+x, +y)
+    g = 14
+    lin = torch.linspace(-1.0 + 1.0 / g, 1.0 - 1.0 / g, g)
+    yy, xx = torch.meshgrid(lin, lin, indexing="ij")
+    pot = torch.exp(-((xx - 0.5) ** 2 + (yy - 0.5) ** 2) / 0.25).view(1, 1, g, g)
+    probe_pt = torch.zeros(1, 1, 1, 2)  # origin (0, 0)
+    f_ext = model.retina.sample_external_force(pot, probe_pt)
+    assert f_ext[0, 0, 0, 0].item() > 0.2 and f_ext[0, 0, 0, 1].item() > 0.2, f"Wrong F_ext direction: {f_ext}"
 
 
 def test_kuramoto_hypersphere_invariance_long_horizon():

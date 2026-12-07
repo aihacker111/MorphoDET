@@ -38,9 +38,12 @@ class LivingCortexConfig:
     cortical_grid: int = 14
     fovea_grid: int = 7  # Kept for config/export backward compatibility
 
-    # Asymmetric High-Res Multi-Glance Fovea + Multi-Hypothesis Debate Workspace
-    num_hypotheses: int = 4  # M competing hypotheses H_1..H_M
-    fovea_topk: int = 36  # K sparse high-res foveal tokens gathered from exclusive F_fine (28x28)
+    # Asymmetric High-Res NEM-Contours (Adaptive Subdivision Elastic Polygons) + Debate Workspace
+    num_hypotheses: int = 4  # M competing hypotheses H_1..H_M (each owns an elastic contour!)
+    contour_init_verts: int = 8  # Initial coarse vertices P_0 on continuous Fourier curve gamma_m(s)
+    contour_add_verts: int = 4  # Adaptive curvature-driven vertices spawned per tick during batched training
+    contour_harmonics: int = 4  # Fourier harmonics K_f for continuous closed curve gamma_m(s)
+    fovea_topk: int = 36  # Backward-compatible config alias
     fovea_min_scale: float = 0.25
     fovea_max_scale: float = 0.65
 
@@ -107,6 +110,9 @@ class LivingCortexConfig:
                 cortical_grid=14,
                 fovea_grid=7,
                 num_hypotheses=4,
+                contour_init_verts=8,
+                contour_add_verts=4,
+                contour_harmonics=4,
                 fovea_topk=36,
                 cortex_kernel_size=7,
                 it_num_heads=4,
@@ -135,6 +141,9 @@ class LivingCortexConfig:
                 cortical_grid=14,
                 fovea_grid=7,
                 num_hypotheses=4,
+                contour_init_verts=8,
+                contour_add_verts=4,
+                contour_harmonics=4,
                 fovea_topk=48,
                 cortex_kernel_size=7,
                 it_num_heads=6,
@@ -163,6 +172,9 @@ class LivingCortexConfig:
                 cortical_grid=14,
                 fovea_grid=7,
                 num_hypotheses=6,
+                contour_init_verts=8,
+                contour_add_verts=4,
+                contour_harmonics=5,
                 fovea_topk=64,
                 cortex_kernel_size=7,
                 it_num_heads=6,
@@ -201,7 +213,7 @@ class LivingCortexConfig:
     def summary(self) -> str:
         return (
             f"v5-{self.tier} V1/V2/V4/IT=({self.v1_dim}/{self.v2_dim}/{self.cortical_dim}/{self.it_dim}) "
-            f"M={self.num_hypotheses} K_fov={self.fovea_topk} "
+            f"M={self.num_hypotheses} NEM-P={self.contour_init_verts}+k*{self.contour_add_verts} "
             f"osc={self.num_osc_groups}xS{self.osc_dim - 1} "
             f"mem={self.mem_heads}x{self.mem_key_dim} T={self.num_ticks}..{self.max_ticks}"
         )

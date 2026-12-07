@@ -1,6 +1,7 @@
-"""Complete Active Living Cortex v5 Organisms:
-  - ActiveCortexNet      : System 1 Fast Peripheral + Asymmetric High-Res Fovea +
-                           System 2 Multi-Hypothesis 2D-RoPE Debate + PonderNet Adaptive Halting
+"""Complete Active Living Cortex v5 Organisms (with Adaptive Subdivision NEM-Contours):
+  - ActiveCortexNet      : System 1 Fast Peripheral + Exclusive High-Res Detail Cache F_fine +
+                           System 2 Adaptive Subdivision Neural Elastic-Morpho Contours (NEM-Contours) +
+                           Multi-Hypothesis 2D-RoPE Debate + PonderNet Non-Fixed Adaptive Halting
   - ActiveCortexDetector : Zero-duplicate 1:1 backbone transfer into CompetitiveHunterAgents (COCO)
 """
 
@@ -20,13 +21,14 @@ from morphodet.models.agents import CompetitiveHunterAgents
 
 
 class ActiveCortexNet(nn.Module):
-    """Autonomous Dual-System Living Visual Brain (v5):
+    """Autonomous Dual-System Living Visual Brain (v5 + NEM-Contours):
     System 1: Ultra-Fast Peripheral Cortex (V1/V2/V4) + Exclusive High-Frequency Detail Cache F_fine.
-    System 2: Adaptive Multi-Hypothesis Debate Workspace (M competing hypotheses H_1..H_M) with:
-      - Zero-grid_sample Top-K High-Res Foveal Glances
-      - 2D Continuous RoPE Grid-Cell Relative Geometry (p_i - p_j)
-      - Saccade-Conditioned Predictive Falsification E_m (Popper/Bayes competition)
-      - Joint Flash SDPA Debate over [M Hypotheses + 49 IT Columns]
+    System 2: Adaptive Multi-Hypothesis Debate Workspace with NEM-Contours:
+      - Continuous Fourier Closed-Curve Contours gamma_m(s) (no fixed vertex limit!)
+      - Closed-Loop Physical Force-Guided Contour Evolution PDE (F_ext + F_int + F_sem)
+      - Circular Ring Conv1D + Curvature Geometry + Curvature-Driven Adaptive Subdivision
+      - Per-Vertex Predictive Falsification e_{m,j} & Vertex Vitality Gate v_{m,j}
+      - 2D Continuous RoPE Grid-Cell Geometry across Contours, Hypotheses, and 49 IT Columns
       - Mexican-Hat Kuramoto Phase-Binding + Zero-Backprop Fast Memory M_t
       - Differentiable PonderNet Halting Gate (truly non-fixed adaptive T!)
     """
@@ -54,14 +56,14 @@ class ActiveCortexNet(nn.Module):
             fovea_max_scale=cfg.fovea_max_scale,
         )
 
-        # System-1 fast intuitive readout (accelerates early Ep 1-10 feature convergence!)
+        # System-1 fast intuitive readout (accelerates Ep 1-10 bootstrap convergence)
         self.s1_norm = nn.LayerNorm(cfg.cortical_dim)
         self.s1_classifier = nn.Linear(cfg.cortical_dim, num_classes)
         nn.init.trunc_normal_(self.s1_classifier.weight, std=0.02)
         nn.init.zeros_(self.s1_classifier.bias)
 
-        # 2. System 2: Multi-Hypothesis 2D-RoPE Debate Cycle + PonderNet Halting Gate
-        self.cycle = LivingCorticalCycle(cfg)
+        # 2. System 2: NEM-Contours + Multi-Hypothesis 2D-RoPE Debate Cycle + PonderNet Halting
+        self.cycle = LivingCorticalCycle(cfg, fine_dim=self.retina.fine_dim)
 
         # 3. Shared Multi-Area Anytime Readout: [h_consensus (it_dim) || SyncPool(V4)] -> num_classes
         readout_dim = cfg.it_dim + cfg.cortical_dim
@@ -90,18 +92,20 @@ class ActiveCortexNet(nn.Module):
         halt_thresh: float = 0.0,
         min_halt_ticks: Optional[int] = None,
         cert_halt_thresh: float = 0.0,
+        subdivide_thresh: float = 0.0,
+        max_verts: int = 64,
         lesion_tick: int = -1,
         lesion_frac: float = 0.0,
         return_hyp_logits: bool = False,
         disable_fovea: bool = False,
     ) -> Dict[str, Any]:
-        """Run System 1 (1-pass) + System 2 (adaptive dynamic thought ticks t=1..T).
+        """Run System 1 (1-pass) + System 2 (adaptive NEM-Contours + Multi-Hypothesis Debate).
 
         Supports:
+          - Unbounded curvature-driven polygon subdivision at inference (``subdivide_thresh > 0``)
           - Differentiable PonderNet halting distribution ``halt_probs_seq [B, T]`` & ``expected_ticks [B]``
-          - True per-sample dynamic early halting at inference (``halt_thresh > 0`` or ``cert_halt_thresh > 0``)
-          - Arbitrary test-time compute scaling (``num_ticks = 1..32``) with continuous Sinusoidal Time FiLM
-          - Causal lesion & fovea ablation probes (``lesion_tick``, ``disable_fovea``)
+          - Per-sample dynamic early halting at inference (``halt_thresh > 0`` or ``cert_halt_thresh > 0``)
+          - Arbitrary test-time compute scaling (``num_ticks = 1..32``) with Continuous Sinusoidal Time FiLM
         """
         b = images.shape[0]
         device = images.device
@@ -113,20 +117,16 @@ class ActiveCortexNet(nn.Module):
         v1 = vbuf["v1"]
         v2 = vbuf["v2"]
         v4_base = vbuf["v4_init"]
-        fine_tokens = vbuf["fine_tokens"]
-        fine_coords = vbuf["fine_coords"]
+        fine_map = torch.zeros_like(vbuf["fine_map"]) if disable_fovea else vbuf["fine_map"]
         s1_salience = vbuf["s1_salience"]
 
-        if disable_fovea:
-            fine_tokens = torch.zeros_like(fine_tokens)
-
-        # System-1 instant intuitive classification (fast Ep 1-10 bootstrap)
+        # System-1 instant intuitive readout
         s1_pool = v4_base.float().mean(dim=(-2, -1)).to(dtype=v4_base.dtype)
         logits_s1 = self.s1_classifier(self.s1_norm(s1_pool))
 
-        # Initialize System 2 living cortical states
+        # Initialize System 2 living cortical states + continuous Fourier contours (P_0 initial verts)
         u = v4_base
-        z_it, hyps, hyp_pos, hyp_w = self.cycle.debate.init_state(u)
+        z_it, hyps, verts, s_params, hyp_pos, hyp_w = self.cycle.debate.init_state(u)
         phi = self.cycle.kuramoto.init_phase(u)
         mem = (
             memory.to(device=device, dtype=torch.float32)
@@ -135,7 +135,7 @@ class ActiveCortexNet(nn.Module):
         )
         g_size = self.config.cortical_grid
         ior = torch.zeros((b, 1, g_size, g_size), device=device, dtype=torch.float32)
-        priority_map = s1_salience.float()
+        boundary_potential = s1_salience.float()
 
         logits_list: List[torch.Tensor] = []
         hyp_logits_list: List[torch.Tensor] = []
@@ -143,8 +143,9 @@ class ActiveCortexNet(nn.Module):
         hyp_pos_list: List[torch.Tensor] = []
         hyp_w_list: List[torch.Tensor] = []
         hyp_e_list: List[torch.Tensor] = []
-        hyp_attn_list: List[torch.Tensor] = []
-        fov_coords_list: List[torch.Tensor] = []
+        contour_verts_list: List[torch.Tensor] = []
+        contour_vit_list: List[torch.Tensor] = []
+        contour_err_list: List[torch.Tensor] = []
         fe_list: List[torch.Tensor] = []
         pc_list: List[torch.Tensor] = []
         mem_err_list: List[torch.Tensor] = []
@@ -163,24 +164,26 @@ class ActiveCortexNet(nn.Module):
         ticks_used = t_total
         last_step: Dict[str, torch.Tensor] = {}
 
-        # === SYSTEM 2: Adaptive Multi-Hypothesis Debate Loop ===
+        # === SYSTEM 2: Adaptive NEM-Contours + Multi-Hypothesis Debate Loop ===
         for t in range(t_total):
-            fovea_tokens, fovea_coords, fovea_gates, _ = self.retina.gather_foveal_glances(
-                fine_tokens=fine_tokens,
-                fine_coords=fine_coords,
-                priority_map_14=priority_map,
-            )
+            # Sample exclusive high-res detail features F_fine & physical boundary force F_ext at polygon vertices!
+            fine_vert_feats = self.retina.sample_contour_vertices(fine_map, verts)
+            f_ext = self.retina.sample_external_force(boundary_potential, verts)
 
             lesion_mask = None
             if lesion_tick == t and lesion_frac > 0.0:
                 keep_p = max(0.05, 1.0 - float(lesion_frac))
                 lesion_mask = (torch.rand((b, 1, g_size, g_size), device=device) < keep_p).to(dtype=u.dtype)
 
+            # Subdivide between ticks (on all ticks except the very last) so contours refine progressively!
+            do_sub = (t < t_total - 1) and (self.config.contour_add_verts > 0 or subdivide_thresh > 0.0)
             step_out = self.cycle(
                 tick_idx=t,
                 u_prev=u,
                 z_prev=z_it,
                 hyps_prev=hyps,
+                verts_prev=verts,
+                s_prev=s_params,
                 hyp_pos_prev=hyp_pos,
                 hyp_w_prev=hyp_w,
                 phi_prev=phi,
@@ -188,23 +191,26 @@ class ActiveCortexNet(nn.Module):
                 ior_prev=ior,
                 v4_sensory_base=v4_base,
                 s1_salience=s1_salience,
-                fovea_tokens=fovea_tokens,
-                fovea_coords=fovea_coords,
-                fovea_gates=fovea_gates,
+                fine_vert_feats=fine_vert_feats,
+                f_ext_prev=f_ext,
+                do_subdivide=do_sub,
+                subdivide_thresh=subdivide_thresh,
+                max_verts=max_verts,
                 lesion_mask=lesion_mask,
             )
 
             u = step_out["u"]
             z_it = step_out["z_it"]
             hyps = step_out["hyps"]
+            verts = step_out["verts_next"]
+            s_params = step_out["s_next"]
             hyp_pos = step_out["hyp_pos"]
             hyp_w = step_out["hyp_weights"]
             phi = step_out["phi"]
             mem = step_out["memory"]
-            priority_map = step_out["priority_map"]
+            boundary_potential = step_out["boundary_potential"]
             last_step = step_out
 
-            # Update IOR from the M hypotheses' live attended 2D coordinates
             ior_footprint = self.retina.splat_coords_to_ior(hyp_pos, hyp_w)
             ior = self.config.ior_decay * ior + ior_footprint
 
@@ -218,7 +224,6 @@ class ActiveCortexNet(nn.Module):
                 ent_t = -(probs_t * torch.log(probs_t.clamp(min=1e-7))).sum(dim=-1)
                 cert_t = (1.0 - ent_t / log_k).clamp(0.0, 1.0)
 
-            # Differentiable PonderNet halting probability mass p_halt(t | x)
             h_prob = self.cycle.halt_gate(
                 h_consensus=step_out["h_win"],
                 hyp_weights=hyp_w,
@@ -240,8 +245,9 @@ class ActiveCortexNet(nn.Module):
             hyp_pos_list.append(hyp_pos)
             hyp_w_list.append(hyp_w)
             hyp_e_list.append(step_out["hyp_energy"])
-            hyp_attn_list.append(step_out["hyp_attn"])
-            fov_coords_list.append(fovea_coords)
+            contour_verts_list.append(step_out["verts_evolved"])
+            contour_vit_list.append(step_out["vitality"])
+            contour_err_list.append(step_out["vert_error"])
             fe_list.append(step_out["free_energy"])
             pc_list.append(step_out["pc_fovea_loss"])
             mem_err_list.append(step_out["mem_error"])
@@ -249,7 +255,6 @@ class ActiveCortexNet(nn.Module):
             order_list.append(step_out["order_param"])
             delta_list.append(step_out["delta_norm"])
 
-            # True per-sample dynamic early halting during inference/eval!
             if (not self.training) and (halt_thresh > 0.0 or cert_halt_thresh > 0.0) and (t + 1) >= min_h:
                 with torch.no_grad():
                     if frozen_logits is None:
@@ -262,13 +267,11 @@ class ActiveCortexNet(nn.Module):
                         sample_ticks[newly_halted] = float(t + 1)
                         halted_mask = halted_mask | newly_halted
                     if bool(halted_mask.all().item()) and (t + 1) < t_total:
-                        # Re-assign any residual survival mass to this final executed tick
                         halt_p_list[-1] = halt_p_list[-1] + survival
                         ticks_used = t + 1
                         break
 
         if frozen_logits is not None and not self.training:
-            # Fill any remaining unhalted samples with the final executed tick logits
             still_running = ~halted_mask
             if still_running.any():
                 frozen_logits[still_running] = logits_list[-1][still_running]
@@ -277,10 +280,13 @@ class ActiveCortexNet(nn.Module):
         else:
             final_logits = logits_list[-1]
 
-        halt_probs_seq = torch.stack(halt_p_list, dim=1)  # [B, T_exec] sums to 1.0
+        halt_probs_seq = torch.stack(halt_p_list, dim=1)
         t_exec = halt_probs_seq.shape[1]
         tick_indices = torch.arange(1, t_exec + 1, device=device, dtype=torch.float32).unsqueeze(0)
-        expected_ticks = (halt_probs_seq * tick_indices).sum(dim=1)  # [B] differentiable E[T | x]!
+        expected_ticks = (halt_probs_seq * tick_indices).sum(dim=1)
+
+        final_vit = contour_vit_list[-1]  # [B, M, P_final]
+        active_verts_per_contour = final_vit.sum(dim=-1).mean(dim=-1)  # [B] expected alive verts per contour
 
         result: Dict[str, Any] = {
             "logits": final_logits,
@@ -290,8 +296,12 @@ class ActiveCortexNet(nn.Module):
             "hyp_pos_seq": torch.stack(hyp_pos_list, dim=1),
             "hyp_weights_seq": torch.stack(hyp_w_list, dim=1),
             "hyp_energy_seq": torch.stack(hyp_e_list, dim=1),
-            "hyp_attn_seq": torch.stack(hyp_attn_list, dim=1),
-            "fovea_coords_seq": torch.stack(fov_coords_list, dim=1),
+            "contour_verts_list": contour_verts_list,  # variable P_t per tick!
+            "contour_vitality_list": contour_vit_list,
+            "contour_error_list": contour_err_list,
+            "contour_verts": contour_verts_list[-1],  # [B, M, P_final, 2]
+            "contour_vitality": final_vit,  # [B, M, P_final]
+            "active_verts_per_contour": active_verts_per_contour,  # [B]
             "halt_probs_seq": halt_probs_seq,
             "expected_ticks": expected_ticks,
             "sample_ticks": sample_ticks,
@@ -315,7 +325,7 @@ class ActiveCortexNet(nn.Module):
             "ticks_used": ticks_used,
         }
         if return_hyp_logits:
-            result["hyp_logits_seq"] = torch.stack(hyp_logits_list, dim=1)  # [B, T, M, K]
+            result["hyp_logits_seq"] = torch.stack(hyp_logits_list, dim=1)
         return result
 
     def forward(
@@ -367,7 +377,7 @@ class ActiveCortexNet(nn.Module):
     def parameter_breakdown(self) -> Dict[str, int]:
         return {
             "s1_retina_and_fine_cache": sum(p.numel() for p in self.retina.parameters()),
-            "s2_debate_living_cycle": sum(p.numel() for p in self.cycle.parameters()),
+            "s2_nem_contours_debate": sum(p.numel() for p in self.cycle.parameters()),
             "anytime_classifiers": (
                 sum(p.numel() for p in self.classifier.parameters())
                 + sum(p.numel() for p in self.readout_norm.parameters())
@@ -388,11 +398,7 @@ class ActiveCortexNet(nn.Module):
 
 
 class ActiveCortexDetector(nn.Module):
-    """End-to-End NMS-Free Object Detector built directly on Active Living Cortex v5.
-
-    Reuses the ImageNet-pretrained V2 (stride-8), V4 (14x14), and IT (7x7) living
-    representations 1:1 with zero redundant detail stem!
-    """
+    """End-to-End NMS-Free Object Detector built directly on Active Living Cortex v5 + NEM-Contours."""
 
     def __init__(
         self,
@@ -470,6 +476,7 @@ class ActiveCortexDetector(nn.Module):
             "dn_outputs": dn_outputs,
             "vitality_logits": vitality_logits,
             "foveated_features": foveated_canvas,
+            "contour_verts": living["contour_verts"],
             "equilibrium_residual": living["delta_norm_seq"].mean(),
             "order_param": living["order_param_seq"][:, -1].mean(),
         }

@@ -209,10 +209,6 @@ class FoveatedRetina(nn.Module):
             nn.Conv2d(self.fine_dim, self.fine_dim, kernel_size=1, bias=False),
             RMSNorm2d(self.fine_dim),
         )
-        self.fovea_to_it = nn.Sequential(
-            nn.Linear(self.fine_dim, it_dim, bias=False),
-            nn.LayerNorm(it_dim),
-        )
 
         # System-1 spatial ambiguity / initial salience prior on 14x14
         self.s1_salience_head = nn.Sequential(
@@ -288,6 +284,66 @@ class FoveatedRetina(nn.Module):
             "s1_salience": s1_salience,
         }
 
+    def sample_contour_vertices(
+        self,
+        fine_map: torch.Tensor,
+        vertex_coords: torch.Tensor,
+    ) -> torch.Tensor:
+        """Sample exclusive high-res detail features F_fine at arbitrary continuous sub-pixel polygon vertices.
+
+        Args:
+            fine_map: ``[B, fine_dim, F_h, F_w]`` exclusive high-frequency detail map (28x28).
+            vertex_coords: ``[B, M, P, 2]`` continuous 2D polygon vertices in ``[-1, 1]^2``.
+
+        Returns:
+            ``[B, M, P, fine_dim]`` sampled fine-detail features (only M*P points -> ~35x cheaper than v4!).
+        """
+        grid = vertex_coords.clamp(-0.98, 0.98).to(dtype=fine_map.dtype)  # [B, M, P, 2]
+        sampled = F.grid_sample(
+            fine_map,
+            grid,
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=False,
+        )  # [B, fine_dim, M, P]
+        return sampled.permute(0, 2, 3, 1).contiguous()
+
+    @staticmethod
+    def sample_external_force(
+        potential_14: torch.Tensor,
+        vertex_coords: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute exact 2D spatial gradient force F_ext = grad(U_ext) at continuous polygon vertices.
+
+        Attracting vertices uphill toward high Kuramoto phase-boundary + V4 surprise ridges!
+
+        Args:
+            potential_14: ``[B, 1, G, G]`` scalar boundary/surprise potential field.
+            vertex_coords: ``[B, M, P, 2]`` continuous 2D vertex coordinates in ``[-1, 1]^2``.
+
+        Returns:
+            ``[B, M, P, 2]`` normalized external boundary force vectors ``(fx, fy)`` in FP32.
+        """
+        u = potential_14.float()
+        # Central-difference spatial gradient (dx along width, dy along height)
+        u_pad = F.pad(u, (1, 1, 1, 1), mode="replicate")
+        gx = 0.5 * (u_pad[:, :, 1:-1, 2:] - u_pad[:, :, 1:-1, :-2])  # [B, 1, G, G]
+        gy = 0.5 * (u_pad[:, :, 2:, 1:-1] - u_pad[:, :, :-2, 1:-1])  # [B, 1, G, G]
+        grad_field = torch.cat([gx, gy], dim=1)  # [B, 2, G, G]
+        # Scale-invariant normalization so external force magnitude stays well-conditioned
+        rms = grad_field.pow(2).mean(dim=(-3, -2, -1), keepdim=True).sqrt().clamp(min=1e-4)
+        grad_field = grad_field / rms
+
+        grid = vertex_coords.float().clamp(-0.98, 0.98)  # [B, M, P, 2]
+        force = F.grid_sample(
+            grad_field,
+            grid,
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=False,
+        )  # [B, 2, M, P]
+        return force.permute(0, 2, 3, 1).contiguous()
+
     def gather_foveal_glances(
         self,
         fine_tokens: torch.Tensor,
@@ -323,8 +379,7 @@ class FoveatedRetina(nn.Module):
         gates = torch.sigmoid(top_vals)  # [B, K] in (0, 1)
         idx_tok = top_idx.unsqueeze(-1).expand(-1, -1, d)
         gathered_tok = torch.gather(fine_tokens, dim=1, index=idx_tok)
-        projected_tok = self.fovea_to_it(gathered_tok)  # Project ONLY the K=36 gathered foveal tokens!
-        gated_tok = projected_tok * (0.5 + 0.5 * gates.unsqueeze(-1).to(dtype=projected_tok.dtype))
+        gated_tok = gathered_tok * (0.5 + 0.5 * gates.unsqueeze(-1).to(dtype=gathered_tok.dtype))
 
         coords_exp = fine_coords.expand(b, -1, -1)
         idx_pos = top_idx.unsqueeze(-1).expand(-1, -1, 2)

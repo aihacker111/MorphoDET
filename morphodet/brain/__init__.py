@@ -18,6 +18,7 @@ Public exports:
 
 from morphodet.brain.config import LivingCortexConfig
 from morphodet.brain.cortex import (
+    AdaptiveElasticContourField,
     KuramotoOscillatorSheet,
     LivingCorticalCycle,
     MultiHypothesisDebateCortex,
@@ -42,6 +43,7 @@ __all__ = [
     "KuramotoOscillatorSheet",
     "TripartiteLivingMemory",
     "PyramidalCorticalColumn",
+    "AdaptiveElasticContourField",
     "MultiHypothesisDebateCortex",
     "PonderHaltingGate",
     "LivingCorticalCycle",

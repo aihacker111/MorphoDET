@@ -3,6 +3,7 @@
 from morphodet.brain import (
     ActiveCortexDetector,
     ActiveCortexNet,
+    AdaptiveElasticContourField,
     FoveatedRetina,
     KuramotoOscillatorSheet,
     LivingCortexConfig,
@@ -30,6 +31,7 @@ __all__ = [
     "KuramotoOscillatorSheet",
     "TripartiteLivingMemory",
     "PyramidalCorticalColumn",
+    "AdaptiveElasticContourField",
     "MultiHypothesisDebateCortex",
     "PonderHaltingGate",
     "LivingCorticalCycle",
