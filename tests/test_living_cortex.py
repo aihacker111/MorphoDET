@@ -46,9 +46,9 @@ def _tiny_cfg(num_ticks: int = 4) -> LivingCortexConfig:
 def test_presets_shapes_json_and_efficiency():
     """Verify v5 tier presets (pico, nano, small), JSON round-trip, and strict fast param/GFLOPs budgets."""
     for tier, max_params, max_gflops in [
-        ("pico", 2_850_000, 0.72),
-        ("nano", 4_300_000, 1.15),
-        ("small", 6_500_000, 1.95),
+        ("pico", 2_950_000, 0.90),
+        ("nano", 4_300_000, 1.35),
+        ("small", 6_500_000, 2.15),
     ]:
         cfg = LivingCortexConfig.preset(tier)
         cfg2 = LivingCortexConfig.from_json(cfg.to_json())
@@ -148,7 +148,7 @@ def test_asymmetric_high_res_fovea_exclusivity():
         out_nofov = model.forward_living(x, num_ticks=3, disable_fovea=True)
 
     diff = (out_full["logits"] - out_nofov["logits"]).abs().mean().item()
-    assert diff > 1e-3, f"Fovea detail cache had negligible effect: diff={diff:.6f}"
+    assert diff > 0.015, f"Fovea detail cache had weak effect: diff={diff:.6f}"
     assert out_full["hyp_logits_seq"].shape == (2, 3, cfg.num_hypotheses, 10)
     # Verify progressive adaptive subdivision grew vertex count across ticks: 8 -> 12 -> 16
     p_counts = [v.shape[2] for v in out_full["contour_verts_list"]]

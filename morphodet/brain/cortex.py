@@ -425,19 +425,23 @@ class AdaptiveElasticContourField(nn.Module):
         anchors = 0.28 * torch.stack([torch.cos(angles), torch.sin(angles)], dim=-1)  # [M, 2]
         self.register_buffer("anchors", anchors.unsqueeze(0), persistent=False)
 
-        # 2. Exclusive High-Res Vertex Feature + Local Ring Geometry Encoder -> Circular Ring Conv1D
-        #    Input: [fine_feat (fine_dim), e_plus (2), e_minus (2), curvature (1), coord (2)]
-        ring_in = fine_dim + 7
-        self.vert_proj = nn.Sequential(
-            nn.Linear(ring_in, it_dim, bias=False),
+        # 2. Decoupled Exclusive High-Res Feature & Local Ring Geometry Encoders -> Circular Ring Conv1D
+        #    Keeping fine_proj separate from geom_proj prevents LayerNorm from hiding fine_map signals!
+        self.fine_proj = nn.Sequential(
+            nn.Linear(fine_dim, it_dim, bias=False),
             nn.LayerNorm(it_dim),
             nn.SiLU(inplace=True),
+        )
+        self.geom_proj = nn.Sequential(
+            nn.Linear(7, max(32, it_dim // 4)),
+            nn.SiLU(inplace=True),
+            nn.Linear(max(32, it_dim // 4), it_dim),
         )
         # Circular Ring Conv1D (depthwise k=3 + pointwise along closed polygon ring!)
         self.ring_dw = nn.Conv1d(it_dim, it_dim, kernel_size=3, padding=0, groups=it_dim, bias=False)
         self.ring_pw = nn.Conv1d(it_dim, it_dim, kernel_size=1, bias=False)
         self.ring_norm = nn.LayerNorm(it_dim)
-        nn.init.normal_(self.ring_pw.weight, std=0.05)
+        nn.init.xavier_uniform_(self.ring_pw.weight, gain=0.5)
 
         # 3. Per-Vertex Predictive Falsification: (H_m, rel_pos(2), curvature(1)) -> expected vertex feat
         self.vertex_falsify_pred = nn.Sequential(
@@ -608,9 +612,8 @@ class AdaptiveElasticContourField(nn.Module):
         e_plus, e_minus, curv, f_int, ctr_prev = self.compute_ring_geometry(verts_prev)
 
         # 2. Fuse exclusive high-res vertex features with ring geometry + Circular Ring Conv1D
-        geom_in = torch.cat(
+        geom_7 = torch.cat(
             [
-                fine_vert_feats,
                 e_plus.to(dtype=dtype),
                 e_minus.to(dtype=dtype),
                 curv.to(dtype=dtype),
@@ -618,9 +621,11 @@ class AdaptiveElasticContourField(nn.Module):
             ],
             dim=-1,
         )
-        v_feat = self._circular_ring_conv(self.vert_proj(geom_in))  # [B, M, P, it_dim]
+        # Preserve true zero-fovea sensitivity: fine_proj carries dominant high-res signal
+        fine_embed = self.fine_proj(fine_vert_feats)
+        v_feat = self._circular_ring_conv(fine_embed + 0.30 * self.geom_proj(geom_7))  # [B, M, P, it_dim]
 
-        # 3. Per-Vertex Predictive Falsification e_{m,j} & Vertex Vitality Gate v_{m,j}
+        # 3. Per-Vertex Predictive Falsification e_{m,j} & Bounded Vertex Vitality Gate v_{m,j} in [0.25, 1.0]
         rel_pos = verts_prev.float() - ctr_prev.unsqueeze(2)  # [B, M, P, 2]
         h_exp = hyps.unsqueeze(2).expand(-1, -1, p, -1)  # [B, M, P, it_dim]
         pred_in = torch.cat([h_exp, rel_pos.to(dtype=dtype), curv.to(dtype=dtype)], dim=-1)
@@ -631,7 +636,8 @@ class AdaptiveElasticContourField(nn.Module):
         vert_error = (2.0 - 2.0 * (vp_n * vf_n).sum(dim=-1)).clamp(0.0, 4.0)  # [B, M, P]
 
         vit_in = torch.cat([v_feat, curv.to(dtype=dtype), vert_error.unsqueeze(-1).to(dtype=dtype)], dim=-1)
-        vitality = torch.sigmoid(self.vitality_gate(vit_in).squeeze(-1).float()).clamp(1e-3, 1.0 - 1e-3)  # [B, M, P]
+        # Bounded in [0.25, 1.0]: gives 4x sharp contrast without ever collapsing all vertices to 0!
+        vitality = 0.25 + 0.75 * torch.sigmoid(self.vitality_gate(vit_in).squeeze(-1).float())  # [B, M, P]
 
         # 4. Closed-Loop Semantic Correction Force F_sem (pulls occluded/noisy vertices toward clean edges)
         sem_in = torch.cat(
@@ -747,7 +753,7 @@ class MultiHypothesisDebateCortex(nn.Module):
         self.fov_k = nn.Linear(it_dim, it_dim, bias=False)
         self.fov_v = nn.Linear(it_dim, it_dim, bias=False)
         self.fov_out = nn.Linear(it_dim, it_dim, bias=False)
-        nn.init.normal_(self.fov_out.weight, std=0.06)
+        nn.init.xavier_uniform_(self.fov_out.weight, gain=0.6)
 
         # Pha B: Saccade-Conditioned Hypothesis Falsification + Confidence Head
         self.falsify_pred = nn.Sequential(
@@ -908,12 +914,12 @@ class MultiHypothesisDebateCortex(nn.Module):
 
         mem_sp = mem_post.unsqueeze(-1).unsqueeze(-1)
         ev_win = (ev_m.float() * hyp_weights.unsqueeze(-1)).sum(dim=1).to(dtype=z_prev.dtype)
-        z_in = z_prev + 0.40 * bu + 0.25 * ev_win.unsqueeze(-1).unsqueeze(-1) + 0.25 * mem_sp
+        z_in = z_prev + 0.40 * bu + 0.35 * ev_win.unsqueeze(-1).unsqueeze(-1) + 0.25 * mem_sp
         if time_scale is not None and time_shift is not None:
             z_in = z_in * (1.0 + time_scale) + time_shift
 
         w_mod = (0.5 + m * hyp_weights).clamp(0.4, 2.0).unsqueeze(-1).to(dtype=hyps_prev.dtype)
-        h_in = hyps_prev + 0.45 * (ev_m * w_mod) + 0.25 * mem_post.unsqueeze(1)
+        h_in = hyps_prev + 0.70 * (ev_m * w_mod) + 0.25 * mem_post.unsqueeze(1)
         if time_scale is not None and time_shift is not None:
             h_in = (
                 h_in * (1.0 + time_scale.squeeze(-1).squeeze(-1).unsqueeze(1))
@@ -1166,7 +1172,7 @@ class LivingCorticalCycle(nn.Module):
 
         h_win = (hyps_next.float() * hyp_weights.unsqueeze(-1)).sum(dim=1).to(dtype=dtype)
         h_it = z_next.float().mean(dim=(-2, -1)).to(dtype=dtype)
-        h_next = 0.55 * h_win + 0.45 * h_it
+        h_next = 0.45 * h_win + 0.35 * h_it + 0.20 * ev_win
 
         # 8. Phase-synchronized V4 pooling & next Boundary-Surprise Potential Field
         pool_logits = self.sync_attn_conv(torch.cat([u_next, sync_map.to(dtype=dtype)], dim=1)).float()

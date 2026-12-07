@@ -186,13 +186,15 @@ class FoveatedRetina(nn.Module):
             _SepConvRes(v1_dim, kernel_size=3),
         )
 
-        # 2. Peripheral Coarse Pathway: V1 (56x56) -> low-pass -> V2 (28x28) -> V4 (14x14)
+        # 2. Sharp System-1 Visual Pathway: V1 (56x56) -> V2 (28x28) -> V4 (14x14)
         self.v2_stage = nn.Sequential(
             _ConvBNAct(v1_dim, v2_dim, kernel_size=3, stride=2),  # 28x28
             _InvertedResSE(v2_dim, expand=1.5, kernel_size=3),
+            _InvertedResSE(v2_dim, expand=1.5, kernel_size=5),
         )
         self.v4_init_stage = nn.Sequential(
             _ConvBNAct(v2_dim, cortical_dim, kernel_size=3, stride=2),  # 14x14
+            _InvertedResSE(cortical_dim, expand=1.5, kernel_size=5),
             _InvertedResSE(cortical_dim, expand=1.5, kernel_size=5),
             RMSNorm2d(cortical_dim),
         )
@@ -258,8 +260,8 @@ class FoveatedRetina(nn.Module):
                 align_corners=False,
             )
 
-        # Peripheral coarse stream (deliberately smooth input -> true peripheral/foveal asymmetry!)
-        v2 = self.v2_stage(v1_low)  # [B, v2_dim, H/8, W/8]
+        # Sharp System-1 V2/V4 pathway (no artificial blur!)
+        v2 = self.v2_stage(v1)  # [B, v2_dim, H/8, W/8]
         v4_init = self.v4_init_stage(v2)  # [B, cortical_dim, H/16, W/16]
         if v4_init.shape[-2:] != (self.cortical_grid, self.cortical_grid):
             v4_init = F.interpolate(

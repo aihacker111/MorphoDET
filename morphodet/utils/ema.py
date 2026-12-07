@@ -1,4 +1,4 @@
-"""Exponential Moving Average (EMA) model weights with timm-style warmup and fresh BN buffers."""
+"""Exponential Moving Average (EMA) model weights with timm-style warmup and synchronized BN stats."""
 
 from __future__ import annotations
 
@@ -9,11 +9,11 @@ import torch.nn as nn
 
 
 class ModelEMA:
-    """Maintains an exponential moving average shadow copy of trainable parameters.
+    """Maintains an exponential moving average shadow copy of model weights and floating buffers.
 
-    Uses smooth rational warmup ``min(base_decay, (1 + u) / (10 + u))`` so early epochs
-    (Ep 1-15) track fast learning without stale lag, and copies non-parameter buffers
-    (e.g. BatchNorm running_mean/running_var) directly to prevent early BN stat lag.
+    Uses smooth rational warmup ``min(base_decay, (1 + u) / (10 + u))`` applied identically
+    to both trainable parameters AND floating-point buffers (BatchNorm running_mean/running_var)
+    so EMA Conv weights and EMA BatchNorm statistics always stay strictly in phase!
     """
 
     def __init__(self, model: nn.Module, decay: float = 0.9996, warmup_power: float = 10.0) -> None:
@@ -33,24 +33,21 @@ class ModelEMA:
         self.updates += 1
         d = self._current_decay()
         alpha = 1.0 - d
+        msd = model.state_dict()
 
         fp_groups: dict[tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
-        for ema_p, src_p in zip(self.ema.parameters(), model.parameters()):
-            src = src_p.detach()
-            if ema_p.dtype.is_floating_point:
-                key = (ema_p.device, ema_p.dtype)
+        for k, v in self.ema.state_dict().items():
+            src = msd[k].detach()
+            if v.dtype.is_floating_point:
+                key = (v.device, v.dtype)
                 pair = fp_groups.get(key)
                 if pair is None:
-                    fp_groups[key] = ([ema_p], [src])
+                    fp_groups[key] = ([v], [src])
                 else:
-                    pair[0].append(ema_p)
+                    pair[0].append(v)
                     pair[1].append(src)
             else:
-                ema_p.copy_(src)
+                v.copy_(src)
 
         for ema_tensors, src_tensors in fp_groups.values():
             torch._foreach_lerp_(ema_tensors, src_tensors, alpha)
-
-        # Keep BatchNorm running stats & buffers fresh (zero Ep 1-10 BN lag!)
-        for ema_b, src_b in zip(self.ema.buffers(), model.buffers()):
-            ema_b.copy_(src_b.detach())
