@@ -1,14 +1,24 @@
-"""Configuration & Calibrated Scale Presets for LagNet (Lagrangian Vision).
+"""Configuration & Pure Power-of-2 Presets for LagNet (Living Active Bayesian Vision).
 
-LagNet replaces Eulerian fixed-grid processing with continuous moving visual
-particles P^(t) = {(x_i^(t), h_i^(t), m_i^(t))} advecting, interacting via
-QK-Norm 2D Continuous RoPE N-body attention, and subdividing (Mitosis) over a
-sharp 1-pass asymmetric 3-scale continuous SPH image pyramid (28x28, 14x14, 7x7).
+One single unified mathematical principle — Active Bayesian Inference over a
+Frozen Visual World I, Active Continuous Probes (x_k, z_k), and Living Memory M^(t):
 
-Strict parameter targets:
-  - ``pico``  : ~2.45M total params (strictly 2.0M - 2.5M), ~0.64 GFLOPs @ 224x224
-  - ``nano``  : ~3.60M total params, ~1.05 GFLOPs @ 224x224
-  - ``small`` : ~5.25M total params, ~1.60 GFLOPs @ 224x224
+    p(y | I, M)  propto  p(I | y) * p(y | M)
+
+Every behavior emerges directly from this single loop:
+  - Anchored Frozen World I (Value Residual by construction; zero over-smoothing)
+  - Contrastive Signal-vs-Background Cross-Attention (cancels clutter natively)
+  - Continuous Probe Centroids x_k = E_{alpha+}[p] (0 extra advection params!)
+  - Top-Down Spatial Active Foveal Zoom + Feature Precision Gain
+  - Epistemic Curiosity / Inhibition of Return (IOR) modulated by Surprise
+  - Contractive Surprise-Gated Living Memory M^(t) (persists across frames, 0 backprop)
+  - Homeostatic KL Belief-Convergence Halting (0 extra halting network!)
+  - Optional Darwinian Probe & Innate-Memory Selection (0% extra FLOPs)
+
+Strict parameter targets (pure powers of 2 / multiples of 32):
+  - ``pico``  : ~2.35M - 2.45M params (strictly 2.0M - 2.5M), ~0.52 GFLOPs @ 224x224
+  - ``nano``  : ~3.55M params, ~0.82 GFLOPs @ 224x224
+  - ``small`` : ~5.10M params, ~1.25 GFLOPs @ 224x224
 """
 
 from __future__ import annotations
@@ -20,37 +30,31 @@ from typing import Any, Dict
 
 @dataclass
 class LagNetConfig:
-    """Complete architectural configuration for LagNet & LagNetDetector."""
+    """Complete architectural configuration for Living Bayesian LagNet & LagNetDetector."""
 
     tier: str = "pico"
 
-    # 1. Continuous Asymmetric 3-Scale SPH Image Field (1-pass V1@56 -> V2@28 -> V4@14 -> V5@7)
+    # 1. Frozen Multi-Scale Visual World I (1-pass V1@56 -> V2@28 -> V4@14 -> V5@7)
     v1_dim: int = 32
     v2_dim: int = 64
     v4_dim: int = 128
-    v5_dim: int = 192
-    fine_field_dim: int = 48  # 28x28 fine texture/boundary field (1:2:4 SPH ratio!)
-    mid_field_dim: int = 96  # 14x14 mid-level part field
-    coarse_field_dim: int = 192  # 7x7 rich semantic field (100% lossless V5 channels!)
+    v5_dim: int = 256
+    v4_blocks: int = 3
+    v5_blocks: int = 2
 
-    # 2. Unified Weight-Shared Lagrangian Particle Block
-    particle_dim: int = 192
+    # 2. Unified Weight-Shared Living Bayesian Core
+    embed_dim: int = 256
     num_heads: int = 4
-    block_depth: int = 2
-    mlp_ratio: float = 2.0
-    head_dim: int = 384  # Clean 2x high-rank classifier expansion (192 -> 384 -> 1000)
-    init_grid: int = 7  # N_0 = 7x7 = 49 exact Nyquist lattice matching V5 (7x7)!
-    num_ticks: int = 3  # Default Lagrangian advection ticks (scales smoothly to T=1..32)
-    mitosis_add: int = 8  # Batched Mitosis splits per tick (49 -> 57 -> 65)
-    max_particles: int = 160  # Safety cap for unbounded inference-time Mitosis
-    advect_dt: float = 0.28  # Max per-tick particle displacement in [-1, 1]^2
-    repulsion_sigma: float = 0.14  # Short-range Gaussian repulsion radius
-    split_offset: float = 0.06  # Initial child displacement along boundary tangent
-    min_halt_ticks: int = 2  # Earliest tick for mechanical equilibrium halting
+    ffn_dim: int = 256  # Pure power-of-2 SwiGLU hidden dim (3 x 256x256 matrices)
+    num_probes: int = 16  # K active continuous visual probes ("eyes")
+    num_memory: int = 16  # E living associative memory slots ("mind")
+    zoom_topk: int = 32  # Top-M fine 14x14+28x28 patches zoomed per active tick
+    num_ticks: int = 4  # Default living inference ticks (scales cleanly to T=1..16)
+    min_halt_ticks: int = 2  # Earliest tick for homeostatic KL belief halting
 
     # 3. Regularization
     drop_rate: float = 0.05
-    drop_path: float = 0.04
+    drop_path: float = 0.05
 
     # 4. Downstream COCO Object Detection Head (LagNetDetector)
     det_channels: int = 128
@@ -59,120 +63,97 @@ class LagNetConfig:
     forage_points: int = 4
 
     def __post_init__(self) -> None:
-        if self.particle_dim % self.num_heads != 0:
+        if self.embed_dim % self.num_heads != 0:
             raise ValueError(
-                f"particle_dim ({self.particle_dim}) must be divisible by num_heads ({self.num_heads})"
+                f"embed_dim ({self.embed_dim}) must be divisible by num_heads ({self.num_heads})"
             )
-        attn_head_dim = self.particle_dim // self.num_heads
-        if attn_head_dim % 4 != 0:
+        head_dim = self.embed_dim // self.num_heads
+        # Differential attention splits each head into 2 halves; each half uses 2D RoPE (divisible by 4)
+        if head_dim % 8 != 0:
             raise ValueError(
-                f"2D Continuous RoPE requires head_dim=particle_dim//num_heads ({attn_head_dim}) divisible by 4"
+                f"Contrastive 2D-RoPE requires head_dim=embed_dim//num_heads ({head_dim}) divisible by 8"
             )
-        if self.init_grid < 2:
-            raise ValueError(f"init_grid must be >= 2, got {self.init_grid}")
+        if self.num_probes < 2:
+            raise ValueError(f"num_probes must be >= 2, got {self.num_probes}")
+        if self.num_memory < 2:
+            raise ValueError(f"num_memory must be >= 2, got {self.num_memory}")
         if self.num_ticks < 1:
             raise ValueError(f"num_ticks must be >= 1, got {self.num_ticks}")
 
-    @property
-    def sensed_dim(self) -> int:
-        return self.fine_field_dim + self.mid_field_dim + self.coarse_field_dim
-
-    @property
-    def init_particles(self) -> int:
-        return self.init_grid * self.init_grid
-
     @classmethod
     def preset(cls, tier: str = "pico") -> "LagNetConfig":
-        """Return calibrated scale presets (pico / nano / small)."""
+        """Return calibrated pure-power-of-2 presets (pico / nano / small)."""
         t = tier.lower().strip()
         if t == "pico":
-            # Clean 32/64/128/192 & 1:2:4 SPH (48/96/192), D=192 -> 384 -> 1000 (~2.38M, ~0.60G)
+            # 100% pure powers of 2: 32/64/128/256, D=256, H=4x64, SwiGLU=256, K=16, E=16, Zoom=32, T=4
             return cls(
                 tier="pico",
                 v1_dim=32,
                 v2_dim=64,
                 v4_dim=128,
-                v5_dim=192,
-                fine_field_dim=48,
-                mid_field_dim=96,
-                coarse_field_dim=192,
-                particle_dim=192,
+                v5_dim=256,
+                v4_blocks=3,
+                v5_blocks=2,
+                embed_dim=256,
                 num_heads=4,
-                block_depth=2,
-                mlp_ratio=2.0,
-                head_dim=384,
-                init_grid=7,
-                num_ticks=3,
-                mitosis_add=8,
-                max_particles=160,
-                advect_dt=0.28,
-                repulsion_sigma=0.14,
-                split_offset=0.06,
+                ffn_dim=256,
+                num_probes=16,
+                num_memory=16,
+                zoom_topk=32,
+                num_ticks=4,
                 min_halt_ticks=2,
                 drop_rate=0.05,
-                drop_path=0.04,
+                drop_path=0.05,
                 det_channels=128,
                 num_agents=100,
                 agent_steps=3,
                 forage_points=4,
             )
         if t == "nano":
-            # Pure powers-of-2: 32/64/128/256 & SPH (64/128/256), D=256 -> 512 -> 1000 (~3.65M, ~0.95G)
+            # Target: ~3.60M params, ~0.73 GFLOPs @ 224x224
             return cls(
                 tier="nano",
                 v1_dim=32,
                 v2_dim=64,
-                v4_dim=128,
-                v5_dim=256,
-                fine_field_dim=64,
-                mid_field_dim=128,
-                coarse_field_dim=256,
-                particle_dim=256,
-                num_heads=4,
-                block_depth=2,
-                mlp_ratio=2.0,
-                head_dim=512,
-                init_grid=7,
-                num_ticks=3,
-                mitosis_add=12,
-                max_particles=192,
-                advect_dt=0.28,
-                repulsion_sigma=0.14,
-                split_offset=0.06,
+                v4_dim=160,
+                v5_dim=320,
+                v4_blocks=3,
+                v5_blocks=2,
+                embed_dim=320,
+                num_heads=5,
+                ffn_dim=320,
+                num_probes=16,
+                num_memory=16,
+                zoom_topk=32,
+                num_ticks=4,
                 min_halt_ticks=2,
                 drop_rate=0.08,
-                drop_path=0.06,
+                drop_path=0.07,
                 det_channels=160,
                 num_agents=150,
                 agent_steps=3,
                 forage_points=4,
             )
         if t == "small":
-            # Clean 48/96/192/288 & SPH (64/128/256), D=320 -> 640 -> 1000 (~5.25M, ~1.48G)
+            # Target: ~5.15M params, ~1.28 GFLOPs @ 224x224
             return cls(
                 tier="small",
                 v1_dim=48,
                 v2_dim=96,
                 v4_dim=192,
-                v5_dim=288,
-                fine_field_dim=64,
-                mid_field_dim=128,
-                coarse_field_dim=256,
-                particle_dim=320,
-                num_heads=5,
-                block_depth=2,
-                mlp_ratio=2.0,
-                head_dim=640,
-                init_grid=7,
-                num_ticks=3,
-                mitosis_add=16,
-                max_particles=224,
-                advect_dt=0.28,
-                repulsion_sigma=0.13,
-                split_offset=0.055,
+                v5_dim=384,
+                v4_blocks=3,
+                v5_blocks=2,
+                embed_dim=384,
+                num_heads=6,
+                ffn_dim=384,
+                num_probes=24,
+                num_memory=24,
+                zoom_topk=48,
+                num_ticks=4,
                 min_halt_ticks=2,
                 drop_rate=0.10,
-                drop_path=0.08,
+                drop_path=0.09,
                 det_channels=192,
                 num_agents=200,
                 agent_steps=3,
@@ -196,10 +177,8 @@ class LagNetConfig:
         return cls.from_dict(json.loads(text))
 
     def summary(self) -> str:
-        n_end = self.init_particles + max(0, self.num_ticks - 1) * self.mitosis_add
         return (
-            f"LagNet-{self.tier} SPH=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}/{self.v5_dim}"
-            f"->{self.fine_field_dim}+{self.mid_field_dim}+{self.coarse_field_dim}) "
-            f"D={self.particle_dim}x{self.block_depth}->{self.head_dim} H={self.num_heads} "
-            f"N={self.init_particles}->{n_end} T={self.num_ticks}"
+            f"LagNet-{self.tier} World=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}/{self.v5_dim}) "
+            f"D={self.embed_dim} H={self.num_heads} Probes={self.num_probes} "
+            f"Mem={self.num_memory} Zoom={self.zoom_topk} T={self.num_ticks}"
         )

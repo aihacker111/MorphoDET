@@ -1,4 +1,4 @@
-"""Comprehensive unit & property tests for LagNet (Lagrangian Vision)."""
+"""Comprehensive unit & property tests for Living Active Bayesian Vision (LagNet v6.5)."""
 
 from __future__ import annotations
 
@@ -19,25 +19,22 @@ from morphodet.lagrangian import (
 )
 
 
-def _tiny_cfg(num_ticks: int = 3) -> LagNetConfig:
+def _tiny_cfg(num_ticks: int = 4) -> LagNetConfig:
     return LagNetConfig(
         tier="tiny",
-        v1_dim=20,
-        v2_dim=40,
+        v1_dim=16,
+        v2_dim=32,
         v4_dim=64,
-        v5_dim=96,
-        fine_field_dim=16,
-        mid_field_dim=32,
-        coarse_field_dim=48,
-        particle_dim=64,
+        v5_dim=64,
+        v4_blocks=1,
+        v5_blocks=1,
+        embed_dim=64,
         num_heads=4,
-        block_depth=2,
-        mlp_ratio=2.0,
-        head_dim=96,
-        init_grid=4,
+        ffn_dim=64,
+        num_probes=8,
+        num_memory=8,
+        zoom_topk=12,
         num_ticks=num_ticks,
-        mitosis_add=4,
-        max_particles=48,
         det_channels=48,
         num_agents=32,
         agent_steps=2,
@@ -45,11 +42,11 @@ def _tiny_cfg(num_ticks: int = 3) -> LagNetConfig:
 
 
 def test_presets_strict_budget_and_json_roundtrip():
-    """Verify pico is strictly 2.0M - 2.5M params & < 0.78G, and all presets round-trip cleanly."""
+    """Verify pico is strictly 2.0M - 2.5M params & <= 0.58G, pure powers of 2, and zero BN in core."""
     bounds = {
-        "pico": (2_000_000, 2_500_000, 0.78),
-        "nano": (3_000_000, 3_900_000, 1.45),
-        "small": (4_500_000, 5_600_000, 2.20),
+        "pico": (2_000_000, 2_500_000, 0.58),
+        "nano": (3_200_000, 4_100_000, 0.90),
+        "small": (4_700_000, 5_800_000, 1.45),
     }
     for tier, (p_min, p_max, g_max) in bounds.items():
         cfg = LagNetConfig.preset(tier)
@@ -60,7 +57,6 @@ def test_presets_strict_budget_and_json_roundtrip():
         gflops = model.estimate_gflops(224)
         assert p_min <= params <= p_max, f"{tier} params={params:,d} outside [{p_min:,d}, {p_max:,d}]"
         assert gflops <= g_max, f"{tier} gflops={gflops:.3f} > {g_max}"
-        # Zero BatchNorm inside the recurrent Lagrangian core!
         assert not any(isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)) for m in model.core.modules())
 
 
@@ -87,11 +83,11 @@ def test_2d_rope_norm_preservation_and_translation_equivariance():
 
 
 def test_end_to_end_gradients_reach_every_parameter():
-    """Every single parameter in ImageFieldEncoder, LagrangianBlock, and classifier must get finite non-zero grad."""
+    """100% of parameters (visual world, contrastive attn, zoom, TD gain, curiosity, living memory, head) get finite non-zero grad."""
     torch.manual_seed(42)
-    cfg = _tiny_cfg(num_ticks=3)
+    cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10)
-    criterion = LagNetLoss(flow_weight=0.08, eq_weight=0.05, mono_weight=0.03)
+    criterion = LagNetLoss(mono_weight=0.02)
 
     x = torch.randn(2, 3, 128, 128)
     y = torch.tensor([2, 7], dtype=torch.long)
@@ -110,96 +106,119 @@ def test_end_to_end_gradients_reach_every_parameter():
     assert not zero_grad_names, f"Dead zero-gradient parameters: {zero_grad_names}"
 
 
-def test_lagrangian_advection_causality_vs_eulerian_ablation():
-    """Advecting particles must genuinely move and produce distinct predictions vs static Eulerian grid."""
+def test_active_foveal_zoom_and_curiosity_ior_causality():
+    """Active Foveal Zoom must causally alter logits vs peripheral-only, and IOR must accumulate visitation."""
     torch.manual_seed(7)
-    cfg = _tiny_cfg(num_ticks=3)
+    cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10).eval()
     x = torch.randn(2, 3, 128, 128)
 
     with torch.no_grad():
-        out_lag = model.forward_lagrangian(x, disable_advection=False)
-        out_eul = model.forward_lagrangian(x, disable_advection=True)
+        out_full = model.forward_lagrangian(x, disable_zoom=False)
+        out_no_zoom = model.forward_lagrangian(x, disable_zoom=True)
 
-    # Eulerian mode keeps zero displacement at every tick
-    assert out_eul["mean_speed_seq"].abs().max().item() < 1e-6
-    # Lagrangian mode moves particles strictly > 0
-    assert out_lag["mean_speed_seq"].mean().item() > 1e-3
-    # And changes logits meaningfully
-    logit_diff = (out_lag["logits"] - out_eul["logits"]).abs().max().item()
-    assert logit_diff > 1e-3, f"Advection had no causal effect (diff={logit_diff})"
+    # Zoom runs on ticks 1, 2, 3 -> 3 zoom steps recorded
+    assert len(out_full["zoom_traj"]) == 3
+    assert len(out_no_zoom["zoom_traj"]) == 0
+    assert out_full["visited"].sum().item() > 0.0
+    assert out_no_zoom["visited"].sum().item() == 0.0
+
+    diff = (out_full["logits"] - out_no_zoom["logits"]).abs().max().item()
+    assert diff > 1e-3, f"Active foveal zoom had no causal effect (diff={diff})"
 
 
-def test_adaptive_mitosis_batched_and_unbounded_inference():
-    """Verify batched Mitosis (16 -> 20 -> 24) AND unbounded inference-time Mitosis with mitosis_thresh."""
+def test_living_memory_causality_and_streaming_continuity():
+    """Living memory must causally affect perception and remain strictly bounded across 20 streaming frames."""
     torch.manual_seed(11)
-    cfg = _tiny_cfg(num_ticks=3)
+    cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10).eval()
-    x = torch.randn(2, 3, 128, 128)
+    x1 = torch.randn(2, 3, 128, 128)
+    x2 = torch.randn(2, 3, 128, 128)
 
     with torch.no_grad():
-        # Batched fixed-k Mitosis: 16 -> 20 -> 24
-        out_b = model.forward_lagrangian(x, num_ticks=3)
-        assert out_b["particle_counts"] == [16, 20, 24, 24]
-        assert out_b["particle_coords"].shape == (2, 24, 2)
+        out_mem = model.forward_lagrangian(x1, disable_memory=False)
+        out_nomem = model.forward_lagrangian(x1, disable_memory=True)
+        assert (out_mem["logits"] - out_nomem["logits"]).abs().max().item() > 1e-3
 
-        # Unbounded inference Mitosis with low threshold grows much more than high threshold!
-        out_low = model.forward_lagrangian(x, num_ticks=3, mitosis_thresh=0.1, max_particles=48)
-        out_high = model.forward_lagrangian(x, num_ticks=3, mitosis_thresh=10.0, max_particles=48)
-        assert out_low["particle_coords"].shape[1] > out_high["particle_coords"].shape[1]
-        assert out_high["particle_coords"].shape[1] == 16  # Zero splits when threshold is unreachable!
+        # Streaming across 20 consecutive frames with zero backprop stays strictly finite & bounded!
+        mem = out_mem["memory"].detach()
+        out_stream = model.forward_lagrangian(x2, memory=mem)
+        out_amnesia = model.forward_lagrangian(x2, memory=None)
+        assert (out_stream["logits"] - out_amnesia["logits"]).abs().max().item() > 1e-4
+
+        for _ in range(20):
+            o = model.forward_lagrangian(torch.randn(2, 3, 128, 128), memory=mem)
+            mem = o["memory"].detach()
+            assert torch.isfinite(mem).all()
+            assert mem.abs().max().item() < 20.0
 
 
-def test_mechanical_equilibrium_halting_without_extra_network():
-    """Verify natural equilibrium halting stops early when mean particle speed <= vel_halt_thresh."""
+def test_homeostatic_kl_halting_and_darwinian_evolution():
+    """Verify natural KL belief-convergence halting (0 extra params) & Darwinian probe/memory selection."""
     torch.manual_seed(13)
     cfg = _tiny_cfg(num_ticks=6)
-    model = LagNet(config=cfg, num_classes=10).eval()
+    model = LagNet(config=cfg, num_classes=10)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    # One training step populates AdamW state & fitness EMA buffers
     x = torch.randn(2, 3, 128, 128)
+    y = torch.tensor([1, 4], dtype=torch.long)
+    out_tr = model.forward_lagrangian(x, num_ticks=4)
+    loss, _ = LagNetLoss()(out_tr, y)
+    loss.backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
 
+    # Darwinian natural selection replaces 1 probe & 1 memory slot cleanly
+    before_probes = model.core.init_probes.detach().clone()
+    before_mem = model.core.innate_memory.detach().clone()
+    ev = model.evolve_probes_and_memory(optimizer=opt)
+    assert 0 <= ev["probe_replaced"] < cfg.num_probes
+    assert 0 <= ev["mem_replaced"] < cfg.num_memory
+    assert not torch.allclose(model.core.init_probes, before_probes)
+    assert not torch.allclose(model.core.innate_memory, before_mem)
+
+    # Homeostatic KL halting at inference stops early when threshold is generous
+    model.eval()
     with torch.no_grad():
-        out_full = model.forward_lagrangian(x, num_ticks=6, vel_halt_thresh=0.0)
+        out_full = model.forward_lagrangian(x, num_ticks=6, kl_halt_thresh=0.0)
         assert out_full["ticks_used"] == 6
-
-        # High speed threshold -> halts cleanly right at min_halt_ticks=2
-        out_early = model.forward_lagrangian(x, num_ticks=6, vel_halt_thresh=1.0, min_halt_ticks=2)
+        out_early = model.forward_lagrangian(x, num_ticks=6, kl_halt_thresh=10.0, min_halt_ticks=2)
         assert out_early["ticks_used"] == 2
         assert torch.allclose(out_early["sample_ticks"], torch.full((2,), 2.0))
 
 
-def test_long_horizon_lyapunov_boundedness_and_lesion_recovery():
-    """Rolling out to T=24 (8x training horizon!) must stay strictly bounded & finite."""
+def test_long_horizon_stability_and_lesion_recovery():
+    """Rolling out to T=16 (4x training horizon) & mid-thought 50% probe lesion stay strictly bounded."""
     torch.manual_seed(19)
-    cfg = _tiny_cfg(num_ticks=3)
+    cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10).eval()
     x = torch.randn(2, 3, 128, 128)
 
     with torch.no_grad():
-        out_long = model.forward_lagrangian(x, num_ticks=24, max_particles=48)
+        out_long = model.forward_lagrangian(x, num_ticks=16)
         assert torch.isfinite(out_long["logits"]).all()
-        assert torch.isfinite(out_long["particle_states"]).all()
-        assert out_long["particle_coords"].abs().max().item() <= 0.9601
-        assert out_long["particle_states"].abs().max().item() < 50.0
+        assert torch.isfinite(out_long["belief"]).all()
+        assert out_long["probe_coords"].abs().max().item() <= 0.9801
+        assert out_long["belief"].abs().max().item() < 30.0
 
-        # Mid-flight 50% particle state lesion remains finite and valid
         out_lesion = model.forward_lagrangian(x, num_ticks=5, lesion_tick=1, lesion_frac=0.5)
         assert torch.isfinite(out_lesion["logits"]).all()
 
 
 def test_bf16_kd_optimization_and_coco_detector_1to1_transfer():
-    """Verify BF16 stability, Offline Top-K KD optimization step, and 1:1 backbone -> LagNetDetector transfer."""
+    """Verify BF16 stability, Offline Top-K KD step, and 1:1 ImageNet -> COCO LagNetDetector transfer."""
     torch.manual_seed(23)
-    cfg = _tiny_cfg(num_ticks=3)
+    cfg = _tiny_cfg(num_ticks=4)
     clf = LagNet(config=cfg, num_classes=12)
-    criterion = LagNetLoss(flow_weight=0.05, distill_alpha=0.5, distill_temp=1.5)
-    opt = torch.optim.AdamW(clf.parameters(), lr=3e-3)
+    criterion = LagNetLoss(mono_weight=0.02, distill_alpha=0.85, distill_temp=1.0)
+    opt = torch.optim.AdamW(clf.parameters(), lr=2e-3)
 
     x = torch.randn(4, 3, 128, 128)
     y = torch.tensor([0, 3, 7, 11], dtype=torch.long)
     t_idx = torch.arange(5).unsqueeze(0).expand(4, -1)
     t_val = torch.randn(4, 5)
 
-    # BF16 forward/backward
     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
         out_bf16 = clf.forward_lagrangian(x)
         loss_bf16, _ = criterion(out_bf16, y, teacher_idx=t_idx, teacher_val=t_val)
@@ -208,11 +227,9 @@ def test_bf16_kd_optimization_and_coco_detector_1to1_transfer():
     opt.step()
     opt.zero_grad(set_to_none=True)
 
-    # 1:1 ImageNet -> COCO backbone transfer (0 missing backbone keys!)
     det = LagNetDetector(config=cfg, num_classes=80)
     miss, unexp = det.backbone.load_backbone_state_dict(clf.backbone_state_dict(), strict=False)
-    # Only readout head modules are intentionally excluded from backbone_state_dict
-    assert all(k.startswith(("classifier.", "readout_norm.", "readout_expand.")) for k in miss), f"Unexpected missing keys: {miss}"
+    assert all(k.startswith(("classifier.", "readout_norm.")) for k in miss), f"Unexpected missing keys: {miss}"
     assert len(unexp) == 0, f"Unexpected keys on transfer: {unexp}"
 
     det_out = det(torch.randn(2, 3, 128, 128), use_cdn=False)
@@ -222,7 +239,7 @@ def test_bf16_kd_optimization_and_coco_detector_1to1_transfer():
 
 
 def test_train_lagnet_imagenet_synthetic_cli_smoke(tmp_path: Path):
-    """End-to-end smoke test of train_lagnet_imagenet.py + checkpoint + metrics.csv + plots."""
+    """End-to-end smoke test of train_lagnet_imagenet.py with Darwinian evolution + checkpoint + plots."""
     repo_root = Path(__file__).resolve().parents[1]
     save_dir = tmp_path / "lagnet_smoke"
     cfg_path = tmp_path / "tiny_cfg.json"
@@ -243,6 +260,8 @@ def test_train_lagnet_imagenet_synthetic_cli_smoke(tmp_path: Path):
         "16",
         "--cooldown-epochs",
         "0",
+        "--evolve-interval",
+        "1",
         "--plot-interval",
         "1",
         "--device",

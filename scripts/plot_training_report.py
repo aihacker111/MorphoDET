@@ -28,14 +28,14 @@ def _load_metrics_csv(path: Path) -> List[Dict[str, Any]]:
                         "ticks": int(float(row.get("ticks", 0))),
                         "lr": float(row.get("lr", 0.0)),
                         "train_loss": float(row.get("train_loss", 0.0)),
-                        "flow_loss": float(row.get("flow_loss", row.get("pc_loss", 0.0))),
+                        "flow_loss": float(row.get("mono_loss", row.get("flow_loss", row.get("pc_loss", 0.0)))),
                         "val_loss": float(row.get("val_loss", 0.0)),
                         "val_top1": float(row.get("val_top1", 0.0)),
                         "val_top1_t1": float(row.get("val_top1_t1", 0.0)),
                         "think_gain": float(row.get("think_gain", 0.0)),
                         "val_top5": float(row.get("val_top5", 0.0)),
                         "best_top1": float(row.get("best_top1", 0.0)),
-                        "mean_speed": float(row.get("mean_speed", row.get("order_param", 0.0))),
+                        "mean_speed": float(row.get("surprise", row.get("mean_speed", row.get("order_param", 0.0)))),
                         "params": int(float(row.get("params", 0))),
                         "gflops": float(row.get("gflops", 0.0)),
                         "epoch_time_s": float(row.get("epoch_time_s", 0.0)),
@@ -133,10 +133,10 @@ def generate_paper_plots(
     ax1.grid(True)
     ax1.legend(loc="lower right", fontsize=8.5)
 
-    ax2.plot(epochs, [m["mean_speed"] for m in metrics], color="#9333EA", lw=2.0, label="Final-Tick Mean Speed v_eq")
-    ax2.set_title("Mechanical Equilibrium Settling")
+    ax2.plot(epochs, [m["mean_speed"] for m in metrics], color="#9333EA", lw=2.0, label="Final-Tick Epistemic Surprise")
+    ax2.set_title("Bayesian Belief Convergence")
     ax2.set_xlabel("Epoch")
-    ax2.set_ylabel("Mean Particle Speed ||dx||")
+    ax2.set_ylabel("Final-Tick Surprise ||dy||")
     ax2.grid(True)
     ax2.legend(loc="upper right", fontsize=8.5)
 

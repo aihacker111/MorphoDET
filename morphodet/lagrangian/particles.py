@@ -1,24 +1,25 @@
-"""Unified Weight-Shared Lagrangian Particle Block (LagNet Core).
+"""Unified Weight-Shared Living Bayesian Core (LagNet v6.5 — Living Active Bayesian Vision).
 
-Every LagNet behavior emerges from ONE single weight-shared ``LagrangianBlock``
-iterated over ticks t = 1..T on continuous moving particles P^(t) = {(x_i, h_i, m_i)}:
+All perception, active vision, curiosity, bidirectional feedback, and living memory
+emerge from ONE unified Bayesian inference block iterated T times on state:
 
-  Eq. 1 — 3-Scale Continuous SPH Sensing:
-      s_i^(t) = [I_28(x_i^(t)) || I_14(x_i^(t)) || I_7(x_i^(t))]
-      h_tilde_i = h_i + g_i * LN(W_s s_i^(t))
+    S^(t) = ( belief y^(t),  probes {(x_k^(t), z_k^(t))}_{k=1}^K,  living_memory M^(t) )
 
-  Eq. 2 — QK-Norm 2D Continuous RoPE Geometric N-Body Interaction (Flash SDPA):
-      Mass-weighted attention with per-head QK-RMSNorm (stable at high LR 3e-3),
-      exact continuous translation-equivariant 2D Rotary Position Embeddings,
-      continuous Sinusoidal Time FiLM, and unsaturated LayerNorm sphere projection
-      (guaranteed finite boundedness at T = 1..32+ with zero tanh gradient loss!).
-
-  Eq. 3 — Physical-Semantic Lagrangian Advection, Flow Consistency & Adaptive Mitosis:
-      v_i = vel_head(h_i, s_i) + alpha_img * grad_x U(x_i) + alpha_rep * F_repel(x_i)
-      x_i^(t+1) = clamp(x_i^(t) + dt * tanh(v_i), -0.96, 0.96)
-      e_i = 1 - cos(flow_pred(h_i, dx_i), sg(I(x_i^(t+1))))
-      m_i^(t+1) = mass_update(h_i, e_i, ||dx_i||)
-      Adaptive Mitosis splits highest-(m_i * surprise_i) particles along boundary tangents!
+Each tick executes 3 tightly coupled steps:
+  1. Perceive & Recall Together (Contrastive 2D-RoPE Bayesian Cross-Attention):
+     - Queries = [y^(t-1), z_1..z_K] attend simultaneously over [World_coarse (49) ||
+       Top-Down Zoomed_fine (32) || Living_Memory M^(t-1) (16)]!
+     - Contrastive likelihood ratio (A+ - lambda * A-) cancels background clutter.
+     - Anchored Value Residual (V_eff = (1-lambda_v)*V + lambda_v*V_raw) keeps raw world
+       truth uncorrupted across arbitrary test-time ticks T=1..16!
+     - Continuous probe coordinates emerge with 0 extra params: x_k = E_{A+}[p].
+     - Top-Down Feature Precision Gain modulates zoomed fine tokens from y^(t-1).
+  2. Think & Reconcile (2D-RoPE Self-Attention + SwiGLU over ONLY K+1=17 tokens!):
+     - Reconciles relative 2D geometry (x_j - x_i) among probes & updates belief y^(t).
+  3. Consolidate Memory & Trigger Epistemic Curiosity:
+     - Surprise delta_t = ||y^(t) - y^(t-1)|| / sqrt(D) gates BOTH:
+         (a) Contractive online memory write M^(t-1) -> M^(t) (persists across frames!)
+         (b) Inhibition of Return (IOR) curiosity pushing eyes to unexplored regions!
 """
 
 from __future__ import annotations
@@ -50,15 +51,20 @@ def apply_2d_rope(
 ) -> torch.Tensor:
     """Apply exact 2D Continuous Rotary Position Embedding to Q or K tensors.
 
+    Args:
+        x: ``[B, H, N, D_h]`` query or key tensor.
+        coords: ``[B, N, 2]`` continuous 2D coordinates in ``[-1, 1]^2``.
+        inv_freq: ``[D_h // 4]`` frequency spectrum.
+
     Satisfies exact continuous translation equivariance:
-        ``<RoPE(q_i, x_i), RoPE(k_j, x_j)> = <q_i, R(x_j - x_i) k_j>``.
+        ``<RoPE(q_i, p_i), RoPE(k_j, p_j)> = <q_i, R(p_j - p_i) k_j>``.
     """
     orig_dtype = x.dtype
     freqs = inv_freq.to(device=x.device, dtype=torch.float32)
     c = coords.float()
     ang_x = c[..., 0:1] * freqs
     ang_y = c[..., 1:2] * freqs
-    angles = torch.cat([ang_x, ang_y], dim=-1)
+    angles = torch.cat([ang_x, ang_y], dim=-1)  # [B, N, D_h // 2]
 
     cos = torch.cos(angles).unsqueeze(1).to(dtype=orig_dtype)
     sin = torch.sin(angles).unsqueeze(1).to(dtype=orig_dtype)
@@ -71,7 +77,7 @@ def apply_2d_rope(
 
 
 class _RMSNorm1d(nn.Module):
-    """Fast FP32-safe RMSNorm over last dimension (used for QK-Norm stability at high LR)."""
+    """Fast FP32-safe RMSNorm over last dimension."""
 
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
@@ -85,8 +91,40 @@ class _RMSNorm1d(nn.Module):
         return (xf * rms * self.weight.float()).to(dtype=orig_dtype)
 
 
+class _SwiGLU(nn.Module):
+    """Multiplicative Star/SwiGLU FFN for high polynomial expressivity at low param count."""
+
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate_up = nn.Linear(dim, hidden_dim * 2, bias=True)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, up = self.w_gate_up(x).chunk(2, dim=-1)
+        return self.w_down(F.silu(gate) * up)
+
+
+class _DropPath(nn.Module):
+    """Stochastic depth per sample for residual branches."""
+
+    def __init__(self, drop_prob: float = 0.0) -> None:
+        super().__init__()
+        self.drop_prob = float(drop_prob)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.drop_prob <= 0.0 or not self.training:
+            return x
+        keep = 1.0 - self.drop_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        mask = x.new_empty(shape).bernoulli_(keep).div_(keep)
+        return x * mask
+
+
 class SinusoidalTimeFiLM(nn.Module):
-    """Continuous Fourier tick modulation (scales smoothly to arbitrary T = 1..32!)."""
+    """Bounded Asymptotic Time FiLM: tau(t) = 1 - exp(-0.6*t) in [0, 1).
+
+    Never goes out-of-distribution at arbitrary test-time compute T = 1..32!
+    """
 
     def __init__(self, dim: int, num_freqs: int = 16) -> None:
         super().__init__()
@@ -108,7 +146,6 @@ class SinusoidalTimeFiLM(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # Smooth asymptotic time tau(t) = 1 - exp(-0.6 * t) in [0, 1): NEVER goes OOD at T=4..32!
         tau = 1.0 - math.exp(-0.6 * float(tick_idx))
         t = torch.tensor(tau, device=device, dtype=torch.float32)
         ang = t * self.freqs.to(device=device)
@@ -119,30 +156,110 @@ class SinusoidalTimeFiLM(nn.Module):
         return scale, shift
 
 
-class _DropPath(nn.Module):
-    """Stochastic depth per sample for residual branches."""
+class _ContrastiveBayesianCrossAttn(nn.Module):
+    """Unified World+Memory Contrastive Cross-Attention with Anchored Value Residual & 2D-RoPE.
 
-    def __init__(self, drop_prob: float = 0.0) -> None:
+    Computes Foreground-minus-Background likelihood-ratio attention:
+        Out = RMSNorm( (softmax(Q1 K1^T / sqrt(d/2)) - lambda * softmax(Q2 K2^T / sqrt(d/2))) V_eff )
+    where V_eff = (1 - lambda_v) * V_proj + lambda_v * V_raw anchors every tick to raw
+    sensory evidence I and raw memory M without over-smoothing!
+    """
+
+    def __init__(self, dim: int, num_heads: int) -> None:
         super().__init__()
-        self.drop_prob = float(drop_prob)
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.half_dim = self.head_dim // 2
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.drop_prob <= 0.0 or not self.training:
-            return x
-        keep = 1.0 - self.drop_prob
-        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
-        mask = x.new_empty(shape).bernoulli_(keep).div_(keep)
-        return x * mask
+        self.q_norm_in = nn.LayerNorm(dim)
+        self.kv_norm_in = nn.LayerNorm(dim)
+
+        self.q_proj = nn.Linear(dim, dim, bias=True)
+        self.k_proj = nn.Linear(dim, dim, bias=True)
+        self.v_proj = nn.Linear(dim, dim, bias=True)
+        self.o_proj = nn.Linear(dim, dim, bias=True)
+
+        # QK-RMSNorm per contrastive half-head for high-LR stability
+        self.q1_norm = _RMSNorm1d(self.half_dim)
+        self.q2_norm = _RMSNorm1d(self.half_dim)
+        self.k1_norm = _RMSNorm1d(self.half_dim)
+        self.k2_norm = _RMSNorm1d(self.half_dim)
+
+        # Per-head learnable differential cancellation factor lambda in (0, 0.9)
+        self.raw_lambda_diff = nn.Parameter(torch.full((1, num_heads, 1, 1), -0.6))
+        # Per-head learnable anchored Value Residual weight lambda_v in (0, 1)
+        self.raw_lambda_val = nn.Parameter(torch.full((1, num_heads, 1, 1), -0.85))
+        # Per-head output RMSNorm (standard Differential Attention stabilization)
+        self.head_out_norm = _RMSNorm1d(self.head_dim)
+
+        self.register_buffer("half_rope_freqs", build_2d_rope_freqs(self.half_dim), persistent=False)
+
+    def forward(
+        self,
+        queries: torch.Tensor,
+        query_coords: torch.Tensor,
+        kv_raw: torch.Tensor,
+        kv_coords: torch.Tensor,
+        num_visual_kv: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Cross-attend queries [B, Q, D] over unified [World || Memory] kv_raw [B, S, D].
+
+        Returns:
+            ``(out [B, Q, D], pos_attn [B, H, Q, S])`` where ``pos_attn`` is the
+            positive foreground evidence distribution A+ (used for exact probe centroids,
+            top-down zoom density, and Darwinian fitness!).
+        """
+        b, q_len, d = queries.shape
+        s_len = kv_raw.shape[1]
+
+        q_in = self.q_norm_in(queries)
+        kv_in = self.kv_norm_in(kv_raw)
+
+        q = self.q_proj(q_in).view(b, q_len, self.num_heads, 2, self.half_dim).permute(3, 0, 2, 1, 4)
+        k = self.k_proj(kv_in).view(b, s_len, self.num_heads, 2, self.half_dim).permute(3, 0, 2, 1, 4)
+        q1, q2 = self.q1_norm(q[0]), self.q2_norm(q[1])
+        k1, k2 = self.k1_norm(k[0]), self.k2_norm(k[1])
+
+        # Exact 2D Continuous RoPE on queries and visual keys (memory slots have coords=(0,0) -> identity!)
+        q1 = apply_2d_rope(q1, query_coords, self.half_rope_freqs)
+        q2 = apply_2d_rope(q2, query_coords, self.half_rope_freqs)
+        k1 = apply_2d_rope(k1, kv_coords, self.half_rope_freqs)
+        k2 = apply_2d_rope(k2, kv_coords, self.half_rope_freqs)
+
+        # Anchored Value Residual: mix learned V_proj with raw uncorrupted V_raw!
+        v_p = self.v_proj(kv_in).view(b, s_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v_r = kv_raw.view(b, s_len, self.num_heads, self.head_dim).transpose(1, 2)
+        lam_v = torch.sigmoid(self.raw_lambda_val).to(dtype=v_p.dtype)
+        v_eff = (1.0 - lam_v) * v_p + lam_v * v_r
+
+        # Explicit attention scores (Q=17, S=65..97 -> tiny [B, 4, 17, 97] tensor!)
+        scale = 1.0 / math.sqrt(float(self.half_dim))
+        logits_pos = torch.matmul(q1.float(), k1.float().transpose(-2, -1)) * scale
+        logits_neg = torch.matmul(q2.float(), k2.float().transpose(-2, -1)) * scale
+
+        a_pos = F.softmax(logits_pos, dim=-1)  # [B, H, Q, S]
+        a_neg = F.softmax(logits_neg, dim=-1)  # [B, H, Q, S]
+
+        # Contrastive background cancellation: subtract null-hypothesis map A-
+        lam_diff = 0.85 * torch.sigmoid(self.raw_lambda_diff).float()
+        a_net = (a_pos - lam_diff * a_neg).to(dtype=v_eff.dtype)
+
+        ctx = torch.matmul(a_net, v_eff)  # [B, H, Q, D_h]
+        ctx = self.head_out_norm(ctx) * (1.0 - lam_diff.to(dtype=ctx.dtype))
+        ctx = ctx.transpose(1, 2).contiguous().view(b, q_len, d)
+        out = self.o_proj(ctx)
+        return out, a_pos
 
 
-class _GeometricNBodyLayer(nn.Module):
-    """Single QK-Norm Mass-Weighted 2D-RoPE Flash SDPA + GELU FFN layer over continuous particles."""
+class _BeliefSelfAttnLayer(nn.Module):
+    """2D-RoPE QK-Norm Self-Attention + SwiGLU FFN over ONLY K+1 tokens [Belief, Probes]."""
 
     def __init__(
         self,
         dim: int,
         num_heads: int,
-        mlp_ratio: float = 2.0,
+        ffn_dim: int,
         drop_path: float = 0.0,
     ) -> None:
         super().__init__()
@@ -157,349 +274,272 @@ class _GeometricNBodyLayer(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=True)
         self.drop_path1 = _DropPath(drop_path)
 
-        hidden = int(round(dim * mlp_ratio))
         self.norm2 = nn.LayerNorm(dim)
-        self.fc1 = nn.Linear(dim, hidden, bias=True)
-        self.fc2 = nn.Linear(hidden, dim, bias=True)
+        self.ffn = _SwiGLU(dim, ffn_dim)
         self.drop_path2 = _DropPath(drop_path)
 
-        # LayerScale initialized at 1.0 for rapid early convergence
         self.gamma1 = nn.Parameter(torch.ones(dim))
         self.gamma2 = nn.Parameter(torch.ones(dim))
+        self.register_buffer("rope_freqs", build_2d_rope_freqs(self.head_dim), persistent=False)
 
-    def forward(
-        self,
-        h: torch.Tensor,
-        coords: torch.Tensor,
-        masses: torch.Tensor,
-        rope_freqs: torch.Tensor,
-    ) -> torch.Tensor:
-        b, n, d = h.shape
-        x = self.norm1(h)
-        qkv = self.qkv(x).view(b, n, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv.unbind(0)  # each [B, H, N, D_h]
+    def forward(self, x: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
+        b, n, d = x.shape
+        qkv = self.qkv(self.norm1(x)).view(b, n, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
 
-        q = apply_2d_rope(self.q_norm(q), coords, rope_freqs)
-        k = apply_2d_rope(self.k_norm(k), coords, rope_freqs)
+        q = apply_2d_rope(self.q_norm(q), coords, self.rope_freqs)
+        k = apply_2d_rope(self.k_norm(k), coords, self.rope_freqs)
 
-        # Mass attention bias: low-mass background particles smoothly fade from interaction!
-        log_m = torch.log(masses.float().clamp(min=0.05, max=1.0)).to(dtype=q.dtype)
-        attn_bias = log_m.view(b, 1, 1, n).expand(b, 1, n, n)
-
-        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)
+        attn_out = F.scaled_dot_product_attention(q, k, v)
         attn_out = attn_out.transpose(1, 2).contiguous().view(b, n, d)
-        h = h + self.drop_path1(self.gamma1.to(dtype=h.dtype) * self.proj(attn_out))
-
-        ffn_out = self.fc2(F.gelu(self.fc1(self.norm2(h))))
-        h = h + self.drop_path2(self.gamma2.to(dtype=h.dtype) * ffn_out)
-        return h
+        x = x + self.drop_path1(self.gamma1.to(dtype=x.dtype) * self.proj(attn_out))
+        x = x + self.drop_path2(self.gamma2.to(dtype=x.dtype) * self.ffn(self.norm2(x)))
+        return x
 
 
 class LagrangianBlock(nn.Module):
-    """THE single unified weight-shared Lagrangian Vision Block.
+    """THE single unified weight-shared Living Active Bayesian Vision Block.
 
-    Encapsulates all three equations of LagNet:
-      1. 3-Scale Continuous SPH Sensing & Gated Fusion
-      2. QK-Norm 2D Continuous RoPE Geometric N-Body Interaction (with Time FiLM)
-      3. Physical-Semantic Advection + Short-Range Repulsion + Flow Consistency + Mass + Mitosis
+    Unifies:
+      - Learned Innate Instincts: K initial probes + E innate memory prototypes M_innate
+      - Top-Down Spatial Active Foveal Zoom (guided by evidence density - curiosity * visited)
+      - Top-Down Feature Precision Gain (belief y^(t-1) modulates zoomed fine tokens)
+      - Contrastive 2D-RoPE Bayesian Cross-Attention over [World || Zoom || Living Memory]
+      - Exact Continuous Probe Centroids x_k = E_{A+}[p] (zero extra advection params!)
+      - 2D-RoPE Belief-Probe Reconciliation Self-Attention + SwiGLU (only K+1=17 tokens!)
+      - Surprise-Gated Contractive Living Memory Consolidation M^(t-1) -> M^(t)
     """
 
     def __init__(self, config: LagNetConfig) -> None:
         super().__init__()
         self.config = config
-        d = config.particle_dim
-        s_in = config.sensed_dim  # Asymmetric 3-scale SPH: fine (28x28) + mid (14x14) + coarse (7x7)
-        head_dim = d // config.num_heads
+        d = config.embed_dim
+        k = config.num_probes
+        e = config.num_memory
 
-        # Exact uniform initial G_0 x G_0 lattice in [-1, 1]^2 (7x7 exact Nyquist match to V5!)
-        g = config.init_grid
-        lin = torch.linspace(-1.0 + 1.0 / g, 1.0 - 1.0 / g, g, dtype=torch.float32)
+        # Innate genetic priors: 1 global belief seed + K visual probes + E living memory prototypes
+        self.init_belief = nn.Parameter(torch.randn(1, 1, d) * 0.02)
+        self.init_probes = nn.Parameter(torch.randn(1, k, d) * 0.04)
+        self.innate_memory = nn.Parameter(torch.randn(1, e, d) * 0.04)
+
+        # Initial uniform spatial anchor grid for K probes (e.g. 4x4 for K=16)
+        g_p = max(2, int(round(math.sqrt(k))))
+        lin = torch.linspace(-0.75, 0.75, g_p, dtype=torch.float32)
         gy, gx = torch.meshgrid(lin, lin, indexing="ij")
-        self.register_buffer(
-            "init_lattice",
-            torch.stack([gx, gy], dim=-1).view(1, g * g, 2),
-            persistent=False,
-        )
-        self.register_buffer("rope_freqs", build_2d_rope_freqs(head_dim), persistent=False)
+        base_pts = torch.stack([gx, gy], dim=-1).view(-1, 2)
+        if base_pts.shape[0] < k:
+            extra = torch.zeros((k - base_pts.shape[0], 2), dtype=torch.float32)
+            base_pts = torch.cat([base_pts, extra], dim=0)
+        self.register_buffer("init_probe_coords", base_pts[:k].unsqueeze(0), persistent=False)
 
-        # Eq. 1: 3-Scale SPH Sensing Projection & Gated Residual Fusion
-        self.sense_proj = nn.Linear(s_in, d, bias=True)
-        self.sense_norm = nn.LayerNorm(d)
-        self.sense_gate = nn.Linear(d * 2, d, bias=True)
-        nn.init.xavier_uniform_(self.sense_proj.weight, gain=1.0)
-        nn.init.zeros_(self.sense_proj.bias)
-        nn.init.zeros_(self.sense_gate.bias)
-
-        # Eq. 2: Continuous Sinusoidal Time FiLM + Depth-stacked QK-Norm 2D-RoPE N-Body Layers
+        # Continuous bounded time modulation (smoothly extrapolates to T=1..32!)
         self.time_film = SinusoidalTimeFiLM(d)
-        self.layers = nn.ModuleList(
-            [
-                _GeometricNBodyLayer(
-                    dim=d,
-                    num_heads=config.num_heads,
-                    mlp_ratio=config.mlp_ratio,
-                    drop_path=config.drop_path * float(i + 1) / float(max(1, config.block_depth)),
-                )
-                for i in range(config.block_depth)
-            ]
+
+        # Top-Down Feature Precision Gain: belief y^(t-1) amplifies diagnostic fine channels!
+        self.td_precision_gain = nn.Sequential(
+            nn.LayerNorm(d),
+            nn.Linear(d, d, bias=True),
+        )
+        nn.init.normal_(self.td_precision_gain[-1].weight, std=0.02)
+        nn.init.zeros_(self.td_precision_gain[-1].bias)
+
+        # Step 1: Unified World+Memory Contrastive Bayesian Cross-Attention + SwiGLU
+        self.cross_attn = _ContrastiveBayesianCrossAttn(d, config.num_heads)
+        self.cross_drop = _DropPath(config.drop_path * 0.5)
+        self.cross_norm = nn.LayerNorm(d)
+        self.cross_ffn = _SwiGLU(d, config.ffn_dim)
+        self.cross_ffn_drop = _DropPath(config.drop_path * 0.5)
+
+        # Step 2: Belief <-> Probes Joint 2D-RoPE Reconciliation Self-Attention + SwiGLU
+        self.self_layer = _BeliefSelfAttnLayer(
+            dim=d,
+            num_heads=config.num_heads,
+            ffn_dim=config.ffn_dim,
+            drop_path=config.drop_path,
         )
         self.post_norm = nn.LayerNorm(d)
-        # Learnable contractive fixed-point tick mixing (sigmoid(0.7) ~ 0.67): smooth T=3->5+ scaling!
-        self.raw_tick_mix = nn.Parameter(torch.tensor(0.70))
 
-        # Eq. 3a: Physical-Semantic Velocity Field (Semantic + Image Boundary Force + Repulsion)
-        vel_mid = max(64, d // 4)
-        self.vel_head = nn.Sequential(
-            nn.LayerNorm(d),
-            nn.Linear(d, vel_mid),
-            nn.SiLU(inplace=True),
-            nn.Linear(vel_mid, 2),
-        )
-        nn.init.xavier_uniform_(self.vel_head[-1].weight, gain=0.25)
-        nn.init.zeros_(self.vel_head[-1].bias)
+        # Step 3: Surprise-Gated Contractive Living Memory Writer + Epistemic Curiosity Scalar
+        self.mem_write_proj = nn.Linear(d, d, bias=True)
+        self.mem_norm = nn.LayerNorm(d)
+        self.raw_mem_eta = nn.Parameter(torch.tensor(-0.4))  # sigmoid(-0.4) ~ 0.40 plasticity
+        self.raw_curiosity = nn.Parameter(torch.tensor(math.log(math.expm1(0.35))))
 
-        # Learnable positive physical force couplings (softplus-bounded)
-        self.raw_alpha_img = nn.Parameter(torch.tensor(math.log(math.expm1(0.25))))
-        self.raw_alpha_rep = nn.Parameter(torch.tensor(math.log(math.expm1(0.40))))
-        self.raw_advect_dt = nn.Parameter(torch.tensor(math.log(math.expm1(config.advect_dt))))
-
-        # Eq. 3b: Lagrangian Flow Consistency Predictor: (h_i, dx_i) -> predicted next sensed I(x + dx)
-        flow_mid = max(128, d // 2)
-        self.flow_pred = nn.Sequential(
-            nn.Linear(d + 2, flow_mid),
-            nn.SiLU(inplace=True),
-            nn.Linear(flow_mid, s_in),
-        )
-
-        # Eq. 3c: Particle Mass Update Gate: (h_i, flow_err_i, speed_i) -> m_i in [0.1, 1.0]
-        self.mass_head = nn.Sequential(
-            nn.Linear(d + 2, 48),
-            nn.SiLU(inplace=True),
-            nn.Linear(48, 1),
-        )
-        nn.init.constant_(self.mass_head[-1].bias, 1.2)
-
-        # Eq. 3d: Adaptive Mitosis sibling state differentiation vector
-        self.child_embed = nn.Parameter(torch.randn(1, 1, d) * 0.04)
-
-    def init_particles(
+    def init_state(
         self,
-        fine_field: torch.Tensor,
-        mid_field: torch.Tensor,
-        coarse_field: torch.Tensor,
-        grad_potential: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Initialize N_0 = G_0^2 particles on exact uniform lattice and perform initial 3-scale sensing."""
-        b = fine_field.shape[0]
-        coords = self.init_lattice.to(device=fine_field.device, dtype=torch.float32).expand(b, -1, -1).clone()
-        sensed, grad_u = ImageFieldEncoder.sample_fields(
-            fine_field, mid_field, coarse_field, grad_potential, coords
-        )
-        states = self.sense_norm(self.sense_proj(sensed))
-        masses = torch.ones((b, coords.shape[1]), device=fine_field.device, dtype=torch.float32)
-        return coords, states, masses, sensed, grad_u
+        coarse_tokens: torch.Tensor,
+        memory: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Initialize organism state (belief, probes, probe_coords, living_memory)."""
+        b = coarse_tokens.shape[0]
+        device = coarse_tokens.device
+        dtype = coarse_tokens.dtype
 
-    def _compute_repulsion(self, coords: torch.Tensor, masses: torch.Tensor) -> torch.Tensor:
-        """Smooth, bounded short-range Gaussian pairwise repulsion preventing particle collapse."""
-        c = coords.float()
-        n = c.shape[1]
-        sigma = max(self.config.repulsion_sigma, 1e-3)
-        diff = c.unsqueeze(2) - c.unsqueeze(1)
-        dist2 = diff.pow(2).sum(dim=-1)
-        kernel = torch.exp(-dist2 / (2.0 * sigma * sigma))
-        eye = torch.eye(n, device=c.device, dtype=torch.bool).unsqueeze(0)
-        kernel = kernel.masked_fill(eye, 0.0)
-        weights = kernel * masses.float().unsqueeze(1)
-        force = (weights.unsqueeze(-1) * diff).sum(dim=2) / (sigma * (weights.sum(dim=-1, keepdim=True) + 1.0))
-        return force
+        # Seed initial belief with global peripheral gist + innate belief seed
+        gist = coarse_tokens.float().mean(dim=1, keepdim=True).to(dtype=dtype)
+        belief = self.init_belief.to(dtype=dtype).expand(b, -1, -1) + gist
+        probes = self.init_probes.to(dtype=dtype).expand(b, -1, -1).clone()
+        probe_coords = self.init_probe_coords.to(device=device, dtype=torch.float32).expand(b, -1, -1).clone()
 
-    def _adaptive_mitosis(
-        self,
-        coords: torch.Tensor,
-        states: torch.Tensor,
-        masses: torch.Tensor,
-        flow_err: torch.Tensor,
-        grad_u: torch.Tensor,
-        dx: torch.Tensor,
-        k_split: int,
-        mitosis_thresh: float = 0.0,
-        max_particles: int = 160,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Adaptive Particle Mitosis: spawn child particles on high-mass, high-surprise structures."""
-        _, n, d = states.shape
-        budget = max(0, int(max_particles) - n)
-        if budget <= 0:
-            return coords, states, masses
-
-        priority = masses.float() * (0.5 + flow_err.float())
-
-        if (not self.training) and mitosis_thresh > 0.0:
-            exceed_counts = (priority > mitosis_thresh).sum(dim=1)
-            k = min(int(exceed_counts.max().item()), budget, n)
-            if k <= 0:
-                return coords, states, masses
+        if memory is not None:
+            mem = memory.to(device=device, dtype=dtype)
+            if mem.shape[0] == 1 and b > 1:
+                mem = mem.expand(b, -1, -1).clone()
         else:
-            k = min(int(k_split), budget, n)
-            if k <= 0:
-                return coords, states, masses
-
-        top_scores, top_idx = torch.topk(priority, k=k, dim=1, largest=True, sorted=False)
-        idx_2 = top_idx.unsqueeze(-1).expand(-1, -1, 2)
-        idx_d = top_idx.unsqueeze(-1).expand(-1, -1, d)
-
-        p_coords = torch.gather(coords, dim=1, index=idx_2)
-        p_states = torch.gather(states, dim=1, index=idx_d)
-        p_masses = torch.gather(masses, dim=1, index=top_idx)
-        p_grad = torch.gather(grad_u, dim=1, index=idx_2)
-        p_dx = torch.gather(dx, dim=1, index=idx_2)
-
-        dir_raw = p_grad + 0.5 * p_dx
-        tangent = torch.stack([-dir_raw[..., 1], dir_raw[..., 0]], dim=-1)
-        t_norm = tangent.pow(2).sum(dim=-1, keepdim=True).sqrt()
-        fallback = torch.tensor([1.0, 0.0], device=coords.device, dtype=torch.float32).view(1, 1, 2)
-        unit_tan = torch.where(t_norm > 1e-4, tangent / t_norm.clamp(min=1e-4), fallback)
-
-        c_coords = (p_coords + self.config.split_offset * unit_tan).clamp(-0.96, 0.96)
-        split_gate = torch.sigmoid(top_scores - 0.5)
-        c_states = p_states + self.child_embed.to(dtype=p_states.dtype)
-
-        if (not self.training) and mitosis_thresh > 0.0:
-            active_mask = (top_scores > mitosis_thresh).float()
-            c_masses = (0.75 * p_masses * split_gate * active_mask).clamp(min=0.05, max=1.0)
-        else:
-            c_masses = (0.75 * p_masses * (0.4 + 0.6 * split_gate)).clamp(min=0.1, max=1.0)
-
-        new_coords = torch.cat([coords, c_coords], dim=1)
-        new_states = torch.cat([states, c_states], dim=1)
-        new_masses = torch.cat([masses, c_masses], dim=1)
-        return new_coords, new_states, new_masses
+            mem = self.innate_memory.to(dtype=dtype).expand(b, -1, -1).clone()
+        return belief, probes, probe_coords, mem
 
     def forward(
         self,
         tick_idx: int,
-        coords: torch.Tensor,
-        states: torch.Tensor,
-        masses: torch.Tensor,
-        sensed: torch.Tensor,
-        grad_u: torch.Tensor,
-        fine_field: torch.Tensor,
-        mid_field: torch.Tensor,
-        coarse_field: torch.Tensor,
-        grad_potential: torch.Tensor,
-        do_mitosis: bool = False,
-        mitosis_thresh: float = 0.0,
-        max_particles: Optional[int] = None,
-        disable_advection: bool = False,
+        belief_prev: torch.Tensor,
+        probes_prev: torch.Tensor,
+        probe_coords_prev: torch.Tensor,
+        memory_prev: torch.Tensor,
+        visited_prev: torch.Tensor,
+        coarse_salience_prev: Optional[torch.Tensor],
+        surprise_prev: torch.Tensor,
+        field_out: Dict[str, torch.Tensor],
+        field_encoder: ImageFieldEncoder,
+        disable_zoom: bool = False,
+        disable_memory: bool = False,
     ) -> Dict[str, torch.Tensor]:
-        """Execute ONE unified Lagrangian tick: 3-Scale Sense -> QK-Norm 2D-RoPE N-Body -> Advect & Mitosis."""
-        # --- Eq. 1: 3-Scale SPH Sensory Fusion ---
-        if tick_idx > 0:
-            s_emb = self.sense_norm(self.sense_proj(sensed))
-            gate = torch.sigmoid(self.sense_gate(torch.cat([states, s_emb], dim=-1)))
-            h = states + gate * s_emb
-        else:
-            s_emb = states
-            h = states
+        """Execute ONE unified Living Bayesian tick: Zoom -> Perceive+Recall -> Think -> Consolidate."""
+        b = belief_prev.shape[0]
+        k = probes_prev.shape[1]
+        e = memory_prev.shape[1]
+        device = belief_prev.device
+        dtype = belief_prev.dtype
 
-        # --- Eq. 2: Continuous Time FiLM + QK-Norm 2D Continuous RoPE N-Body Interaction ---
-        t_scale, t_shift = self.time_film(tick_idx, device=h.device, dtype=h.dtype)
-        h_in = h * (1.0 + t_scale) + t_shift
+        coarse_tokens = field_out["coarse_tokens"]  # [B, N_c, D]
+        coarse_coords = field_out["coarse_coords"].expand(b, -1, -1)  # [B, N_c, 2]
+        n_coarse = coarse_tokens.shape[1]
+        hc, wc = field_out["coarse_hw"]
+        hf, wf = field_out["fine_hw"]
 
-        for layer in self.layers:
-            h_in = layer(h_in, coords, masses, self.rope_freqs)
+        # --- Top-Down Active Foveal Zoom + Feature Precision Gain (ticks t >= 1) ---
+        visited = visited_prev
+        zoom_coords: Optional[torch.Tensor] = None
+        if (tick_idx > 0) and (not disable_zoom) and (coarse_salience_prev is not None):
+            # Upsample coarse evidence density rho^(t-1) from 7x7 -> 14x14
+            rho_2d = coarse_salience_prev.float().view(b, 1, hc, wc)
+            rho_fine = F.interpolate(rho_2d, size=(hf, wf), mode="bilinear", align_corners=False).view(b, hf * wf)
+            # Normalize rho_fine to unit mean for scale-invariant IOR curiosity balance
+            rho_fine = rho_fine / (rho_fine.mean(dim=-1, keepdim=True).clamp(min=1e-5))
 
-        # Contractive fixed-point update + LayerNorm sphere (no RAW t1->t3 overshoot, smooth T=5+ scaling!)
-        delta = h_in - states
-        alpha_tick = torch.sigmoid(self.raw_tick_mix).to(dtype=states.dtype)
-        h_updated = self.post_norm(states + alpha_tick * delta)
+            # Epistemic Curiosity / IOR: high surprise pushes eyes to unexplored regions!
+            beta_cur = F.softplus(self.raw_curiosity).float().clamp(max=2.0)
+            curiosity_weight = (beta_cur * (0.35 + surprise_prev.float())).unsqueeze(-1)  # [B, 1]
+            zoom_scores = rho_fine - curiosity_weight * visited_prev.float()
 
-        # --- Eq. 3a: Physical-Semantic Lagrangian Advection ---
-        vel_sem = self.vel_head(h_updated + 0.5 * s_emb).float()
-        alpha_img = F.softplus(self.raw_alpha_img).float().clamp(max=1.5)
-        alpha_rep = F.softplus(self.raw_alpha_rep).float().clamp(max=1.5)
-        dt_adv = F.softplus(self.raw_advect_dt).float().clamp(min=0.05, max=0.50)
-
-        repel_force = self._compute_repulsion(coords, masses)
-        vel_total = vel_sem + alpha_img * grad_u.float() + alpha_rep * repel_force
-
-        if disable_advection:
-            dx = torch.zeros_like(coords)
-            coords_moved = coords
-        else:
-            dx = dt_adv * torch.tanh(vel_total)
-            coords_moved = (coords.float() + dx).clamp(-0.96, 0.96)
-
-        # --- Eq. 3b: Sense 3-scale SPH field at new positions & compute Flow Consistency ---
-        sensed_next, grad_u_next = ImageFieldEncoder.sample_fields(
-            fine_field, mid_field, coarse_field, grad_potential, coords_moved
-        )
-        pred_s = self.flow_pred(torch.cat([h_updated, dx.to(dtype=h_updated.dtype)], dim=-1))
-        cos_sim = F.cosine_similarity(pred_s.float(), sensed_next.detach().float(), dim=-1, eps=1e-5)
-        flow_err = (1.0 - cos_sim).clamp(min=0.0, max=2.0)
-
-        # --- Eq. 3c: Particle Mass Update ---
-        if disable_advection:
-            speed = torch.zeros((coords.shape[0], coords.shape[1]), device=coords.device, dtype=torch.float32)
-        else:
-            speed = dx.pow(2).sum(dim=-1).add(1e-10).sqrt()
-        mass_in = torch.cat(
-            [
-                h_updated,
-                flow_err.unsqueeze(-1).to(dtype=h_updated.dtype),
-                speed.unsqueeze(-1).to(dtype=h_updated.dtype),
-            ],
-            dim=-1,
-        )
-        m_raw = 0.1 + 0.9 * torch.sigmoid(self.mass_head(mass_in).squeeze(-1).float())
-        masses_moved = (0.35 * masses.float() + 0.65 * m_raw).clamp(min=0.1, max=1.0)
-
-        m_sum = masses_moved.sum(dim=-1).clamp(min=1e-5)
-        mean_speed = (masses_moved * speed).sum(dim=-1) / m_sum
-
-        # --- Eq. 3d: Adaptive Mitosis ---
-        if do_mitosis and (self.config.mitosis_add > 0 or mitosis_thresh > 0.0):
-            cap = self.config.max_particles if max_particles is None else max_particles
-            coords_next, states_next, masses_next = self._adaptive_mitosis(
-                coords=coords_moved,
-                states=h_updated,
-                masses=masses_moved,
-                flow_err=flow_err,
-                grad_u=grad_u_next,
-                dx=dx,
-                k_split=self.config.mitosis_add,
-                mitosis_thresh=mitosis_thresh,
-                max_particles=cap,
+            zoom_tokens, zoom_coords, top_idx = field_encoder.gather_foveal_zoom(
+                v2_normed=field_out["v2_normed"],
+                v4_normed=field_out["v4_normed"],
+                fine_coords=field_out["fine_coords"],
+                zoom_scores=zoom_scores,
+                topk=self.config.zoom_topk,
             )
-            n_old = coords_moved.shape[1]
-            if coords_next.shape[1] > n_old:
-                s_child, g_child = ImageFieldEncoder.sample_fields(
-                    fine_field, mid_field, coarse_field, grad_potential, coords_next[:, n_old:, :]
-                )
-                sensed_out = torch.cat([sensed_next, s_child], dim=1)
-                grad_u_out = torch.cat([grad_u_next, g_child], dim=1)
-            else:
-                sensed_out = sensed_next
-                grad_u_out = grad_u_next
-        else:
-            coords_next = coords_moved
-            states_next = h_updated
-            masses_next = masses_moved
-            sensed_out = sensed_next
-            grad_u_out = grad_u_next
 
-        delta_norm = delta.float().pow(2).mean(dim=(-2, -1)).add(1e-8).sqrt()
+            # Top-Down Feature Precision Gain from current belief y^(t-1)!
+            td_gain = 1.0 + 0.5 * torch.tanh(self.td_precision_gain(belief_prev).float()).to(dtype=dtype)
+            zoom_tokens = zoom_tokens * td_gain  # [B, M, D]
+
+            # Update IOR visitation map cleanly (no in-place autograd issue)
+            visit_add = torch.zeros_like(visited_prev)
+            visit_add.scatter_(1, top_idx, 1.0)
+            visited = 0.60 * visited_prev + visit_add
+
+            visual_tokens = torch.cat([coarse_tokens, zoom_tokens], dim=1)
+            visual_coords = torch.cat([coarse_coords, zoom_coords], dim=1)
+        else:
+            visual_tokens = coarse_tokens
+            visual_coords = coarse_coords
+
+        n_visual = visual_tokens.shape[1]
+
+        # --- Unified [External World || Internal Living Memory] Key/Value Bank ---
+        mem_coords = torch.zeros((b, e, 2), device=device, dtype=torch.float32)
+        if disable_memory:
+            kv_tokens = visual_tokens
+            kv_coords = visual_coords
+        else:
+            kv_tokens = torch.cat([visual_tokens, memory_prev], dim=1)
+            kv_coords = torch.cat([visual_coords, mem_coords], dim=1)
+
+        # Build K+1 reasoning queries [Belief, Probes] with bounded asymptotic Time FiLM
+        belief_coord = probe_coords_prev.mean(dim=1, keepdim=True)  # [B, 1, 2]
+        query_coords = torch.cat([belief_coord, probe_coords_prev], dim=1)  # [B, 1+K, 2]
+        tokens_prev = torch.cat([belief_prev, probes_prev], dim=1)  # [B, 1+K, D]
+
+        t_scale, t_shift = self.time_film(tick_idx, device=device, dtype=dtype)
+        q_mod = tokens_prev * (1.0 + t_scale) + t_shift
+
+        # --- Step 1: Contrastive Bayesian Cross-Attention (Perceive World + Recall Memory!) ---
+        ev_out, a_pos = self.cross_attn(
+            queries=q_mod,
+            query_coords=query_coords,
+            kv_raw=kv_tokens,
+            kv_coords=kv_coords,
+            num_visual_kv=n_visual,
+        )
+        tokens_mid = tokens_prev + self.cross_drop(ev_out)
+        tokens_mid = tokens_mid + self.cross_ffn_drop(self.cross_ffn(self.cross_norm(tokens_mid)))
+
+        # Extract exact Continuous Lagrangian Probe Coordinates x_k = E_{A+}[p] (0 extra params!)
+        a_pos_mean = a_pos.mean(dim=1)  # [B, 1+K, S]
+        probe_vis_attn = a_pos_mean[:, 1:, :n_visual]  # [B, K, N_vis]
+        probe_vis_norm = probe_vis_attn / probe_vis_attn.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        probe_coords = torch.bmm(probe_vis_norm, visual_coords.float()).clamp(-0.98, 0.98)  # [B, K, 2]
+
+        # Spatial evidence density on 7x7 coarse grid for next tick's Top-Down Zoom
+        coarse_salience = a_pos_mean[:, :, :n_coarse].mean(dim=1)  # [B, N_c]
+        # Per-probe visual mass & per-memory recall fitness (used for COCO splat & Darwinian selection!)
+        probe_fitness = probe_vis_attn.sum(dim=-1)  # [B, K]
+        if not disable_memory:
+            mem_fitness = a_pos_mean[:, :, n_visual:].mean(dim=1)  # [B, E]
+        else:
+            mem_fitness = torch.zeros((b, e), device=device, dtype=torch.float32)
+
+        # --- Step 2: Belief <-> Probes Joint 2D-RoPE Self-Attention + SwiGLU (ONLY K+1=17 tokens!) ---
+        new_belief_coord = probe_coords.mean(dim=1, keepdim=True)
+        new_query_coords = torch.cat([new_belief_coord, probe_coords], dim=1)
+        tokens_out = self.post_norm(self.self_layer(tokens_mid, new_query_coords))
+
+        belief = tokens_out[:, :1, :]  # [B, 1, D]
+        probes = tokens_out[:, 1:, :]  # [B, K, D]
+
+        # Epistemic Surprise: normalized belief change ||y^(t) - y^(t-1)|| / sqrt(D)
+        belief_delta = (belief.float() - belief_prev.float()).pow(2).mean(dim=(-2, -1)).add(1e-8).sqrt()  # [B]
+
+        # --- Step 3: Surprise-Gated Contractive Living Memory Consolidation ---
+        if disable_memory:
+            memory_next = memory_prev
+        else:
+            # Summarize new experience from belief + foreground-weighted probes
+            p_w = probe_fitness / probe_fitness.sum(dim=-1, keepdim=True).clamp(min=1e-5)
+            probe_summary = torch.bmm(p_w.unsqueeze(1).to(dtype=dtype), probes)  # [B, 1, D]
+            exp_vec = self.mem_write_proj(belief + probe_summary)  # [B, 1, D]
+
+            # Competitive slot routing: write primarily to most relevant memory slots
+            sim = torch.bmm(exp_vec.float(), memory_prev.float().transpose(1, 2)) / math.sqrt(float(self.config.embed_dim))
+            write_w = F.softmax(sim, dim=-1).squeeze(1)  # [B, E]
+
+            eta_base = torch.sigmoid(self.raw_mem_eta).float()
+            eta_eff = (eta_base * (0.25 + belief_delta).clamp(0.25, 1.0)).unsqueeze(-1)  # [B, 1]
+            gate = (eta_eff * write_w).unsqueeze(-1).clamp(0.0, 0.85).to(dtype=dtype)  # [B, E, 1]
+
+            # Convex contractive update + LayerNorm -> strictly bounded for 10,000+ streaming frames!
+            memory_next = self.mem_norm((1.0 - gate) * memory_prev + gate * exp_vec.expand(-1, e, -1))
 
         return {
-            "coords": coords_moved,
-            "states": h_updated,
-            "masses": masses_moved,
-            "coords_next": coords_next,
-            "states_next": states_next,
-            "masses_next": masses_next,
-            "sensed_next": sensed_out,
-            "grad_u_next": grad_u_out,
-            "flow_err": flow_err.mean(dim=-1),
-            "flow_err_particles": flow_err,
-            "mean_speed": mean_speed,
-            "delta_norm": delta_norm,
+            "belief": belief,  # [B, 1, D]
+            "probes": probes,  # [B, K, D]
+            "probe_coords": probe_coords,  # [B, K, 2]
+            "memory": memory_next,  # [B, E, D]
+            "visited": visited,  # [B, H_f*W_f]
+            "coarse_salience": coarse_salience,  # [B, N_c]
+            "surprise": belief_delta,  # [B]
+            "probe_fitness": probe_fitness,  # [B, K]
+            "mem_fitness": mem_fitness,  # [B, E]
+            "zoom_coords": zoom_coords,  # Optional [B, M, 2]
         }

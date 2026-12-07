@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Train LagNet (Lagrangian Vision — Moving Visual Particles) on ImageNet-1K.
+"""Train LagNet (Living Active Bayesian Vision) on ImageNet-1K.
 
-Key training design (battle-tested for single-GPU bs=512 BF16 throughput):
+Key design (battle-tested for single-GPU bs=512 BF16 throughput):
   - NHWC ``channels_last`` Tensor Core memory layout + Flash SDPA + ``torch.compile``
   - Synchronized ``ModelEMA`` (rational warmup applied identically to weights & BN stats)
-  - Sqrt-scaled AdamW (lr=2e-3, wd=0.025) with 1/sqrt(T) LR scaling on weight-shared ``core.*``
-  - Clean 2-term ``LagNetLoss``: Anytime/Final CE + Offline Top-K KD + Lagrangian Flow Consistency
-  - Final clean-augmentation consolidation cooldown phase
-  - Full ``metrics.csv``, ``logs.txt``, and publication-grade 300-DPI plots compatible with ``watch_train.py``
+  - RepNeXt sqrt-scaled AdamW (lr=2e-3, wd=0.025) with 0.80x LR scaling on weight-shared ``core.*``
+  - Ultra-clean single-focus ``LagNetLoss``: Anytime/Final CE + Offline Top-K KD + monotonic margin
+  - Optional Darwinian Probe & Innate-Memory Evolution (``--evolve-interval 15``, 0% extra FLOPs)
+  - Full ``metrics.csv``, ``logs.txt``, and 300-DPI plots compatible with ``watch_train.py``
 """
 
 from __future__ import annotations
@@ -100,9 +100,9 @@ def build_param_groups(
     model: nn.Module,
     base_lr: float,
     weight_decay: float,
-    core_lr_scale: float = 0.60,
+    core_lr_scale: float = 0.80,
 ) -> list[dict[str, Any]]:
-    """Apply ~1/sqrt(T) LR scaling to weight-shared recurrent ``core.*`` parameters."""
+    """Apply LR scaling to weight-shared recurrent ``core.*`` parameters & exclude norms/biases/priors from decay."""
     fast_decay, fast_no_decay = [], []
     core_decay, core_no_decay = [], []
     for name, p in model.named_parameters():
@@ -114,7 +114,8 @@ def build_param_groups(
             or "norm" in name
             or "gamma" in name
             or "raw_" in name
-            or "child_embed" in name
+            or "init_" in name
+            or "innate_memory" in name
         )
         is_core = name.startswith("core.")
         if is_core:
@@ -131,13 +132,13 @@ def build_param_groups(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train LagNet (Lagrangian Vision) on ImageNet-1K.")
+    parser = argparse.ArgumentParser(description="Train Living Bayesian LagNet on ImageNet-1K.")
     parser.add_argument("--tier", type=str, choices=["pico", "nano", "small"], default="pico")
     parser.add_argument("--config-json", type=str, default="", help="Optional LagNetConfig JSON")
-    parser.add_argument("--num-ticks", type=int, default=0, help="Override Lagrangian ticks T (0 = preset)")
+    parser.add_argument("--num-ticks", type=int, default=0, help="Override living ticks T (0 = preset)")
     parser.add_argument("--dataset", type=str, choices=["imagenet", "synthetic"], default="imagenet")
     parser.add_argument("--data-dir", type=str, default="data/imagenet")
-    parser.add_argument("--shards-dir", type=str, default="", help="Sequential ImageNet .tar shards directory")
+    parser.add_argument("--shards-dir", type=str, default="", help="Sequential ImageNet .msh shards directory")
     parser.add_argument("--img-size", type=int, default=224)
     parser.add_argument("--num-classes", type=int, default=1000)
 
@@ -157,12 +158,11 @@ def main() -> None:
     parser.add_argument("--grad-clip", type=float, default=3.0)
     parser.add_argument("--label-smoothing", type=float, default=-1.0, help="Label smoothing (-1 = 0.0 w/ KD else 0.1)")
 
-    # LagNet 2-Term Objective & Augmentation
-    parser.add_argument("--flow-weight", type=float, default=0.04, help="Lagrangian Flow Consistency weight")
-    parser.add_argument("--eq-weight", type=float, default=0.015, help="Final-tick equilibrium speed damping weight")
+    # Living Bayesian Objective, Homeostasis, Darwinian Evolution & Augmentation
     parser.add_argument("--mono-weight", type=float, default=0.02, help="Monotonic tick refinement margin weight")
-    parser.add_argument("--t0-aux-weight", type=float, default=0.05, help="Initial t=0 lattice auxiliary readout weight")
-    parser.add_argument("--val-halt-thresh", type=float, default=0.0, help="Equilibrium speed halt threshold at val (0=off)")
+    parser.add_argument("--val-kl-halt", type=float, default=0.0, help="Homeostatic KL halt threshold at val (0 = full T)")
+    parser.add_argument("--evolve-interval", type=int, default=15, help="Darwinian probe/memory evolution interval (0 = off)")
+    parser.add_argument("--evolve-until-epoch", type=int, default=150, help="Stop Darwinian evolution after this epoch")
     parser.add_argument("--no-channels-last", action="store_true", help="Disable NHWC channels_last layout")
     parser.add_argument("--mixup-alpha", type=float, default=0.2)
     parser.add_argument("--cutmix-alpha", type=float, default=1.0)
@@ -307,10 +307,7 @@ def main() -> None:
     has_offline_kd = bool(getattr(train_ds, "has_offline_logits", False)) and args.distill_alpha > 0.0
     eff_label_smoothing = (0.0 if has_offline_kd else 0.1) if args.label_smoothing < 0.0 else args.label_smoothing
     criterion = LagNetLoss(
-        flow_weight=args.flow_weight,
-        eq_weight=args.eq_weight,
         mono_weight=args.mono_weight,
-        t0_aux_weight=args.t0_aux_weight,
         label_smoothing=eff_label_smoothing,
         distill_alpha=args.distill_alpha if has_offline_kd else 0.0,
         distill_temp=args.distill_temp,
@@ -359,14 +356,14 @@ def main() -> None:
             "ticks",
             "lr",
             "train_loss",
-            "flow_loss",
+            "mono_loss",
             "val_loss",
             "val_top1",
             "val_top1_t1",
             "think_gain",
             "val_top5",
             "best_top1",
-            "mean_speed",
+            "surprise",
             "params",
             "gflops",
             "epoch_time_s",
@@ -426,13 +423,14 @@ def main() -> None:
     init_gflops = estimate_gflops(model, img_size=args.img_size, device=device)
 
     ra_tag = f"ON:N={ra_ops_active},M={args.ra_magnitude:.1f}" if ra_ops_active > 0 else "OFF"
+    ev_tag = f"ON:every={args.evolve_interval}<=Ep{args.evolve_until_epoch}" if args.evolve_interval > 0 else "OFF"
     hdr_msg = (
-        f"Training LagNet ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"Training Living Bayesian LagNet ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| total={model.total_parameter_count():,d} | GFLOPs={init_gflops:.3f} "
         f"| img={args.img_size} | bs={eff_bs} | classes={num_classes} "
         f"| CoreLR={core_lr_scale:.2f}x | NHWC={'ON' if use_channels_last else 'OFF'} "
         f"| OfflineKD={'ON:' + str(args.distill_alpha) if has_offline_kd else 'OFF'} "
-        f"| RandAug={ra_tag} | 3Aug={args.three_aug_prob} "
+        f"| RandAug={ra_tag} | Darwin={ev_tag} "
         f"| Compile={'ON' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
         f"| {cfg.summary()}"
     )
@@ -450,8 +448,7 @@ def main() -> None:
             train_ds.set_epoch(epoch)
 
         in_cooldown = args.cooldown_epochs > 0 and epoch >= cooldown_start
-        phase_name = "CONSOLIDATION" if in_cooldown else "LAGRANGIAN"
-        flow_mult = 0.5 if in_cooldown else 1.0
+        phase_name = "CONSOLIDATION" if in_cooldown else "LIVING_BAYES"
 
         if in_cooldown:
             if hasattr(train_ds, "set_augment"):
@@ -466,7 +463,7 @@ def main() -> None:
         t0 = time.perf_counter()
         model.train()
         running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
-        running_flow_t = torch.zeros((), device=device, dtype=torch.float32)
+        running_mono_t = torch.zeros((), device=device, dtype=torch.float32)
         log_interval = 20 if num_batches >= 100 else 1
 
         optimizer.zero_grad(set_to_none=True)
@@ -511,7 +508,6 @@ def main() -> None:
                     targets_in,
                     teacher_idx=t_idx if use_kd_step else None,
                     teacher_val=t_val if use_kd_step else None,
-                    flow_weight_override=args.flow_weight * flow_mult,
                 )
                 loss_scaled = loss_total / float(grad_accum)
 
@@ -537,7 +533,7 @@ def main() -> None:
                     ema.update(model)
 
             running_loss_t += loss_parts["loss_total"]
-            running_flow_t += loss_parts["loss_flow"]
+            running_mono_t += loss_parts["loss_mono"]
 
             t_done = time.perf_counter()
             gpu_ms_sum += (t_done - t_got) * 1000.0
@@ -546,9 +542,9 @@ def main() -> None:
             is_log_point = (step == 1) or (step % log_interval == 0) or (step == num_batches)
             if is_log_point:
                 avg_l = float(running_loss_t.item()) / step
-                avg_fl = float(running_flow_t.item()) / step
+                avg_m = float(running_mono_t.item()) / step
                 if not math.isfinite(avg_l):
-                    raise RuntimeError(f"Non-finite loss at Ep {epoch} step {step}: loss={avg_l}, flow={avg_fl}")
+                    raise RuntimeError(f"Non-finite loss at Ep {epoch} step {step}: loss={avg_l}")
                 elapsed = t_done - t0
                 rate = step / max(elapsed, 1e-6)
                 eta = max(0, num_batches - step) / max(rate, 1e-6)
@@ -560,25 +556,36 @@ def main() -> None:
                     print(
                         f"\rEpoch {epoch:03d}/{args.epochs:03d} {bar} {rate:.1f}it/s "
                         f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
-                        f"lr={cur_lr:.2e} loss={avg_l:.4f} reg={avg_fl:.3f}\033[K",
+                        f"lr={cur_lr:.2e} loss={avg_l:.4f} reg={avg_m:.3f}\033[K",
                         end="",
                         flush=True,
                     )
                 elif step == 1 or step % max(100, log_interval * 5) == 0 or step == num_batches:
                     print(
                         f"Epoch {epoch:03d}/{args.epochs:03d} [{step}/{num_batches}] {rate:.1f}it/s "
-                        f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} loss={avg_l:.4f} flow={avg_fl:.3f}",
+                        f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} loss={avg_l:.4f}",
                         flush=True,
                     )
 
         train_loss = float(running_loss_t.item()) / max(actual_steps, 1)
-        train_flow = float(running_flow_t.item()) / max(actual_steps, 1)
+        train_mono = float(running_mono_t.item()) / max(actual_steps, 1)
 
-        # Validation: track tick-1, final tick-T, equilibrium speed v_eq, and adaptive ticks
+        # Optional Darwinian Probe & Innate-Memory Selection (0% extra FLOPs, early/mid training only!)
+        evo_tag = ""
+        if (
+            args.evolve_interval > 0
+            and epoch % args.evolve_interval == 0
+            and epoch <= args.evolve_until_epoch
+            and not in_cooldown
+        ):
+            ev = model.evolve_probes_and_memory(optimizer=optimizer)
+            evo_tag = f" | Darwin(p={ev['probe_replaced']},m={ev['mem_replaced']})"
+
+        # Validation: track tick-1, final tick-T, epistemic surprise, and adaptive ticks
         eval_model = ema.ema if ema is not None else model
         eval_model.eval()
         top1_c, top1_t1_c, top5_c, tot_v = 0, 0, 0, 0
-        vloss_sum, speed_sum, ticks_sum = 0.0, 0.0, 0.0
+        vloss_sum, surp_sum, ticks_sum = 0.0, 0.0, 0.0
         k5 = min(5, num_classes)
         val_log_interval = 10 if num_val_batches >= 50 else 1
 
@@ -595,7 +602,7 @@ def main() -> None:
                     v_out = eval_model.forward_lagrangian(
                         images,
                         num_ticks=cfg.num_ticks,
-                        vel_halt_thresh=args.val_halt_thresh,
+                        kl_halt_thresh=args.val_kl_halt,
                     )
                     logits = v_out["logits"]
                     logits_t1 = v_out["logits_seq"][:, 0, :]
@@ -603,7 +610,7 @@ def main() -> None:
 
                 bs_cur = int(targets.numel())
                 vloss_sum += float(vloss.item()) * bs_cur
-                speed_sum += float(v_out["mean_speed_seq"][:, -1].float().mean().item()) * bs_cur
+                surp_sum += float(v_out["surprise_seq"][:, -1].float().mean().item()) * bs_cur
                 ticks_sum += float(v_out["sample_ticks"].float().mean().item()) * bs_cur
 
                 _, topk_pred = logits.topk(k5, dim=1, largest=True, sorted=True)
@@ -626,7 +633,7 @@ def main() -> None:
         think_gain = val_top1 - val_top1_t1
         val_top5 = top5_c / max(tot_v, 1)
         val_loss = vloss_sum / max(tot_v, 1)
-        val_speed = speed_sum / max(tot_v, 1)
+        val_surp = surp_sum / max(tot_v, 1)
         val_ticks = ticks_sum / max(tot_v, 1)
 
         dt = time.perf_counter() - t0
@@ -642,10 +649,10 @@ def main() -> None:
         eol = "\033[K" if is_tty else ""
         ep_line = (
             f"Epoch {epoch:03d}/{args.epochs:03d} ({format_duration(dt)}, rem={format_duration(rem_eta)}) | "
-            f"lr={ep_lr:.2e} | loss={train_loss:.4f} | flow={train_flow:.3f} | val_loss={val_loss:.4f} | "
+            f"lr={ep_lr:.2e} | loss={train_loss:.4f} | val_loss={val_loss:.4f} | "
             f"Top1={val_top1*100:.2f}% (t1={val_top1_t1*100:.1f}%, {think_gain*100:+.1f}%) | "
             f"Top5={val_top5*100:.2f}% | Best={best_top1*100:.2f}% | "
-            f"v={val_speed:.3f} | E[T]={val_ticks:.2f} | params={ep_params:,d} ({init_gflops:.3f}G)"
+            f"surp={val_surp:.3f} | E[T]={val_ticks:.2f} | params={ep_params:,d} ({init_gflops:.3f}G){evo_tag}"
         )
         print(f"{prefix}{ep_line}{eol}", flush=True)
         _append_log(f"{ep_line} | {phase_name} T={cfg.num_ticks}")
@@ -657,14 +664,14 @@ def main() -> None:
                 "ticks": cfg.num_ticks,
                 "lr": f"{ep_lr:.6e}",
                 "train_loss": f"{train_loss:.6f}",
-                "flow_loss": f"{train_flow:.6f}",
+                "mono_loss": f"{train_mono:.6f}",
                 "val_loss": f"{val_loss:.6f}",
                 "val_top1": f"{val_top1:.6f}",
                 "val_top1_t1": f"{val_top1_t1:.6f}",
                 "think_gain": f"{think_gain:.6f}",
                 "val_top5": f"{val_top5:.6f}",
                 "best_top1": f"{best_top1:.6f}",
-                "mean_speed": f"{val_speed:.4f}",
+                "surprise": f"{val_surp:.4f}",
                 "params": ep_params,
                 "gflops": f"{init_gflops:.4f}",
                 "epoch_time_s": f"{dt:.2f}",

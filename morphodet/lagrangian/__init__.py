@@ -1,4 +1,4 @@
-"""LagNet (Lagrangian Vision — Moving Visual Particles) core package."""
+"""LagNet (Living Active Bayesian Vision) core package."""
 
 from morphodet.lagrangian.config import LagNetConfig
 from morphodet.lagrangian.field import ImageFieldEncoder, RMSNorm2d
