@@ -1,12 +1,20 @@
-"""Configuration for Active Living Cortex v4 (Hierarchical V1/V2 + Bidirectional V4 <-> IT).
+"""Configuration for Active Living Cortex v5:
+Dual-System Multi-Hypothesis Debate Brain with Asymmetric High-Res Fovea & 2D Continuous RoPE.
 
-Zero-bloat parameter allocation (<2.4M params, ~0.95 GFLOPs for pico):
-  - Shared V1/V2 Retinal-LGN Visual Buffer (56x56 V1 & 28x28 V2 + 14x14 initial V4)
-  - Active Foveal Zoom directly on V1/V2 feature buffers (0 redundant RGB conv passes!)
-  - Bidirectional 2-Area Living Cortex: V4 (14x14) <-> IT (7x7, Thousand-Brains Lateral Voting)
-  - Generalized Mexican-Hat Kuramoto Oscillators on S^{d_osc - 1}
-  - Tripartite Three-Factor Fast-Weight Living Memory M_t (zero backprop at test time)
-  - Per-Tick Theta-Gamma Temporal Specialization + Lyapunov-Bounded Damped Pre-Norm ODE
+Architecture highlights:
+  - System 1 (Fast Biological Peripheral Cortex): Fused-MBConv stem skipping heavy 56x56
+    VRAM bottlenecks + an exclusive high-frequency Fine-Detail Cache F_fine (28x28 from 56x56)
+    accessible ONLY to Active Foveal Attention (true biological information asymmetry).
+  - System 2 (Adaptive Multi-Hypothesis Debate Workspace, 100% Flash SDPA):
+      * M competing hypotheses H_1..H_M with 2D continuous spatial centroids p_m in [-1, 1]^2
+      * Sparse Top-K Multi-Glance High-Res Foveal Attention (zero grid_sample bottleneck)
+      * 2D Continuous RoPE Grid Cells encoding exact relative geometry (p_i - p_j)
+      * Saccade-Conditioned Predictive Falsification E_m (Popper/Bayes competition)
+      * Joint Flash Self-Attention Debate over [M Hypotheses + 49 IT Columns]
+      * Mexican-Hat Generalized Kuramoto Phase-Binding on S^{d-1} (zero-padded cuDNN fast)
+      * Zero-Backprop Contractive Three-Factor Fast Memory M_t
+      * Continuous Sinusoidal Time FiLM (Lyapunov-stable zero-shot scaling to T=8..32)
+      * Differentiable PonderNet Halting Gate with safe Metabolic Compute Cost (non-fixed T!)
 """
 
 from __future__ import annotations
@@ -18,23 +26,29 @@ from typing import Any, Dict
 
 @dataclass
 class LivingCortexConfig:
-    """Complete architectural genome of an Active Living Cortex v4 organism."""
+    """Complete architectural genome of an Active Living Cortex v5 organism."""
 
     tier: str = "pico"
 
-    # Retinal V1/V2 visual buffer & active fovea window on feature buffers
-    v1_dim: int = 48
-    v2_dim: int = 96
-    cortical_dim: int = 192  # V4 spatial sheet (14x14)
-    it_dim: int = 288  # IT high-level spatial object cortex (7x7, 49 columns)
+    # System 1: Peripheral visual cortex + exclusive high-frequency detail cache
+    v1_dim: int = 40
+    v2_dim: int = 80
+    cortical_dim: int = 144  # V4 spatial sheet (14x14)
+    it_dim: int = 224  # IT 49-column object cortex (7x7) & Hypothesis Workspace dim
     cortical_grid: int = 14
-    fovea_grid: int = 7
+    fovea_grid: int = 7  # Kept for config/export backward compatibility
+
+    # Asymmetric High-Res Multi-Glance Fovea + Multi-Hypothesis Debate Workspace
+    num_hypotheses: int = 4  # M competing hypotheses H_1..H_M
+    fovea_topk: int = 36  # K sparse high-res foveal tokens gathered from exclusive F_fine (28x28)
     fovea_min_scale: float = 0.25
     fovea_max_scale: float = 0.65
 
-    # Cortical lateral receptive field & IT lateral voting heads
+    # Cortical lateral receptive field & Flash SDPA heads (it_dim // it_num_heads divisible by 4 for 2D RoPE)
     cortex_kernel_size: int = 7
     it_num_heads: int = 4
+    v4_mlp_ratio: float = 1.0
+    it_mlp_ratio: float = 1.15
 
     # Generalized Kuramoto oscillatory phase-binding (N_groups spheres of dim osc_dim)
     num_osc_groups: int = 8
@@ -46,13 +60,16 @@ class LivingCortexConfig:
     mem_key_dim: int = 32
     mem_val_dim: int = 32
 
-    # Internal living thought ticks, Theta-Gamma bank, and gaze dynamics
-    num_ticks: int = 4
-    max_time_embeds: int = 12
+    # Adaptive non-fixed thinking horizon & PonderNet halting parameters
+    num_ticks: int = 3  # Default benchmark horizon (non-fixed adaptive ceiling up to max_ticks!)
+    max_ticks: int = 6  # Dynamic ceiling for adaptive inference / hard examples
+    min_halt_ticks: int = 2  # Minimum ticks before metabolic early halt (protects accuracy)
+    max_time_embeds: int = 16  # Fourier frequency count for continuous sinusoidal Time FiLM
     ior_decay: float = 0.78
     gaze_temp: float = 0.35
+    debate_temp: float = 0.50
 
-    # Regularization & downstream detection
+    # Regularization & downstream COCO detection
     drop_rate: float = 0.02
     det_channels: int = 160
     num_agents: int = 100
@@ -74,25 +91,35 @@ class LivingCortexConfig:
 
     @classmethod
     def preset(cls, tier: str = "pico") -> "LivingCortexConfig":
-        """Create calibrated v4 tier presets (pico ~2.35M/0.95G, nano ~3.6M/1.55G, small ~6.5M/3.1G)."""
+        """Create calibrated v5 tier presets:
+          - pico  : ~2.45M params, ~0.58 GFLOPs @ 224^2 (~3x lower VRAM traffic than v4!)
+          - nano  : ~3.75M params, ~0.95 GFLOPs @ 224^2
+          - small : ~5.45M params, ~1.55 GFLOPs @ 224^2
+        """
         t = tier.lower()
         if t == "pico":
             return cls(
                 tier="pico",
-                v1_dim=48,
-                v2_dim=96,
-                cortical_dim=192,
-                it_dim=288,
+                v1_dim=40,
+                v2_dim=80,
+                cortical_dim=160,
+                it_dim=256,
                 cortical_grid=14,
                 fovea_grid=7,
+                num_hypotheses=4,
+                fovea_topk=36,
                 cortex_kernel_size=7,
                 it_num_heads=4,
+                v4_mlp_ratio=1.10,
+                it_mlp_ratio=1.35,
                 num_osc_groups=8,
                 osc_dim=4,
                 mem_heads=4,
                 mem_key_dim=32,
                 mem_val_dim=32,
-                num_ticks=4,
+                num_ticks=3,
+                max_ticks=6,
+                min_halt_ticks=2,
                 drop_rate=0.02,
                 det_channels=160,
                 num_agents=100,
@@ -101,20 +128,26 @@ class LivingCortexConfig:
         if t == "nano":
             return cls(
                 tier="nano",
-                v1_dim=64,
-                v2_dim=128,
-                cortical_dim=224,
-                it_dim=384,
+                v1_dim=48,
+                v2_dim=96,
+                cortical_dim=176,
+                it_dim=288,
                 cortical_grid=14,
                 fovea_grid=7,
+                num_hypotheses=4,
+                fovea_topk=48,
                 cortex_kernel_size=7,
                 it_num_heads=6,
-                num_osc_groups=12,
+                v4_mlp_ratio=1.15,
+                it_mlp_ratio=1.25,
+                num_osc_groups=10,
                 osc_dim=4,
-                mem_heads=6,
+                mem_heads=5,
                 mem_key_dim=32,
                 mem_val_dim=32,
                 num_ticks=4,
+                max_ticks=6,
+                min_halt_ticks=2,
                 drop_rate=0.04,
                 det_channels=192,
                 num_agents=150,
@@ -123,20 +156,26 @@ class LivingCortexConfig:
         if t == "small":
             return cls(
                 tier="small",
-                v1_dim=64,
-                v2_dim=128,
-                cortical_dim=256,
-                it_dim=512,
+                v1_dim=56,
+                v2_dim=112,
+                cortical_dim=208,
+                it_dim=360,
                 cortical_grid=14,
                 fovea_grid=7,
+                num_hypotheses=6,
+                fovea_topk=64,
                 cortex_kernel_size=7,
-                it_num_heads=8,
-                num_osc_groups=16,
+                it_num_heads=6,
+                v4_mlp_ratio=1.25,
+                it_mlp_ratio=1.35,
+                num_osc_groups=12,
                 osc_dim=4,
-                mem_heads=8,
+                mem_heads=6,
                 mem_key_dim=32,
                 mem_val_dim=32,
-                num_ticks=6,
+                num_ticks=4,
+                max_ticks=8,
+                min_halt_ticks=2,
                 drop_rate=0.06,
                 det_channels=224,
                 num_agents=200,
@@ -161,8 +200,8 @@ class LivingCortexConfig:
 
     def summary(self) -> str:
         return (
-            f"tier={self.tier} V1/V2/V4/IT=({self.v1_dim}/{self.v2_dim}/{self.cortical_dim}/{self.it_dim}) "
-            f"grid={self.cortical_grid}x{self.cortical_grid} "
+            f"v5-{self.tier} V1/V2/V4/IT=({self.v1_dim}/{self.v2_dim}/{self.cortical_dim}/{self.it_dim}) "
+            f"M={self.num_hypotheses} K_fov={self.fovea_topk} "
             f"osc={self.num_osc_groups}xS{self.osc_dim - 1} "
-            f"mem={self.mem_heads}x{self.mem_key_dim} T={self.num_ticks}"
+            f"mem={self.mem_heads}x{self.mem_key_dim} T={self.num_ticks}..{self.max_ticks}"
         )

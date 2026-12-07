@@ -1,15 +1,17 @@
-"""Unified Living-Brain Training Objective (Anytime + Ramped KD + Predictive Coding + Active Gaze + Criticality).
-
-Combines four complementary biological & information-theoretic objectives:
-  1. Anytime Certainty-Weighted Classification & Ramped Offline KD: supervises EVERY
-     internal thought tick t=1..T with progressive ramp (heaviest on the final tick T)
-     so early gist is sharp while deeper ticks strictly improve accuracy.
-  2. Self-Supervised Predictive Coding (Exact Bayesian VFE + JEPA Cosine): minimizes
-     top-down foveal expectation error + Gaussian VFE with -log(Pi) barrier.
-  3. Active Gaze Diversity & Monotonic Gain: rewards non-redundant multi-part saccades
-     and monotonic cross-entropy reduction across ticks.
-  4. Edge-of-Chaos Criticality Homeostasis: keeps per-tick cortical update norms in a
-     healthy critical band for test-time compute scaling.
+"""Unified Living-Brain v5 Training Objective:
+  1. PonderNet Adaptive Classification + System-1 Bootstrap + Offline Top-K KD:
+     Combines final-tick accuracy, PonderNet expected loss sum_t p_halt(t)*L_t,
+     anytime supervision, and System-1 auxiliary supervision for rapid Ep 1-10 convergence.
+  2. Safe Metabolic Compute Cost (beta * E[T | x]):
+     Learns genuine input-dependent non-fixed stopping depth without forcing a fixed target T;
+     kept at zero during early epochs so deep reasoning matures before early halting activates.
+  3. Self-Supervised Predictive Coding & Saccade-Conditioned Falsification:
+     Minimizes winning hypothesis JEPA falsification energy E_m + exact Bayesian Gaussian VFE.
+  4. Multi-Hypothesis Diversity, Spatial Spread & Monotonic Thinking Gain:
+     Prevents hypothesis collapse (cosine orthogonality + spatial separation across H_1..H_M)
+     and rewards monotonic cross-entropy reduction across ticks.
+  5. Edge-of-Chaos Criticality Homeostasis:
+     Keeps per-tick cortical update norms in a healthy critical band for test-time scaling.
 """
 
 from __future__ import annotations
@@ -45,14 +47,31 @@ def sparse_kd_loss(
     return F.kl_div(log_p_s, p_t, reduction="batchmean") * (t * t)
 
 
+def sparse_kd_loss_per_sample(
+    student_logits: torch.Tensor,
+    teacher_idx: torch.Tensor,
+    teacher_val: torch.Tensor,
+    temp: float = 1.5,
+) -> torch.Tensor:
+    """Per-sample top-K offline KD KL divergence [B] in FP32 for PonderNet expectation."""
+    t = max(temp, 1e-3)
+    log_p_s_full = F.log_softmax(student_logits.float() / t, dim=-1)
+    log_p_s = torch.gather(log_p_s_full, dim=1, index=teacher_idx.long())
+    p_t = F.softmax(teacher_val.float() / t, dim=-1)
+    kl = (p_t * (torch.log(p_t.clamp(min=1e-7)) - log_p_s)).sum(dim=-1)
+    return kl * (t * t)
+
+
 class LivingCortexLoss(nn.Module):
-    """Multi-objective loss for training Active Living Cortex v4 on ImageNet-1K."""
+    """Multi-objective loss for training Active Living Cortex v5 on ImageNet-1K."""
 
     def __init__(
         self,
-        pc_weight: float = 0.08,
+        pc_weight: float = 0.06,
         gaze_weight: float = 0.04,
         crit_weight: float = 0.02,
+        metabolic_weight: float = 0.008,
+        s1_aux_weight: float = 0.12,
         label_smoothing: float = 0.1,
         distill_alpha: float = 0.0,
         distill_temp: float = 1.5,
@@ -61,6 +80,8 @@ class LivingCortexLoss(nn.Module):
         self.pc_weight = pc_weight
         self.gaze_weight = gaze_weight
         self.crit_weight = crit_weight
+        self.metabolic_weight = metabolic_weight
+        self.s1_aux_weight = s1_aux_weight
         self.label_smoothing = label_smoothing
         self.distill_alpha = distill_alpha
         self.distill_temp = distill_temp
@@ -83,78 +104,121 @@ class LivingCortexLoss(nn.Module):
         teacher_val: Optional[torch.Tensor] = None,
         pc_weight_override: Optional[float] = None,
         gaze_weight_override: Optional[float] = None,
+        metabolic_weight_override: Optional[float] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         logits_seq = outputs["logits_seq"]  # [B, T, K]
-        _, t_steps, num_classes = logits_seq.shape
+        _, t_steps, _ = logits_seq.shape
         device = logits_seq.device
 
-        # 1. Anytime Multi-Tick Classification Loss (progressive + most-certain + final tick)
-        per_tick_ce = []
-        per_tick_cert = []
-        log_k = float(torch.log(torch.tensor(float(num_classes), device=device)))
-        for t in range(t_steps):
-            lt = logits_seq[:, t, :]
-            ce_t = self._per_sample_ce(lt, targets)
-            probs_t = F.softmax(lt.float(), dim=-1)
-            ent_t = -(probs_t * torch.log(probs_t.clamp(min=1e-7))).sum(dim=-1)
-            cert_t = (1.0 - ent_t / max(log_k, 1e-6)).clamp(0.0, 1.0)
-            per_tick_ce.append(ce_t)
-            per_tick_cert.append(cert_t)
+        # 1. Per-tick CE + PonderNet Expected Loss + System-1 Bootstrap
+        ce_ticks = [self._per_sample_ce(logits_seq[:, t, :], targets) for t in range(t_steps)]
+        ce_mat = torch.stack(ce_ticks, dim=1)  # [B, T]
 
-        ce_mat = torch.stack(per_tick_ce, dim=1)  # [B, T]
-        cert_mat = torch.stack(per_tick_cert, dim=1)  # [B, T]
+        halt_probs = outputs.get("halt_probs_seq")
+        if halt_probs is None:
+            halt_probs = torch.full_like(ce_mat, 1.0 / max(t_steps, 1))
+        else:
+            halt_probs = halt_probs.float()
 
-        ramp = torch.linspace(0.30, 1.0, t_steps, device=device, dtype=torch.float32)
+        ramp = torch.linspace(0.35, 1.0, t_steps, device=device, dtype=torch.float32)
         ramp = ramp / ramp.sum()
-        loss_anytime = (ce_mat * ramp.unsqueeze(0)).sum(dim=1).mean()
 
-        best_cert_idx = cert_mat.detach().argmax(dim=1, keepdim=True)
-        loss_certain = ce_mat.gather(dim=1, index=best_cert_idx).mean()
         loss_final = ce_mat[:, -1].mean()
-        loss_cls = 0.50 * loss_final + 0.35 * loss_anytime + 0.15 * loss_certain
+        loss_ponder = (ce_mat * halt_probs).sum(dim=1).mean()
+        loss_anytime = (ce_mat * ramp.unsqueeze(0)).sum(dim=1).mean()
+        loss_cls = 0.45 * loss_final + 0.35 * loss_ponder + 0.20 * loss_anytime
 
-        # Progressively ramped Offline Top-K Knowledge Distillation across ALL ticks (heaviest on final!)
+        if "logits_s1" in outputs:
+            loss_s1 = self._per_sample_ce(outputs["logits_s1"], targets).mean()
+            loss_cls = loss_cls + self.s1_aux_weight * loss_s1
+        else:
+            loss_s1 = torch.zeros((), device=device, dtype=torch.float32)
+
+        # Offline Top-K Knowledge Distillation (final + PonderNet-weighted + System-1!)
         if self.distill_alpha > 0.0 and teacher_idx is not None and teacher_val is not None:
-            kd_ticks = torch.stack(
-                [sparse_kd_loss(logits_seq[:, t, :], teacher_idx, teacher_val, temp=self.distill_temp) for t in range(t_steps)]
-            )
-            loss_kd = 0.50 * kd_ticks[-1] + 0.50 * (kd_ticks * ramp).sum()
+            kd_mat = torch.stack(
+                [
+                    sparse_kd_loss_per_sample(logits_seq[:, t, :], teacher_idx, teacher_val, temp=self.distill_temp)
+                    for t in range(t_steps)
+                ],
+                dim=1,
+            )  # [B, T]
+            loss_kd = 0.45 * kd_mat[:, -1].mean() + 0.35 * (kd_mat * halt_probs).sum(dim=1).mean() + 0.20 * (
+                kd_mat * ramp.unsqueeze(0)
+            ).sum(dim=1).mean()
+            if "logits_s1" in outputs:
+                loss_kd = loss_kd + self.s1_aux_weight * sparse_kd_loss(
+                    outputs["logits_s1"], teacher_idx, teacher_val, temp=self.distill_temp
+                )
             loss_sup = (1.0 - self.distill_alpha) * loss_cls + self.distill_alpha * loss_kd
         else:
             loss_kd = torch.zeros((), device=device, dtype=torch.float32)
             loss_sup = loss_cls
 
-        # 2. Self-Supervised Predictive Coding Free Energy (JEPA foveal expectation + Bayesian VFE)
+        # 2. Safe Metabolic Compute Cost: beta * E[T | x] (non-fixed adaptive thinking depth!)
+        exp_ticks = outputs.get("expected_ticks")
+        if exp_ticks is not None:
+            loss_metabolic = exp_ticks.float().mean()
+        else:
+            loss_metabolic = torch.tensor(float(t_steps), device=device, dtype=torch.float32)
+
+        # 3. Self-Supervised Predictive Coding & Saccade-Conditioned Falsification
         pc_fovea = outputs["pc_fovea_seq"].float().mean()
         spatial_fe = outputs["free_energy_seq"].float().mean()
         loss_pc = pc_fovea + 0.20 * spatial_fe
 
-        # 3. Active Gaze Diversity & Monotonic Information Gain
-        gaze_seq = outputs["gaze_seq"].float()  # [B, T, 3]
-        if t_steps >= 2:
-            diffs = gaze_seq[:, 1:, :2] - gaze_seq[:, :-1, :2]
-            dist = (diffs.pow(2).sum(dim=-1) + 1e-6).sqrt()
-            loss_div = F.relu(0.20 - dist).mean()
-            loss_mono = F.relu(ce_mat[:, 1:] - ce_mat[:, :-1].detach() + 0.02).mean()
-            loss_gaze = loss_div + 0.35 * loss_mono
-        else:
-            loss_gaze = torch.zeros((), device=device, dtype=torch.float32)
+        # 4. Multi-Hypothesis Diversity + Spatial Spread + Monotonic Thinking Gain
+        loss_debate = torch.zeros((), device=device, dtype=torch.float32)
+        if "hyps" in outputs and outputs["hyps"].shape[1] >= 2:
+            hyps_n = F.normalize(outputs["hyps"].float(), p=2, dim=-1, eps=1e-5)  # [B, M, D]
+            m = hyps_n.shape[1]
+            sim = torch.bmm(hyps_n, hyps_n.transpose(1, 2))  # [B, M, M]
+            eye = torch.eye(m, device=device, dtype=torch.bool).unsqueeze(0)
+            off_diag = sim.masked_select(~eye)
+            # Soft orthogonality margin: keep distinct hypotheses (< 0.35 cosine overlap)
+            loss_orth = F.relu(off_diag - 0.35).pow(2).mean()
+            loss_debate = loss_debate + loss_orth
 
-        # 4. Edge-of-Chaos Criticality Homeostasis
+        if "hyp_pos_seq" in outputs and outputs["hyp_pos_seq"].shape[2] >= 2:
+            # Encourage hypotheses to inspect distinct spatial regions (non-redundant glances)
+            pos_last = outputs["hyp_pos_seq"][:, -1].float()  # [B, M, 2]
+            m = pos_last.shape[1]
+            diff = pos_last.unsqueeze(2) - pos_last.unsqueeze(1)  # [B, M, M, 2]
+            pdist = (diff.pow(2).sum(dim=-1) + 1e-6).sqrt()
+            eye = torch.eye(m, device=device, dtype=torch.bool).unsqueeze(0)
+            off_d = pdist.masked_select(~eye)
+            loss_spread = F.relu(0.22 - off_d).mean()
+            loss_debate = loss_debate + 0.50 * loss_spread
+
+        if t_steps >= 2:
+            loss_mono = F.relu(ce_mat[:, 1:] - ce_mat[:, :-1].detach() + 0.015).mean()
+            loss_debate = loss_debate + 0.40 * loss_mono
+
+        # 5. Edge-of-Chaos Criticality Homeostasis
         delta_seq = outputs["delta_norm_seq"].float()
-        loss_crit = (F.relu(0.15 - delta_seq).pow(2) + F.relu(delta_seq - 0.75).pow(2)).mean()
+        loss_crit = (F.relu(0.12 - delta_seq).pow(2) + F.relu(delta_seq - 0.80).pow(2)).mean()
 
         w_pc = self.pc_weight if pc_weight_override is None else pc_weight_override
         w_gaze = self.gaze_weight if gaze_weight_override is None else gaze_weight_override
+        w_meta = self.metabolic_weight if metabolic_weight_override is None else metabolic_weight_override
 
-        total = loss_sup + w_pc * loss_pc + w_gaze * loss_gaze + self.crit_weight * loss_crit
+        total = (
+            loss_sup
+            + w_pc * loss_pc
+            + w_gaze * loss_debate
+            + self.crit_weight * loss_crit
+            + w_meta * loss_metabolic
+        )
         return total, {
             "loss_total": total.detach(),
             "loss_cls": loss_cls.detach(),
+            "loss_s1": loss_s1.detach(),
             "loss_kd": loss_kd.detach(),
             "loss_pc": loss_pc.detach(),
-            "loss_gaze": loss_gaze.detach(),
+            "loss_gaze": loss_debate.detach(),
             "loss_crit": loss_crit.detach(),
+            "loss_metabolic": loss_metabolic.detach(),
+            "expected_ticks": loss_metabolic.detach(),
             "ce_t1": ce_mat[:, 0].mean().detach(),
             "ce_tlast": ce_mat[:, -1].mean().detach(),
             "free_energy": spatial_fe.detach(),

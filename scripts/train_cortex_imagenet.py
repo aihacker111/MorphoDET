@@ -162,27 +162,31 @@ def main() -> None:
     parser.add_argument("--img-size", type=int, default=224)
     parser.add_argument("--num-classes", type=int, default=1000)
 
-    # Optimization & Schedule
+    # Optimization & Schedule (v5: Sqrt-scaled RepNeXt defaults for bs=512 + channels_last)
     parser.add_argument("--epochs", type=int, default=300)
-    parser.add_argument("--phase1-epochs", type=int, default=10, help="Embryonic sensory self-org phase epochs")
+    parser.add_argument("--phase1-epochs", type=int, default=15, help="Embryonic deep-thinking phase (metabolic=0)")
     parser.add_argument("--cooldown-epochs", type=int, default=15, help="Final clean-aug consolidation epochs")
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--grad-accum", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=3e-3)
-    parser.add_argument("--cycle-lr-scale", type=float, default=-1.0, help="Recurrent cycle.* LR mult (-1 = auto 1/sqrt(T))")
+    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--cycle-lr-scale", type=float, default=0.60, help="Recurrent cycle.* LR mult (-1 = auto 1/sqrt(T))")
     parser.add_argument("--warmup-epochs", type=int, default=5)
     parser.add_argument("--warmup-lr", type=float, default=1e-6)
     parser.add_argument("--min-lr", type=float, default=1e-5)
     parser.add_argument("--lr-cooldown-epochs", type=int, default=10)
-    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--weight-decay", type=float, default=0.025)
     parser.add_argument("--drop-rate", type=float, default=-1.0, help="Classifier dropout (-1 = preset)")
     parser.add_argument("--grad-clip", type=float, default=3.0)
     parser.add_argument("--label-smoothing", type=float, default=0.1)
 
-    # Living-Brain Objectives & Augmentation
-    parser.add_argument("--pc-weight", type=float, default=0.08, help="Self-supervised Predictive Coding weight")
-    parser.add_argument("--gaze-weight", type=float, default=0.04, help="Active Gaze diversity & info-gain weight")
+    # Living-Brain v5 Objectives & Augmentation
+    parser.add_argument("--pc-weight", type=float, default=0.06, help="Self-supervised Predictive Falsification + VFE weight")
+    parser.add_argument("--gaze-weight", type=float, default=0.04, help="Multi-Hypothesis diversity, spread & monotonic gain")
     parser.add_argument("--crit-weight", type=float, default=0.02, help="Edge-of-chaos criticality homeostasis weight")
+    parser.add_argument("--metabolic-weight", type=float, default=0.008, help="Safe metabolic compute cost beta * E[T|x]")
+    parser.add_argument("--s1-aux-weight", type=float, default=0.12, help="System-1 auxiliary bootstrap loss weight")
+    parser.add_argument("--val-halt-thresh", type=float, default=0.0, help="Adaptive PonderNet halt threshold at val (0 = full T)")
+    parser.add_argument("--no-channels-last", action="store_true", help="Disable NHWC channels_last Tensor Core optimization")
     parser.add_argument("--mixup-alpha", type=float, default=0.2)
     parser.add_argument("--cutmix-alpha", type=float, default=1.0)
     parser.add_argument("--mixup-prob", type=float, default=-1.0, help="MixUp/CutMix prob (-1 = 0.0 w/ OfflineKD else 0.5)")
@@ -311,7 +315,10 @@ def main() -> None:
     if args.drop_rate >= 0.0:
         cfg.drop_rate = args.drop_rate
 
+    use_channels_last = (not args.no_channels_last) and device.type == "cuda"
     model = ActiveCortexNet(config=cfg, num_classes=num_classes).to(device)
+    if use_channels_last:
+        model = model.to(memory_format=torch.channels_last)
     ema = None if args.no_ema else ModelEMA(model, decay=args.ema_decay)
 
     has_offline_kd = bool(getattr(train_ds, "has_offline_logits", False)) and args.distill_alpha > 0.0
@@ -319,6 +326,8 @@ def main() -> None:
         pc_weight=args.pc_weight,
         gaze_weight=args.gaze_weight,
         crit_weight=args.crit_weight,
+        metabolic_weight=args.metabolic_weight,
+        s1_aux_weight=args.s1_aux_weight,
         label_smoothing=args.label_smoothing,
         distill_alpha=args.distill_alpha if has_offline_kd else 0.0,
         distill_temp=args.distill_temp,
@@ -432,6 +441,7 @@ def main() -> None:
                 inductor_cfg.triton.mix_order_reduction = False
         except Exception:
             pass
+        # Compile System-1 retina & System-2 cycle cleanly while keeping dynamic halting loop graph-break-free!
         return torch.compile(model, mode="default")
 
     train_model = _build_runner()
@@ -439,10 +449,11 @@ def main() -> None:
 
     ra_tag = f"ON:N={ra_ops_active},M={args.ra_magnitude:.1f}" if ra_ops_active > 0 else "OFF"
     hdr_msg = (
-        f"Training Active Living Cortex ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"Training Active Living Cortex v5 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| total={model.total_parameter_count():,d} | GFLOPs={init_gflops:.3f} "
         f"| img={args.img_size} | bs={eff_bs} | classes={num_classes} "
-        f"| CycleLR={cycle_lr_scale:.2f}x | OfflineKD={'ON:' + str(args.distill_alpha) if has_offline_kd else 'OFF'} "
+        f"| CycleLR={cycle_lr_scale:.2f}x | NHWC={'ON' if use_channels_last else 'OFF'} "
+        f"| OfflineKD={'ON:' + str(args.distill_alpha) if has_offline_kd else 'OFF'} "
         f"| RandAug={ra_tag} | 3Aug={args.three_aug_prob} "
         f"| Compile={'ON' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
         f"| {cfg.summary()}"
@@ -502,6 +513,8 @@ def main() -> None:
             images = batch[0].to(device, non_blocking=pin)
             if use_gpu_aug:
                 images = gpu_aug(images, is_train=True)
+            if use_channels_last:
+                images = images.to(memory_format=torch.channels_last)
             targets = batch[1].to(device, non_blocking=pin)
             t_idx = batch[2].to(device, non_blocking=pin) if len(batch) == 4 else None
             t_val = batch[3].to(device, non_blocking=pin) if len(batch) == 4 else None
@@ -518,6 +531,15 @@ def main() -> None:
                 prob=mix_prob,
                 label_smoothing=args.label_smoothing,
             )
+            if use_channels_last:
+                images_in = images_in.to(memory_format=torch.channels_last)
+
+            # Delay metabolic compute penalty until after EMBRYONIC phase so deep thinking matures first!
+            if phase_name == "EMBRYONIC":
+                meta_w = 0.0
+            else:
+                ramp_ep = min(1.0, float(max(1, epoch - args.phase1_epochs)) / 15.0)
+                meta_w = args.metabolic_weight * ramp_ep
 
             # Never apply single-image offline teacher logits to MixUp/CutMix-blended batches!
             use_kd_step = has_offline_kd and (not used_mix)
@@ -529,6 +551,7 @@ def main() -> None:
                     teacher_idx=t_idx if use_kd_step else None,
                     teacher_val=t_val if use_kd_step else None,
                     pc_weight_override=args.pc_weight * pc_mult,
+                    metabolic_weight_override=meta_w,
                 )
                 loss_scaled = loss_total / float(grad_accum)
 
@@ -591,11 +614,11 @@ def main() -> None:
         train_loss = float(running_loss_t.item()) / max(actual_steps, 1)
         train_pc = float(running_pc_t.item()) / max(actual_steps, 1)
 
-        # Validation: track BOTH tick-1 (fast gist) and final tick-T (living thought) + R_sync!
+        # Validation: track tick-1, final tick-T, adaptive E[T], and Kuramoto R_sync!
         eval_model = ema.ema if ema is not None else model
         eval_model.eval()
         top1_c, top1_t1_c, top5_c, tot_v = 0, 0, 0, 0
-        vloss_sum, rsync_sum = 0.0, 0.0
+        vloss_sum, rsync_sum, eticks_sum = 0.0, 0.0, 0.0
         k5 = min(5, num_classes)
         val_log_interval = 10 if num_val_batches >= 50 else 1
 
@@ -604,10 +627,16 @@ def main() -> None:
                 images = batch[0].to(device, non_blocking=pin)
                 if use_gpu_aug:
                     images = gpu_aug(images, is_train=False)
+                if use_channels_last:
+                    images = images.to(memory_format=torch.channels_last)
                 targets = batch[1].to(device, non_blocking=pin)
 
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    v_out = eval_model(images, num_ticks=active_ticks, return_all=True)
+                    v_out = eval_model.forward_living(
+                        images,
+                        num_ticks=active_ticks,
+                        halt_thresh=args.val_halt_thresh,
+                    )
                     logits = v_out["logits"]
                     logits_t1 = v_out["logits_seq"][:, 0, :]
                     vloss = F.cross_entropy(logits.float(), targets)
@@ -615,6 +644,7 @@ def main() -> None:
                 bs_cur = int(targets.numel())
                 vloss_sum += float(vloss.item()) * bs_cur
                 rsync_sum += float(v_out["order_param_seq"][:, -1].float().mean().item()) * bs_cur
+                eticks_sum += float(v_out["expected_ticks"].float().mean().item()) * bs_cur
 
                 _, topk_pred = logits.topk(k5, dim=1, largest=True, sorted=True)
                 ck = topk_pred.eq(targets.unsqueeze(1))
@@ -637,6 +667,7 @@ def main() -> None:
         val_top5 = top5_c / max(tot_v, 1)
         val_loss = vloss_sum / max(tot_v, 1)
         val_rsync = rsync_sum / max(tot_v, 1)
+        val_eticks = eticks_sum / max(tot_v, 1)
 
         dt = time.perf_counter() - t0
         done_ep = max(1, epoch - start_epoch + 1)
@@ -654,7 +685,7 @@ def main() -> None:
             f"lr={ep_lr:.2e} | loss={train_loss:.4f} | pc={train_pc:.3f} | val_loss={val_loss:.4f} | "
             f"Top1={val_top1*100:.2f}% (t1={val_top1_t1*100:.1f}%, {think_gain*100:+.1f}%) | "
             f"Top5={val_top5*100:.2f}% | Best={best_top1*100:.2f}% | "
-            f"R={val_rsync:.2f} | params={ep_params:,d} ({init_gflops:.3f}G)"
+            f"R={val_rsync:.2f} | E[T]={val_eticks:.2f} | params={ep_params:,d} ({init_gflops:.3f}G)"
         )
         print(f"{prefix}{ep_line}{eol}", flush=True)
         _append_log(f"{ep_line} | {phase_name} T={active_ticks}")

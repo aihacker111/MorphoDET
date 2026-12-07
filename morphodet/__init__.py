@@ -1,31 +1,37 @@
-"""MorphoDet: Active Living Cortex — First-Principles Autonomous Brain-Inspired Vision."""
+"""MorphoDet: Active Living Cortex v5 — Dual-System Multi-Hypothesis Debate Brain."""
 
 from morphodet.brain import (
     ActiveCortexDetector,
     ActiveCortexNet,
     FoveatedRetina,
-    InferotemporalVotingCortex,
     KuramotoOscillatorSheet,
     LivingCortexConfig,
     LivingCortexLoss,
     LivingCorticalCycle,
+    MultiHypothesisDebateCortex,
+    PonderHaltingGate,
     PyramidalCorticalColumn,
     RMSNorm2d,
-    ThalamocorticalGazeController,
+    SinusoidalTimeFiLM,
     TripartiteLivingMemory,
+    apply_2d_rope,
+    build_2d_rope_freqs,
 )
 
-__version__ = "3.0.0"
+__version__ = "5.0.0"
 
 __all__ = [
     "LivingCortexConfig",
     "RMSNorm2d",
     "FoveatedRetina",
-    "InferotemporalVotingCortex",
+    "build_2d_rope_freqs",
+    "apply_2d_rope",
+    "SinusoidalTimeFiLM",
     "KuramotoOscillatorSheet",
     "TripartiteLivingMemory",
     "PyramidalCorticalColumn",
-    "ThalamocorticalGazeController",
+    "MultiHypothesisDebateCortex",
+    "PonderHaltingGate",
     "LivingCorticalCycle",
     "LivingCortexLoss",
     "ActiveCortexNet",

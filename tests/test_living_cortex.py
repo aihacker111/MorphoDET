@@ -1,4 +1,4 @@
-"""Mathematical, biological, and systems verification suite for Active Living Cortex."""
+"""Mathematical, biological, and systems verification suite for Active Living Cortex v5."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from morphodet.brain import (
     ActiveCortexNet,
     LivingCortexConfig,
     LivingCortexLoss,
+    apply_2d_rope,
+    build_2d_rope_freqs,
 )
 
 
@@ -24,7 +26,8 @@ def _tiny_cfg(num_ticks: int = 4) -> LivingCortexConfig:
         cortical_dim=64,
         it_dim=96,
         cortical_grid=8,
-        fovea_grid=4,
+        fovea_topk=16,
+        num_hypotheses=4,
         cortex_kernel_size=5,
         it_num_heads=4,
         num_osc_groups=4,
@@ -33,6 +36,7 @@ def _tiny_cfg(num_ticks: int = 4) -> LivingCortexConfig:
         mem_key_dim=16,
         mem_val_dim=16,
         num_ticks=num_ticks,
+        max_ticks=6,
         det_channels=48,
         num_agents=32,
         agent_steps=2,
@@ -40,11 +44,11 @@ def _tiny_cfg(num_ticks: int = 4) -> LivingCortexConfig:
 
 
 def test_presets_shapes_json_and_efficiency():
-    """Verify all tier presets (pico, nano, small), JSON round-trip, and strict param/GFLOPs budgets."""
+    """Verify v5 tier presets (pico, nano, small), JSON round-trip, and strict fast param/GFLOPs budgets."""
     for tier, max_params, max_gflops in [
-        ("pico", 2_420_000, 1.35),
-        ("nano", 4_000_000, 2.2),
-        ("small", 6_000_000, 4.0),
+        ("pico", 2_850_000, 0.72),
+        ("nano", 4_300_000, 1.15),
+        ("small", 6_500_000, 1.95),
     ]:
         cfg = LivingCortexConfig.preset(tier)
         cfg2 = LivingCortexConfig.from_json(cfg.to_json())
@@ -63,13 +67,35 @@ def test_presets_shapes_json_and_efficiency():
             assert torch.isfinite(logits).all()
 
 
+def test_2d_continuous_rope_exact_relative_geometry():
+    """Verify 2D Continuous RoPE preserves vector norms and depends strictly on relative displacement (p_j - p_i)."""
+    torch.manual_seed(0)
+    b, h, n, dh = 2, 4, 12, 32
+    freqs = build_2d_rope_freqs(dh)
+    q = torch.randn(b, h, n, dh)
+    k = torch.randn(b, h, n, dh)
+    coords = torch.rand(b, n, 2) * 1.4 - 0.7
+    shift = torch.tensor([[[0.23, -0.31]]])
+
+    q_rot1 = apply_2d_rope(q, coords, freqs)
+    k_rot1 = apply_2d_rope(k, coords, freqs)
+    q_rot2 = apply_2d_rope(q, coords + shift, freqs)
+    k_rot2 = apply_2d_rope(k, coords + shift, freqs)
+
+    # Exact orthogonal norm preservation
+    assert torch.allclose(q_rot1.norm(dim=-1), q.norm(dim=-1), atol=1e-5)
+    # Exact translation-invariant relative inner products <RoPE(q_i, p_i+dp), RoPE(k_j, p_j+dp)>
+    sim1 = torch.matmul(q_rot1, k_rot1.transpose(-2, -1))
+    sim2 = torch.matmul(q_rot2, k_rot2.transpose(-2, -1))
+    assert torch.allclose(sim1, sim2, atol=1e-4), f"Max RoPE shift error: {(sim1 - sim2).abs().max().item()}"
+
+
 def test_end_to_end_differentiability_all_organs():
-    """Verify gradients flow cleanly into Retina (periph+fovea), Cortex (Basal+Apical),
-    Kuramoto frequencies, Fast Memory, and differentiable Thalamus active gaze."""
+    """Verify finite non-zero gradients flow cleanly into every v5 System-1 & System-2 organ."""
     torch.manual_seed(0)
     cfg = _tiny_cfg(num_ticks=4)
     model = ActiveCortexNet(config=cfg, num_classes=10)
-    criterion = LivingCortexLoss(pc_weight=0.25, gaze_weight=0.1, crit_weight=0.05)
+    criterion = LivingCortexLoss(pc_weight=0.20, gaze_weight=0.10, crit_weight=0.05, metabolic_weight=0.02)
 
     x = torch.randn(2, 3, 96, 96)
     y = torch.tensor([2, 7], dtype=torch.long)
@@ -81,24 +107,44 @@ def test_end_to_end_differentiability_all_organs():
         assert torch.isfinite(v), f"Non-finite loss part {k}: {v}"
     loss.backward()
 
-    # Check every major brain organ receives finite non-zero gradients
     organ_checks = {
         "v1_retina": model.retina.v1_stage[0].conv.weight.grad,
         "v2_retina": model.retina.v2_stage[0].conv.weight.grad,
-        "fovea_zoom": model.retina.fovea_fuse[0].weight.grad,
+        "fine_detail_cache": model.retina.fine_detail_net[0].weight.grad,
+        "s1_salience": model.retina.s1_salience_head[0].weight.grad,
+        "s1_classifier": model.s1_classifier.weight.grad,
         "v4_basal": model.cycle.cortex.basal_dw.weight.grad,
-        "it_voting_q": model.cycle.it_cortex.q_proj.weight.grad,
-        "it_topdown": model.cycle.it_cortex.td_bridge[0].weight.grad,
+        "debate_fovea_q": model.cycle.debate.fov_q.weight.grad,
+        "debate_falsify": model.cycle.debate.falsify_pred[0].weight.grad,
+        "debate_joint_sdpa": model.cycle.debate.debate_qkv.weight.grad,
+        "it_topdown": model.cycle.debate.td_bridge[0].weight.grad,
         "kuramoto_omega": model.cycle.kuramoto.omega_raw.grad,
         "fast_memory_k": model.cycle.memory.k_proj.weight.grad,
-        "thalamus_gaze": model.cycle.thalamus.salience_conv[0].weight.grad,
-        "theta_gamma_time": model.cycle.time_v4_scale.grad,
+        "sinusoidal_time_film": model.cycle.time_film.mlp[-1].weight.grad,
+        "ponder_halt_gate": model.cycle.halt_gate.net[-1].weight.grad,
         "classifier": model.classifier.weight.grad,
     }
     for name, grad in organ_checks.items():
         assert grad is not None, f"Missing gradient in {name}"
         assert torch.isfinite(grad).all(), f"Non-finite gradient in {name}"
         assert grad.abs().sum().item() > 0.0, f"Zero gradient in {name}"
+
+
+def test_asymmetric_high_res_fovea_exclusivity():
+    """Verify the exclusive high-frequency detail cache F_fine causally alters System 2 predictions."""
+    torch.manual_seed(4)
+    cfg = _tiny_cfg(num_ticks=3)
+    model = ActiveCortexNet(config=cfg, num_classes=10).eval()
+    x = torch.randn(2, 3, 96, 96)
+
+    with torch.no_grad():
+        out_full = model.forward_living(x, num_ticks=3, disable_fovea=False, return_hyp_logits=True)
+        out_nofov = model.forward_living(x, num_ticks=3, disable_fovea=True)
+
+    diff = (out_full["logits"] - out_nofov["logits"]).abs().mean().item()
+    assert diff > 1e-3, f"Fovea detail cache had negligible effect: diff={diff:.6f}"
+    assert out_full["hyp_logits_seq"].shape == (2, 3, cfg.num_hypotheses, 10)
+    assert out_full["fovea_coords_seq"].shape == (2, 3, cfg.fovea_topk, 2)
 
 
 def test_kuramoto_hypersphere_invariance_long_horizon():
@@ -111,7 +157,7 @@ def test_kuramoto_hypersphere_invariance_long_horizon():
     with torch.no_grad():
         out = model.forward_living(x, num_ticks=24)
 
-    phi = out["phi"]  # [B, G*D, H, W]
+    phi = out["phi"]
     b, _, h, w = phi.shape
     phi_g = phi.view(b, cfg.num_osc_groups, cfg.osc_dim, h, w)
     norms = phi_g.norm(p=2, dim=2)
@@ -122,8 +168,7 @@ def test_kuramoto_hypersphere_invariance_long_horizon():
 
 
 def test_zero_backprop_streaming_fast_memory_contraction():
-    """Verify Tripartite Fast Memory M_t stays strictly bounded over a 40-image test-time
-    stream with ZERO backprop & ZERO labels, and responds more strongly to surprise."""
+    """Verify Tripartite Fast Memory M_t stays bounded over a 40-image zero-backprop stream."""
     torch.manual_seed(42)
     cfg = _tiny_cfg(num_ticks=3)
     model = ActiveCortexNet(config=cfg, num_classes=10).eval()
@@ -141,35 +186,37 @@ def test_zero_backprop_streaming_fast_memory_contraction():
     assert max(norms) > 0.01, "Fast memory failed to store any episodic state!"
     assert max(norms) < 50.0, f"Fast memory exploded over streaming horizon: max norm={max(norms)}"
 
-    # Verify three-factor Dopamine surprise sensitivity: larger surprise -> larger delta ||M_next - lam*M||
     with torch.no_grad():
         m0 = model.cycle.memory.init_memory(2, torch.device("cpu"))
         h = torch.randn(2, cfg.concept_dim)
-        fv = torch.randn(2, cfg.cortical_dim)
+        fv = torch.randn(2, cfg.concept_dim)
         m_low, _ = model.cycle.memory.update(m0, h, fv, dopamine=torch.tensor([0.1, 0.1]))
         m_high, _ = model.cycle.memory.update(m0, h, fv, dopamine=torch.tensor([0.95, 0.95]))
         assert m_high.norm().item() > m_low.norm().item() * 2.0
 
 
-def test_autonomous_early_halting_and_variable_ticks():
-    """Verify Test-Time Compute Scaling (variable T) and autonomous certainty-based early halting."""
+def test_pondernet_adaptive_halting_and_variable_ticks():
+    """Verify exact PonderNet stopping probabilities sum to 1 and trigger genuine dynamic early halting."""
     torch.manual_seed(11)
     cfg = _tiny_cfg(num_ticks=6)
     model = ActiveCortexNet(config=cfg, num_classes=10).eval()
     x = torch.randn(2, 3, 96, 96)
 
     with torch.no_grad():
-        # Force high certainty on a known class so halting triggers early
-        model.classifier.bias.fill_(-10.0)
-        model.classifier.bias[0] = 15.0
-        out_halt = model.forward_living(x, num_ticks=8, halt_thresh=0.80, min_halt_ticks=2)
-        assert out_halt["ticks_used"] == 2
-        assert out_halt["logits_seq"].shape == (2, 2, 10)
-
-        # Disabled halting runs full T=10 ticks cleanly
+        # Full run checks exact probability simplex sum(p_halt) == 1.0
         out_full = model.forward_living(x, num_ticks=10, halt_thresh=0.0)
         assert out_full["ticks_used"] == 10
         assert out_full["logits_seq"].shape == (2, 10, 10)
+        p_sum = out_full["halt_probs_seq"].sum(dim=1)
+        assert torch.allclose(p_sum, torch.ones_like(p_sum), atol=1e-5)
+        assert (out_full["expected_ticks"] >= 1.0).all() and (out_full["expected_ticks"] <= 10.0 + 1e-4).all()
+
+        # High halt probability triggers immediate early exit at min_halt_ticks=2
+        model.cycle.halt_gate.net[-1].bias.fill_(8.0)
+        out_halt = model.forward_living(x, num_ticks=8, halt_thresh=0.85, min_halt_ticks=2)
+        assert out_halt["ticks_used"] == 2
+        assert out_halt["logits_seq"].shape == (2, 2, 10)
+        assert torch.allclose(out_halt["halt_probs_seq"].sum(dim=1), torch.ones(2), atol=1e-5)
 
 
 def test_cortical_lesion_self_healing():
@@ -185,18 +232,17 @@ def test_cortical_lesion_self_healing():
 
     assert torch.isfinite(lesioned["u"]).all()
     assert torch.isfinite(lesioned["logits"]).all()
-    # Cortical field RMS energy recovers close to healthy range after 4 healing ticks
     h_rms = healthy["u"].pow(2).mean().sqrt().item()
     l_rms = lesioned["u"].pow(2).mean().sqrt().item()
     assert 0.5 * h_rms <= l_rms <= 1.5 * h_rms, f"Lesion failed to stabilize: healthy={h_rms:.3f}, healed={l_rms:.3f}"
 
 
 def test_living_loss_convergence_and_kd():
-    """Verify LivingCortexLoss (with offline KD) optimizes cleanly and reduces loss."""
+    """Verify v5 LivingCortexLoss (PonderNet + Metabolic + Falsification + KD) reduces loss smoothly."""
     torch.manual_seed(123)
     cfg = _tiny_cfg(num_ticks=4)
     model = ActiveCortexNet(config=cfg, num_classes=8)
-    criterion = LivingCortexLoss(pc_weight=0.2, gaze_weight=0.08, crit_weight=0.03, distill_alpha=0.5)
+    criterion = LivingCortexLoss(pc_weight=0.15, gaze_weight=0.06, crit_weight=0.03, metabolic_weight=0.01, distill_alpha=0.5)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
 
     x = torch.randn(4, 3, 96, 96)
@@ -225,11 +271,11 @@ def test_imagenet_to_coco_backbone_transfer_and_bf16():
     det = ActiveCortexDetector(config=cfg, num_classes=80)
 
     miss, unexp = det.brain.load_backbone_state_dict(clf.backbone_state_dict(), strict=False)
-    # Only classifier/readout_norm belong to the classification head
-    assert all(k.startswith(("classifier.", "readout_norm.")) for k in miss), f"Unexpected missing keys: {miss}"
+    assert all(k.startswith(("classifier.", "readout_norm.", "s1_classifier.", "s1_norm.")) for k in miss), (
+        f"Unexpected missing keys: {miss}"
+    )
     assert len(unexp) == 0, f"Unexpected keys: {unexp}"
 
-    # Verify BF16 autocast stability on CPU (catches any BF16 norm/einsum/grid_sample dtype bugs!)
     x = torch.randn(2, 3, 96, 96)
     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
         out = clf(x, return_all=True)
@@ -301,53 +347,6 @@ def test_vfe_precision_collapse_impossible():
     assert (vfe_blind > vfe_sharp + 1.0).all(), f"Expected VFE blindness penalty: blind={vfe_blind}, sharp={vfe_sharp}"
 
 
-def test_retinotopic_fovea_preserves_internal_spatial_structure():
-    """Verify exact inverse retinotopic warp preserves distinct top vs bottom features inside fovea."""
-    torch.manual_seed(1)
-    cfg = _tiny_cfg(num_ticks=2)
-    retina = ActiveCortexNet(config=cfg, num_classes=10).retina.eval()
-
-    img = torch.zeros(1, 3, 96, 96)
-    img[:, 0, :48, :] = 2.0
-    img[:, 2, 48:, :] = -2.0
-    gaze = torch.tensor([[0.0, 0.0, 0.60]])
-
-    with torch.no_grad():
-        vbuf = retina.encode_visual_buffer(img)
-        _, splat, _ = retina.attend_fovea(vbuf["v1"], vbuf["v2"], gaze)
-
-    top_patch = splat[:, :, 2:4, 2:6].mean(dim=(-2, -1))
-    bot_patch = splat[:, :, 4:6, 2:6].mean(dim=(-2, -1))
-    diff = (top_patch - bot_patch).norm().item()
-    assert diff > 0.20, f"Fovea warp lost internal spatial structure! diff={diff:.4f}"
-
-
-def test_smooth_gaze_tracks_dominant_surprise_peak():
-    """Verify smooth C^infty gaze policy steers cleanly toward a high-surprise region
-    and respects the inner coordinate clamp [-0.82, 0.82] (no corner thrashing)."""
-    torch.manual_seed(2)
-    cfg = _tiny_cfg(num_ticks=2)
-    thal = ActiveCortexNet(config=cfg, num_classes=10).cycle.thalamus.eval()
-
-    g = cfg.cortical_grid
-    u = torch.zeros(1, cfg.cortical_dim, g, g)
-    concept = torch.zeros(1, cfg.concept_dim)
-    sync_map = torch.ones(1, 1, g, g)
-    ior = torch.zeros(1, 1, g, g)
-
-    # Strong surprise peak in the bottom-right quadrant
-    surprise = torch.zeros(1, 1, g, g)
-    surprise[:, :, g - 2, g - 2] = 50.0
-
-    with torch.no_grad():
-        thal.w_surprise.fill_(3.0)
-        next_gaze, _ = thal(u, concept, surprise, sync_map, ior)
-
-    cx, cy = float(next_gaze[0, 0]), float(next_gaze[0, 1])
-    assert cx > 0.35 and cy > 0.35, f"Gaze did not track bottom-right surprise peak: ({cx:.3f}, {cy:.3f})"
-    assert abs(cx) <= 0.82 + 1e-5 and abs(cy) <= 0.82 + 1e-5
-
-
 def test_single_tick_final_memory_receives_gradient():
     """Verify causal Predict -> Update -> Read order ensures even T=1 final tick reads M_1."""
     torch.manual_seed(3)
@@ -367,7 +366,7 @@ def test_single_tick_final_memory_receives_gradient():
 
 
 def test_gpu_vectorized_rand_augment():
-    """Verify GPU-vectorized RandAugment (rand-m9-mstd0.5-inc1) preserves shape, finiteness, and cool-down."""
+    """Verify GPU-vectorized RandAugment preserves shape, finiteness, and cool-down."""
     from morphodet.data.imagenet import GPUImageNetAugmenter
 
     torch.manual_seed(7)
@@ -388,30 +387,28 @@ def test_gpu_vectorized_rand_augment():
     assert torch.isfinite(y_train).all() and torch.isfinite(y_val).all()
     assert not torch.allclose(y_train, y_val), "RandAugment train output should differ from clean val!"
 
-    # Cool-down disables all random augmentations -> matches clean val exactly
     aug.set_augment(color_jitter=0.0, three_aug_prob=0.0, random_erase_prob=0.0, ra_num_ops=0)
     y_cool = aug(x_u8, is_train=True)
     assert torch.allclose(y_cool, y_val, atol=1e-5)
 
 
 def test_lyapunov_bounded_state_at_T32():
-    """Verify Lyapunov-contractive damped ODE bounds u_t and h_t even unrolled to T=32 ticks
-    and fovea_net contains zero BatchNorm layers (zero cross-tick running-stat drift)."""
+    """Verify Continuous Sinusoidal Time FiLM + Lyapunov damped ODE bound u, h, hyps even at T=32,
+    and fine_detail_net contains zero BatchNorm layers."""
     torch.manual_seed(17)
     cfg = _tiny_cfg(num_ticks=6)
     model = ActiveCortexNet(config=cfg, num_classes=10).eval()
 
-    # Strictly zero BatchNorm inside recurrent fovea_fuse
-    for m in model.retina.fovea_fuse.modules():
-        assert not isinstance(m, torch.nn.BatchNorm2d), "fovea_fuse must not contain BatchNorm2d!"
+    for m in model.retina.fine_detail_net.modules():
+        assert not isinstance(m, torch.nn.BatchNorm2d), "fine_detail_net must not contain BatchNorm2d!"
+    for m in model.cycle.modules():
+        assert not isinstance(m, torch.nn.BatchNorm2d), "cycle must not contain BatchNorm2d!"
 
     x = torch.randn(2, 3, 96, 96) * 2.0
     with torch.no_grad():
         out = model.forward_living(x, num_ticks=32)
 
-    assert torch.isfinite(out["u"]).all() and torch.isfinite(out["h"]).all()
+    assert torch.isfinite(out["u"]).all() and torch.isfinite(out["h"]).all() and torch.isfinite(out["hyps"]).all()
     assert out["u"].abs().max().item() < 15.0, f"u_32 blew up: {out['u'].abs().max().item()}"
     assert out["h"].abs().max().item() < 32.0, f"h_32 blew up: {out['h'].abs().max().item()}"
-
-
-
+    assert out["hyps"].abs().max().item() < 32.0, f"hyps_32 blew up: {out['hyps'].abs().max().item()}"
