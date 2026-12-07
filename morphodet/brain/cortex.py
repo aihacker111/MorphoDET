@@ -375,9 +375,12 @@ class PyramidalCorticalColumn(nn.Module):
         coincidence = 1.0 + 0.5 * self.apical_gate(u_hat)
         drive = coincidence * basal_lat
 
-        # 5. Pre-Norm Residual ODE Update (identity gradient highway + bounded step size)
-        dt = (0.05 + 0.45 * torch.sigmoid(self.raw_leak)).to(dtype=u_prev.dtype)
-        u_next = u_prev + dt * drive
+        # 5. Lyapunov-Contractive Soft-Bounded Damped Pre-Norm ODE Update:
+        #    u_t = 0.90 * u_{t-1} + dt * 3*tanh(drive/3), dt in (0.05, 0.35)
+        #    Guarantees bounded ||u_t||_inf for ALL T -> infinity while keeping a clean highway!
+        bounded_drive = (3.0 * torch.tanh(drive.float() / 3.0)).to(dtype=u_prev.dtype)
+        dt = (0.05 + 0.30 * torch.sigmoid(self.raw_leak)).to(dtype=u_prev.dtype)
+        u_next = 0.90 * u_prev + dt * bounded_drive
 
         # Track update magnitude ratio for edge-of-chaos criticality monitoring
         delta_norm = (u_next.float() - u_prev.float()).pow(2).mean(dim=(-3, -2, -1)).sqrt()
@@ -628,7 +631,8 @@ class LivingCorticalCycle(nn.Module):
         )
         z_gate = torch.sigmoid(self.it_gate(it_inp))
         h_cand = self.it_cand(it_inp)
-        h_next = h_prev + z_gate * h_cand
+        bounded_cand = (3.0 * torch.tanh(h_cand.float() / 3.0)).to(dtype=h_prev.dtype)
+        h_next = 0.90 * h_prev + z_gate * bounded_cand
 
         # 8. Thalamocortical Active Gaze selection & IOR update
         ior_next = self.cfg.ior_decay * ior_prev.float() + gaze_mask.float()

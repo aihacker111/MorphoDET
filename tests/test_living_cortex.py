@@ -399,3 +399,24 @@ def test_gpu_vectorized_rand_augment():
     assert torch.allclose(y_cool, y_val, atol=1e-5)
 
 
+def test_lyapunov_bounded_state_at_T32():
+    """Verify Lyapunov-contractive damped ODE bounds u_t and h_t even unrolled to T=32 ticks
+    and fovea_net contains zero BatchNorm layers (zero cross-tick running-stat drift)."""
+    torch.manual_seed(17)
+    cfg = _tiny_cfg(num_ticks=6)
+    model = ActiveCortexNet(config=cfg, num_classes=10).eval()
+
+    # Strictly zero BatchNorm inside recurrent fovea_net
+    for m in model.retina.fovea_net.modules():
+        assert not isinstance(m, torch.nn.BatchNorm2d), "fovea_net must not contain BatchNorm2d!"
+
+    x = torch.randn(2, 3, 96, 96) * 2.0
+    with torch.no_grad():
+        out = model.forward_living(x, num_ticks=32)
+
+    assert torch.isfinite(out["u"]).all() and torch.isfinite(out["h"]).all()
+    assert out["u"].abs().max().item() < 15.0, f"u_32 blew up: {out['u'].abs().max().item()}"
+    assert out["h"].abs().max().item() < 32.0, f"h_32 blew up: {out['h'].abs().max().item()}"
+
+
+

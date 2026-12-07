@@ -82,6 +82,51 @@ class _ResV1Block(nn.Module):
         return x + self.bn2(self.pw2(self.act(self.pw1(self.bn1(self.dw(x))))))
 
 
+class _ConvRMSBlock(nn.Module):
+    """Tick-invariant Conv2d + FP32-safe RMSNorm2d + SiLU block for recurrent fovea glimpses."""
+
+    def __init__(
+        self,
+        in_ch: int,
+        out_ch: int,
+        kernel_size: int = 3,
+        stride: int = 1,
+        groups: int = 1,
+    ) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_ch,
+            out_ch,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=kernel_size // 2,
+            groups=groups,
+            bias=False,
+        )
+        self.norm = RMSNorm2d(out_ch)
+        self.act = nn.SiLU(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(self.norm(self.conv(x)))
+
+
+class _ResRMSBlock(nn.Module):
+    """Tick-invariant depthwise-separable residual block (zero BatchNorm drift across ticks)."""
+
+    def __init__(self, channels: int, expand: int = 2) -> None:
+        super().__init__()
+        hidden = channels * expand
+        self.dw = nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False)
+        self.norm1 = RMSNorm2d(channels)
+        self.pw1 = nn.Conv2d(channels, hidden, kernel_size=1, bias=False)
+        self.act = nn.SiLU(inplace=True)
+        self.pw2 = nn.Conv2d(hidden, channels, kernel_size=1, bias=False)
+        self.norm2 = RMSNorm2d(channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.norm2(self.pw2(self.act(self.pw1(self.norm1(self.dw(x))))))
+
+
 class FoveatedRetina(nn.Module):
     """Dual-pathway biological retina: Native-Res V1/V2 Whole-Field Stem + Active High-Res Fovea."""
 
@@ -118,13 +163,14 @@ class FoveatedRetina(nn.Module):
             RMSNorm2d(cortical_dim),
         )
 
-        # 2. High-Acuity Active Fovea Encoder (V1/V2 crisp detail on zoomed local crop)
+        # 2. High-Acuity Active Fovea Encoder (called T times per image -> strictly RMSNorm2d,
+        #    NEVER BatchNorm2d, eliminating cross-tick running-stat drift!)
         self.fovea_net = nn.Sequential(
-            _ConvBNBlock(3, c1, kernel_size=3, stride=2),
-            _ConvBNBlock(c1, c2, kernel_size=3, stride=2),
-            _ResV1Block(c2, expand=2),
-            _ConvBNBlock(c2, cortical_dim, kernel_size=3, stride=2),
-            _ResV1Block(cortical_dim, expand=2),
+            _ConvRMSBlock(3, c1, kernel_size=3, stride=2),
+            _ConvRMSBlock(c1, c2, kernel_size=3, stride=2),
+            _ResRMSBlock(c2, expand=2),
+            _ConvRMSBlock(c2, cortical_dim, kernel_size=3, stride=2),
+            _ResRMSBlock(cortical_dim, expand=2),
             RMSNorm2d(cortical_dim),
         )
 

@@ -104,19 +104,34 @@ def build_lr_lambda(
     return _lr_scale
 
 
-def build_param_groups(model: nn.Module, weight_decay: float) -> list[dict[str, Any]]:
-    """Exclude biases, 1D norm params, Kuramoto frequencies, and scalar neuromodulator gains from WD."""
-    decay, no_decay = [], []
+def build_param_groups(
+    model: nn.Module,
+    base_lr: float,
+    weight_decay: float,
+    cycle_lr_scale: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Separate weight-shared recurrent ``cycle.*`` parameters with 1/sqrt(T) LR scaling.
+
+    Because ``cycle.*`` receives summed gradients across all T ticks per batch, scaling
+    its LR by ~1/sqrt(T) prevents BPTT recurrent instability while keeping retina/head crisp.
+    """
+    fast_decay, fast_no_decay = [], []
+    cyc_decay, cyc_no_decay = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.ndim <= 1 or name.endswith(".bias") or "norm" in name or "omega" in name or "raw_" in name:
-            no_decay.append(p)
+        is_no_decay = p.ndim <= 1 or name.endswith(".bias") or "norm" in name or "omega" in name or "raw_" in name
+        is_cycle = name.startswith("cycle.")
+        if is_cycle:
+            (cyc_no_decay if is_no_decay else cyc_decay).append(p)
         else:
-            decay.append(p)
+            (fast_no_decay if is_no_decay else fast_decay).append(p)
+    cyc_lr = base_lr * cycle_lr_scale
     return [
-        {"params": decay, "weight_decay": weight_decay},
-        {"params": no_decay, "weight_decay": 0.0},
+        {"params": fast_decay, "lr": base_lr, "weight_decay": weight_decay},
+        {"params": fast_no_decay, "lr": base_lr, "weight_decay": 0.0},
+        {"params": cyc_decay, "lr": cyc_lr, "weight_decay": weight_decay},
+        {"params": cyc_no_decay, "lr": cyc_lr, "weight_decay": 0.0},
     ]
 
 
@@ -127,10 +142,10 @@ def compute_developmental_phase(
     cooldown_epochs: int,
     full_ticks: int,
 ) -> Tuple[str, int, float]:
-    """Return ``(phase_name, active_ticks, pc_weight_mult)`` for the 3-phase curriculum."""
+    """Return ``(phase_name, active_ticks, pc_weight_mult)`` with constant T (zero horizon shock)."""
     cooldown_start = max(1, total_epochs - max(0, cooldown_epochs) + 1)
     if phase1_epochs > 0 and epoch <= phase1_epochs:
-        return "EMBRYONIC", max(3, full_ticks - 2), 1.4
+        return "EMBRYONIC", full_ticks, 1.0
     if cooldown_epochs > 0 and epoch >= cooldown_start:
         return "CONSOLIDATION", full_ticks, 0.5
     return "AWAKENING", full_ticks, 1.0
@@ -154,13 +169,14 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--cycle-lr-scale", type=float, default=-1.0, help="Recurrent cycle.* LR mult (-1 = auto 1/sqrt(T))")
     parser.add_argument("--warmup-epochs", type=int, default=5)
     parser.add_argument("--warmup-lr", type=float, default=1e-6)
     parser.add_argument("--min-lr", type=float, default=1e-5)
     parser.add_argument("--lr-cooldown-epochs", type=int, default=10)
     parser.add_argument("--weight-decay", type=float, default=0.02)
     parser.add_argument("--drop-rate", type=float, default=-1.0, help="Classifier dropout (-1 = preset)")
-    parser.add_argument("--grad-clip", type=float, default=5.0)
+    parser.add_argument("--grad-clip", type=float, default=2.0)
     parser.add_argument("--label-smoothing", type=float, default=0.1)
 
     # Living-Brain Objectives & Augmentation
@@ -309,8 +325,9 @@ def main() -> None:
     ).to(device)
 
     use_fused = device.type == "cuda"
+    cycle_lr_scale = args.cycle_lr_scale if args.cycle_lr_scale > 0.0 else (1.0 / math.sqrt(max(1, cfg.num_ticks)))
     optimizer = torch.optim.AdamW(
-        build_param_groups(model, args.weight_decay),
+        build_param_groups(model, base_lr=args.lr, weight_decay=args.weight_decay, cycle_lr_scale=cycle_lr_scale),
         lr=args.lr,
         betas=(0.9, 0.999),
         fused=use_fused,
@@ -425,7 +442,7 @@ def main() -> None:
         f"Training Active Living Cortex ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| total={model.total_parameter_count():,d} | GFLOPs={init_gflops:.3f} "
         f"| img={args.img_size} | bs={eff_bs} | classes={num_classes} "
-        f"| OfflineKD={'ON:' + str(args.distill_alpha) if has_offline_kd else 'OFF'} "
+        f"| CycleLR={cycle_lr_scale:.2f}x | OfflineKD={'ON:' + str(args.distill_alpha) if has_offline_kd else 'OFF'} "
         f"| RandAug={ra_tag} | 3Aug={args.three_aug_prob} "
         f"| Compile={'ON' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
         f"| {cfg.summary()}"
