@@ -1,19 +1,19 @@
-"""Biological Dual-Pathway Eye: Native-Res V1/V2 Retinal Stem + Exact Retinotopic Active Fovea.
+"""Biological Visual Buffer (V1/V2) & Active Retinotopic Foveal Zoom.
 
-  1. Whole-Field V1/V2 Retinal Pathway: Runs directly on the native input resolution
-     (e.g. 224x224 -> 112 -> 56 -> 28 -> 14) with lightweight BatchNorm2d + residual
-     depthwise V1/V2 blocks, providing crisp multi-scale edge/texture/shape features
-     to initialize the 14x14 cortical sheet cleanly from Step 1.
-  2. High-Acuity Active Fovea Pathway: Given a smooth continuous gaze action
-     a_t = (cx, cy, scale), crops a sharp local high-resolution window directly from
-     the raw input image via differentiable affine F.grid_sample, encodes fine-grained
-     part details, and warps the 2D foveal grid onto its exact retinotopic window on
-     the cortical sheet via p_f = (p_c - c) / s.
+Instead of redundantly re-running raw RGB convs T times from scratch, models the
+true primate Retino-Geniculo-Striate pathway:
+  1. Whole-Field V1/V2 Pathway (runs ONCE on native 224x224 with BatchNorm2d + SE):
+     Extracts crisp multi-scale buffers V1 (56x56), V2 (28x28), and initial V4 (14x14).
+  2. Active Foveal Zoom (runs EVERY tick t=1..T with zero BatchNorm drift):
+     Crops a sharp 7x7 high-resolution glimpse directly from the V1 (56x56) and
+     V2 (28x28) visual buffers at gaze a_t = (cx, cy, scale) via differentiable
+     F.grid_sample, fuses fine-grained multi-scale part features with RMSNorm2d,
+     and warps them back onto the exact retinotopic window of the 14x14 V4 sheet.
 """
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Dict, Tuple
 
 import torch
 import torch.nn as nn
@@ -37,8 +37,23 @@ class RMSNorm2d(nn.Module):
         return out.to(dtype=orig_dtype)
 
 
+class _SEBlock(nn.Module):
+    """Lightweight Squeeze-and-Excitation channel attention (biological gain control)."""
+
+    def __init__(self, channels: int, reduction: int = 4) -> None:
+        super().__init__()
+        mid = max(12, channels // reduction)
+        self.fc1 = nn.Conv2d(channels, mid, kernel_size=1)
+        self.fc2 = nn.Conv2d(mid, channels, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        s = x.float().mean(dim=(-2, -1), keepdim=True).to(dtype=x.dtype)
+        w = torch.sigmoid(self.fc2(F.silu(self.fc1(s), inplace=True)))
+        return x * w
+
+
 class _ConvBNBlock(nn.Module):
-    """Fast stationary Conv2d + BatchNorm2d + SiLU block for retinal V1/V2 feature extraction."""
+    """Stationary 1-pass Conv2d + BatchNorm2d + SiLU block for V1/V2 visual buffer."""
 
     def __init__(
         self,
@@ -65,132 +80,102 @@ class _ConvBNBlock(nn.Module):
         return self.act(self.bn(self.conv(x)))
 
 
-class _ResV1Block(nn.Module):
-    """Lightweight depthwise-separable residual block with BatchNorm2d (V1/V2 simple-complex cells)."""
+class _InvertedResSE(nn.Module):
+    """Compact MobileNetV4/ConvNeXt-style inverted residual block with SE & BatchNorm2d."""
 
-    def __init__(self, channels: int, expand: int = 2) -> None:
+    def __init__(self, channels: int, expand: float = 2.0, kernel_size: int = 3) -> None:
         super().__init__()
-        hidden = channels * expand
-        self.dw = nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False)
-        self.bn1 = nn.BatchNorm2d(channels)
+        hidden = int(round(channels * expand))
         self.pw1 = nn.Conv2d(channels, hidden, kernel_size=1, bias=False)
-        self.act = nn.SiLU(inplace=True)
-        self.pw2 = nn.Conv2d(hidden, channels, kernel_size=1, bias=False)
-        self.bn2 = nn.BatchNorm2d(channels)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.bn2(self.pw2(self.act(self.pw1(self.bn1(self.dw(x))))))
-
-
-class _ConvRMSBlock(nn.Module):
-    """Tick-invariant Conv2d + FP32-safe RMSNorm2d + SiLU block for recurrent fovea glimpses."""
-
-    def __init__(
-        self,
-        in_ch: int,
-        out_ch: int,
-        kernel_size: int = 3,
-        stride: int = 1,
-        groups: int = 1,
-    ) -> None:
-        super().__init__()
-        self.conv = nn.Conv2d(
-            in_ch,
-            out_ch,
+        self.bn1 = nn.BatchNorm2d(hidden)
+        self.dw = nn.Conv2d(
+            hidden,
+            hidden,
             kernel_size=kernel_size,
-            stride=stride,
             padding=kernel_size // 2,
-            groups=groups,
+            groups=hidden,
             bias=False,
         )
-        self.norm = RMSNorm2d(out_ch)
-        self.act = nn.SiLU(inplace=True)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.act(self.norm(self.conv(x)))
-
-
-class _ResRMSBlock(nn.Module):
-    """Tick-invariant depthwise-separable residual block (zero BatchNorm drift across ticks)."""
-
-    def __init__(self, channels: int, expand: int = 2) -> None:
-        super().__init__()
-        hidden = channels * expand
-        self.dw = nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False)
-        self.norm1 = RMSNorm2d(channels)
-        self.pw1 = nn.Conv2d(channels, hidden, kernel_size=1, bias=False)
-        self.act = nn.SiLU(inplace=True)
+        self.bn2 = nn.BatchNorm2d(hidden)
+        self.se = _SEBlock(hidden, reduction=4)
         self.pw2 = nn.Conv2d(hidden, channels, kernel_size=1, bias=False)
-        self.norm2 = RMSNorm2d(channels)
+        self.bn3 = nn.BatchNorm2d(channels)
+        self.act = nn.SiLU(inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.norm2(self.pw2(self.act(self.pw1(self.norm1(self.dw(x))))))
+        h = self.act(self.bn1(self.pw1(x)))
+        h = self.se(self.act(self.bn2(self.dw(h))))
+        return x + self.bn3(self.pw2(h))
 
 
 class FoveatedRetina(nn.Module):
-    """Dual-pathway biological retina: Native-Res V1/V2 Whole-Field Stem + Active High-Res Fovea."""
+    """Biological V1/V2 Multi-Scale Visual Buffer + Active Retinotopic Foveal Feature Zoom."""
 
     def __init__(
         self,
-        cortical_dim: int = 128,
-        peripheral_size: int = 56,
-        fovea_size: int = 48,
+        v1_dim: int = 48,
+        v2_dim: int = 96,
+        cortical_dim: int = 192,
         cortical_grid: int = 14,
+        fovea_grid: int = 7,
         fovea_min_scale: float = 0.25,
         fovea_max_scale: float = 0.65,
     ) -> None:
         super().__init__()
+        self.v1_dim = v1_dim
+        self.v2_dim = v2_dim
         self.cortical_dim = cortical_dim
-        self.peripheral_size = peripheral_size
-        self.fovea_size = fovea_size
         self.cortical_grid = cortical_grid
+        self.fovea_grid = fovea_grid
         self.fovea_min_scale = fovea_min_scale
         self.fovea_max_scale = fovea_max_scale
 
-        c1 = max(24, cortical_dim // 4)
-        c2 = max(48, cortical_dim // 2)
-        c3 = max(72, (cortical_dim * 3) // 4)
+        c0 = max(24, v1_dim // 2)
 
-        # 1. Native-Resolution V1/V2 Retinal Stem: 224 -> 112 -> 56 -> 28 -> 14 cortical sheet
-        self.periph_net = nn.Sequential(
-            _ConvBNBlock(3, c1, kernel_size=3, stride=2),
-            _ConvBNBlock(c1, c2, kernel_size=3, stride=2),
-            _ResV1Block(c2, expand=2),
-            _ConvBNBlock(c2, c3, kernel_size=3, stride=2),
-            _ResV1Block(c3, expand=2),
-            _ConvBNBlock(c3, cortical_dim, kernel_size=3, stride=2),
-            _ResV1Block(cortical_dim, expand=2),
+        # 1. Whole-Field V1/V2 Visual Buffer (runs ONCE on 224x224 -> V1@56, V2@28, V4@14)
+        self.v1_stage = nn.Sequential(
+            _ConvBNBlock(3, c0, kernel_size=3, stride=2),
+            _ConvBNBlock(c0, v1_dim, kernel_size=3, stride=2),
+            _InvertedResSE(v1_dim, expand=2.0, kernel_size=3),
+            _InvertedResSE(v1_dim, expand=2.0, kernel_size=5),
+        )
+        self.v2_stage = nn.Sequential(
+            _ConvBNBlock(v1_dim, v2_dim, kernel_size=3, stride=2),
+            _InvertedResSE(v2_dim, expand=2.0, kernel_size=3),
+            _InvertedResSE(v2_dim, expand=2.0, kernel_size=5),
+        )
+        self.v4_init_stage = nn.Sequential(
+            _ConvBNBlock(v2_dim, cortical_dim, kernel_size=3, stride=2),
+            _InvertedResSE(cortical_dim, expand=1.5, kernel_size=5),
             RMSNorm2d(cortical_dim),
         )
 
-        # 2. High-Acuity Active Fovea Encoder (called T times per image -> strictly RMSNorm2d,
-        #    NEVER BatchNorm2d, eliminating cross-tick running-stat drift!)
-        self.fovea_net = nn.Sequential(
-            _ConvRMSBlock(3, c1, kernel_size=3, stride=2),
-            _ConvRMSBlock(c1, c2, kernel_size=3, stride=2),
-            _ResRMSBlock(c2, expand=2),
-            _ConvRMSBlock(c2, cortical_dim, kernel_size=3, stride=2),
-            _ResRMSBlock(cortical_dim, expand=2),
+        # 2. Tick-Invariant Active Fovea Zoom Fusion (strictly RMSNorm2d -> ZERO BatchNorm drift!)
+        #    Fuses high-res V1 (56x56) + V2 (28x28) glimpses at gaze a_t into V4 cortical space
+        fovea_in = v1_dim + v2_dim
+        self.fovea_fuse = nn.Sequential(
+            nn.Conv2d(fovea_in, cortical_dim, kernel_size=1, bias=False),
+            RMSNorm2d(cortical_dim),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(cortical_dim, cortical_dim, kernel_size=3, padding=1, groups=cortical_dim, bias=False),
+            nn.Conv2d(cortical_dim, cortical_dim, kernel_size=1, bias=False),
             RMSNorm2d(cortical_dim),
         )
-
-        # Dual-pooled summary descriptor for IT concept & Predictive Coding expectation
         self.fovea_pool_proj = nn.Sequential(
             nn.Linear(cortical_dim * 2, cortical_dim, bias=False),
             nn.LayerNorm(cortical_dim),
             nn.SiLU(inplace=True),
-            nn.Linear(cortical_dim, cortical_dim),
         )
 
         # Allocentric reference-frame pose embedding for (cx, cy, scale)
         self.pose_embed = nn.Sequential(
-            nn.Linear(3, cortical_dim // 2),
+            nn.Linear(3, max(32, cortical_dim // 4)),
             nn.SiLU(inplace=True),
-            nn.Linear(cortical_dim // 2, cortical_dim),
+            nn.Linear(max(32, cortical_dim // 4), cortical_dim),
         )
 
-        # Precomputed base coordinates in [-1, 1] for differentiable foveal crops & exact inverse warp
-        lin_f = torch.linspace(-1.0, 1.0, fovea_size)
+        # Precomputed base coordinates in [-1, 1] for differentiable foveal zoom & exact inverse warp
+        lin_f = torch.linspace(-1.0, 1.0, fovea_grid)
         fy, fx = torch.meshgrid(lin_f, lin_f, indexing="ij")
         self.register_buffer("fovea_base_grid", torch.stack([fx, fy], dim=-1), persistent=False)
 
@@ -198,38 +183,23 @@ class FoveatedRetina(nn.Module):
         cy, cx = torch.meshgrid(lin_c, lin_c, indexing="ij")
         self.register_buffer("cortical_coords", torch.stack([cx, cy], dim=-1), persistent=False)
 
-    def encode_peripheral(self, images: torch.Tensor) -> torch.Tensor:
-        """Encode native-resolution multi-scale V1/V2 features onto the cortical sheet [B, D, G, G]."""
-        feat = self.periph_net(images)
-        if feat.shape[-2:] != (self.cortical_grid, self.cortical_grid):
-            feat = F.interpolate(
-                feat,
+    def encode_visual_buffer(self, images: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Run whole-field V1/V2 extraction ONCE on native input images.
+
+        Returns dict with ``v1 [B, C1, H/4, W/4]``, ``v2 [B, C2, H/8, W/8]``,
+        and ``v4_init [B, D, G, G]``.
+        """
+        v1 = self.v1_stage(images)
+        v2 = self.v2_stage(v1)
+        v4 = self.v4_init_stage(v2)
+        if v4.shape[-2:] != (self.cortical_grid, self.cortical_grid):
+            v4 = F.interpolate(
+                v4,
                 size=(self.cortical_grid, self.cortical_grid),
                 mode="bilinear",
                 align_corners=False,
             )
-        return feat
-
-    def extract_fovea_crop(self, images: torch.Tensor, gaze: torch.Tensor) -> torch.Tensor:
-        """Extract differentiable high-res foveal crop [B, 3, F, F] at gaze=(cx, cy, scale)."""
-        b = images.shape[0]
-        g = gaze.float()
-        cx = g[:, 0].view(b, 1, 1)
-        cy = g[:, 1].view(b, 1, 1)
-        sc = g[:, 2].clamp(self.fovea_min_scale, self.fovea_max_scale).view(b, 1, 1)
-
-        base = self.fovea_base_grid.float()  # [F, F, 2]
-        gx = cx + sc * base[..., 0].unsqueeze(0)
-        gy = cy + sc * base[..., 1].unsqueeze(0)
-        sample_grid = torch.stack([gx, gy], dim=-1).clamp(-1.0, 1.0).to(dtype=images.dtype)
-
-        return F.grid_sample(
-            images,
-            sample_grid,
-            mode="bilinear",
-            padding_mode="border",
-            align_corners=False,
-        )
+        return {"v1": v1, "v2": v2, "v4_init": v4}
 
     def spatial_gaussian_mask(self, gaze: torch.Tensor, sigma_mult: float = 0.70) -> torch.Tensor:
         """Compute smooth retinotopic Gaussian footprint [B, 1, G, G] for gaze=(cx, cy, scale)."""
@@ -248,25 +218,38 @@ class FoveatedRetina(nn.Module):
 
     def attend_fovea(
         self,
-        images: torch.Tensor,
+        v1: torch.Tensor,
+        v2: torch.Tensor,
         gaze: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run one active foveal glimpse and warp its full 2D spatial map onto the cortical sheet."""
-        b = images.shape[0]
-        crop = self.extract_fovea_crop(images, gaze)
-        fmap = self.fovea_net(crop)  # [B, D, Hf, Wf]
+        """Zoom into crisp V1 (56x56) + V2 (28x28) feature buffers at gaze=(cx, cy, scale)
+        and warp the fused 2D foveal glimpse back onto its exact retinotopic window on V4.
 
-        # Dual pooling (mean + spatial peak) for global IT & predictive-coding summary
-        f_avg = fmap.float().mean(dim=(-2, -1))
-        f_max = fmap.float().amax(dim=(-2, -1))
-        f_vec = self.fovea_pool_proj(torch.cat([f_avg, f_max], dim=-1).to(dtype=fmap.dtype))
-
-        # Exact inverse retinotopic warp from 2D fovea grid -> cortical sheet [B, D, G, G]
+        Returns:
+            ``(fovea_vec [B, D], splat_field [B, D, G, G], gaze_mask [B, 1, G, G])``
+        """
+        b = v1.shape[0]
         g = gaze.float()
         cx = g[:, 0].view(b, 1, 1)
         cy = g[:, 1].view(b, 1, 1)
         sc = g[:, 2].clamp(self.fovea_min_scale, self.fovea_max_scale).view(b, 1, 1)
 
+        # Differentiable foveal glimpse grid in [-1, 1]
+        base = self.fovea_base_grid.float()  # [F, F, 2]
+        gx = cx + sc * base[..., 0].unsqueeze(0)
+        gy = cy + sc * base[..., 1].unsqueeze(0)
+        sample_grid = torch.stack([gx, gy], dim=-1).clamp(-1.0, 1.0).to(dtype=v1.dtype)
+
+        crop_v1 = F.grid_sample(v1, sample_grid, mode="bilinear", padding_mode="border", align_corners=False)
+        crop_v2 = F.grid_sample(v2, sample_grid, mode="bilinear", padding_mode="border", align_corners=False)
+        fmap = self.fovea_fuse(torch.cat([crop_v1, crop_v2], dim=1))  # [B, D, F, F]
+
+        # Dual pooling (mean + spatial peak) for global IT & predictive-coding expectation
+        f_avg = fmap.float().mean(dim=(-2, -1))
+        f_max = fmap.float().amax(dim=(-2, -1))
+        f_vec = self.fovea_pool_proj(torch.cat([f_avg, f_max], dim=-1).to(dtype=fmap.dtype))
+
+        # Exact inverse retinotopic warp from 2D fovea grid -> 14x14 V4 cortical sheet
         coords = self.cortical_coords.float()  # [G, G, 2]
         inv_x = (coords[..., 0].unsqueeze(0) - cx) / sc
         inv_y = (coords[..., 1].unsqueeze(0) - cy) / sc
@@ -280,9 +263,8 @@ class FoveatedRetina(nn.Module):
             align_corners=False,
         )
 
-        # Smooth Gaussian boundary + allocentric pose signal
         mask_f = self.spatial_gaussian_mask(gaze)  # [B, 1, G, G] FP32
         mask = mask_f.to(dtype=fmap.dtype)
         pose_emb = self.pose_embed(gaze.to(dtype=fmap.dtype)).unsqueeze(-1).unsqueeze(-1)
-        splat_field = mask * (warped_fmap + 0.25 * pose_emb)
+        splat_field = mask * (warped_fmap + 0.20 * pose_emb)
         return f_vec, splat_field, mask_f

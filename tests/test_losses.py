@@ -26,11 +26,12 @@ def test_box_roundtrip_and_giou():
 
 def test_matcher_and_criterion_with_empty_and_nonempty_targets():
     cfg = LivingCortexConfig(
-        cortical_dim=48,
-        concept_dim=96,
+        v1_dim=24,
+        v2_dim=48,
+        cortical_dim=64,
+        it_dim=96,
         cortical_grid=8,
-        peripheral_size=32,
-        fovea_size=24,
+        fovea_grid=4,
         num_osc_groups=4,
         osc_dim=4,
         mem_heads=2,
@@ -132,11 +133,12 @@ def test_elementwise_giou_and_crowd_memory_safety():
 
     # 150-object crowd target must bound CDN queries <= 200
     cfg = LivingCortexConfig(
-        cortical_dim=48,
-        concept_dim=96,
+        v1_dim=24,
+        v2_dim=48,
+        cortical_dim=64,
+        it_dim=96,
         cortical_grid=8,
-        peripheral_size=32,
-        fovea_size=24,
+        fovea_grid=4,
         num_osc_groups=4,
         osc_dim=4,
         mem_heads=2,

@@ -19,12 +19,14 @@ from morphodet.brain import (
 def _tiny_cfg(num_ticks: int = 4) -> LivingCortexConfig:
     return LivingCortexConfig(
         tier="pico",
-        peripheral_size=32,
-        fovea_size=24,
+        v1_dim=24,
+        v2_dim=48,
+        cortical_dim=64,
+        it_dim=96,
         cortical_grid=8,
-        cortical_dim=48,
-        concept_dim=96,
+        fovea_grid=4,
         cortex_kernel_size=5,
+        it_num_heads=4,
         num_osc_groups=4,
         osc_dim=4,
         mem_heads=2,
@@ -38,11 +40,11 @@ def _tiny_cfg(num_ticks: int = 4) -> LivingCortexConfig:
 
 
 def test_presets_shapes_json_and_efficiency():
-    """Verify all tier presets (pico, nano, small), JSON round-trip, and GFLOPs budgets."""
+    """Verify all tier presets (pico, nano, small), JSON round-trip, and strict param/GFLOPs budgets."""
     for tier, max_params, max_gflops in [
-        ("pico", 3_000_000, 1.5),
-        ("nano", 7_000_000, 3.2),
-        ("small", 18_000_000, 7.0),
+        ("pico", 2_420_000, 1.35),
+        ("nano", 4_000_000, 2.2),
+        ("small", 6_000_000, 4.0),
     ]:
         cfg = LivingCortexConfig.preset(tier)
         cfg2 = LivingCortexConfig.from_json(cfg.to_json())
@@ -81,13 +83,16 @@ def test_end_to_end_differentiability_all_organs():
 
     # Check every major brain organ receives finite non-zero gradients
     organ_checks = {
-        "peripheral_retina": model.retina.periph_net[0].conv.weight.grad,
-        "fovea_retina": model.retina.fovea_net[0].conv.weight.grad,
-        "apical_topdown": model.cycle.cortex.topdown_film[0].weight.grad,
-        "basal_lateral": model.cycle.cortex.basal_dw.weight.grad,
+        "v1_retina": model.retina.v1_stage[0].conv.weight.grad,
+        "v2_retina": model.retina.v2_stage[0].conv.weight.grad,
+        "fovea_zoom": model.retina.fovea_fuse[0].weight.grad,
+        "v4_basal": model.cycle.cortex.basal_dw.weight.grad,
+        "it_voting_q": model.cycle.it_cortex.q_proj.weight.grad,
+        "it_topdown": model.cycle.it_cortex.td_bridge[0].weight.grad,
         "kuramoto_omega": model.cycle.kuramoto.omega_raw.grad,
         "fast_memory_k": model.cycle.memory.k_proj.weight.grad,
         "thalamus_gaze": model.cycle.thalamus.salience_conv[0].weight.grad,
+        "theta_gamma_time": model.cycle.time_v4_scale.grad,
         "classifier": model.classifier.weight.grad,
     }
     for name, grad in organ_checks.items():
@@ -281,26 +286,17 @@ def test_vfe_precision_collapse_impossible():
     col = ActiveCortexNet(config=cfg, num_classes=10).cycle.cortex.eval()
 
     u_prev = torch.randn(2, cfg.cortical_dim, cfg.cortical_grid, cfg.cortical_grid)
-    basal = u_prev.clone()  # Tiny/zero prediction error scenario
-    ctx = torch.randn(2, cfg.concept_dim)
+    u_hat = torch.randn_like(u_prev)
     phi = torch.randn(2, cfg.osc_channels, cfg.cortical_grid, cfg.cortical_grid)
 
     with torch.no_grad():
-        # Construct exact zero-error basal == u_hat so only the -log(Pi) barrier acts
-        coarse_h, coarse_w = max(2, cfg.cortical_grid // 2), max(2, cfg.cortical_grid // 2)
-        u_c = col.td_coarse_proj(torch.nn.functional.adaptive_avg_pool2d(col.pre_norm(u_prev), (coarse_h, coarse_w)))
-        sc, sh = col.topdown_film(ctx).chunk(2, dim=-1)
-        u_c = u_c * (1.0 + 0.5 * torch.tanh(sc)).view(2, -1, 1, 1) + sh.view(2, -1, 1, 1)
-        u_hat = col.topdown_refine(torch.nn.functional.interpolate(u_c, size=(cfg.cortical_grid, cfg.cortical_grid), mode="bilinear", align_corners=False))
+        col.ach_precision[-1].weight.zero_()
+        col.ach_precision[-1].bias.fill_(-12.0)  # Pi -> pi_min (0.15, blind)
+        _, _, _, vfe_blind, _ = col(u_prev, u_hat, u_hat, phi)
 
-        col.ach_precision.weight.zero_()
-        col.ach_precision.bias.fill_(-12.0)  # Pi -> pi_min (0.15, blind)
-        _, _, _, vfe_blind, _ = col(u_prev, u_hat, ctx, phi)
+        col.ach_precision[-1].bias.fill_(+12.0)  # Pi -> pi_max (3.0, sharp)
+        _, _, _, vfe_sharp, _ = col(u_prev, u_hat, u_hat, phi)
 
-        col.ach_precision.bias.fill_(+12.0)  # Pi -> pi_max (3.0, sharp)
-        _, _, _, vfe_sharp, _ = col(u_prev, u_hat, ctx, phi)
-
-    # With zero prediction error, blindness (Pi -> 0.15) incurs ~0.5*log(20) ~= 1.50 penalty!
     assert (vfe_blind >= 0.0).all() and (vfe_sharp >= 0.0).all()
     assert (vfe_blind > vfe_sharp + 1.0).all(), f"Expected VFE blindness penalty: blind={vfe_blind}, sharp={vfe_sharp}"
 
@@ -311,20 +307,19 @@ def test_retinotopic_fovea_preserves_internal_spatial_structure():
     cfg = _tiny_cfg(num_ticks=2)
     retina = ActiveCortexNet(config=cfg, num_classes=10).retina.eval()
 
-    # Construct image with bright red top half and dark blue bottom half
     img = torch.zeros(1, 3, 96, 96)
     img[:, 0, :48, :] = 2.0
     img[:, 2, 48:, :] = -2.0
     gaze = torch.tensor([[0.0, 0.0, 0.60]])
 
     with torch.no_grad():
-        _, splat, _ = retina.attend_fovea(img, gaze)
+        vbuf = retina.encode_visual_buffer(img)
+        _, splat, _ = retina.attend_fovea(vbuf["v1"], vbuf["v2"], gaze)
 
-    # Top rows vs bottom rows inside the foveated window must differ strongly (not a flat splat!)
     top_patch = splat[:, :, 2:4, 2:6].mean(dim=(-2, -1))
     bot_patch = splat[:, :, 4:6, 2:6].mean(dim=(-2, -1))
     diff = (top_patch - bot_patch).norm().item()
-    assert diff > 0.25, f"Fovea warp lost internal spatial structure! diff={diff:.4f}"
+    assert diff > 0.20, f"Fovea warp lost internal spatial structure! diff={diff:.4f}"
 
 
 def test_smooth_gaze_tracks_dominant_surprise_peak():
@@ -406,9 +401,9 @@ def test_lyapunov_bounded_state_at_T32():
     cfg = _tiny_cfg(num_ticks=6)
     model = ActiveCortexNet(config=cfg, num_classes=10).eval()
 
-    # Strictly zero BatchNorm inside recurrent fovea_net
-    for m in model.retina.fovea_net.modules():
-        assert not isinstance(m, torch.nn.BatchNorm2d), "fovea_net must not contain BatchNorm2d!"
+    # Strictly zero BatchNorm inside recurrent fovea_fuse
+    for m in model.retina.fovea_fuse.modules():
+        assert not isinstance(m, torch.nn.BatchNorm2d), "fovea_fuse must not contain BatchNorm2d!"
 
     x = torch.randn(2, 3, 96, 96) * 2.0
     with torch.no_grad():

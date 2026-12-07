@@ -15,6 +15,7 @@ Public exports:
 
 from morphodet.brain.config import LivingCortexConfig
 from morphodet.brain.cortex import (
+    InferotemporalVotingCortex,
     KuramotoOscillatorSheet,
     LivingCorticalCycle,
     PyramidalCorticalColumn,
@@ -32,6 +33,7 @@ __all__ = [
     "KuramotoOscillatorSheet",
     "TripartiteLivingMemory",
     "PyramidalCorticalColumn",
+    "InferotemporalVotingCortex",
     "ThalamocorticalGazeController",
     "LivingCorticalCycle",
     "LivingCortexLoss",
