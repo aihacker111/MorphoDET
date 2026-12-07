@@ -141,25 +141,25 @@ def main() -> None:
     parser.add_argument("--img-size", type=int, default=224)
     parser.add_argument("--num-classes", type=int, default=1000)
 
-    # Optimization & Schedule
+    # Optimization & Schedule (calibrated for rapid Ep 10 65%+ & strong Ep 300 Top-1)
     parser.add_argument("--epochs", type=int, default=300)
     parser.add_argument("--cooldown-epochs", type=int, default=15, help="Final clean-aug consolidation epochs")
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--grad-accum", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=2e-3)
-    parser.add_argument("--core-lr-scale", type=float, default=0.60, help="Weight-shared core.* LR mult (-1 = 1/sqrt(T))")
-    parser.add_argument("--warmup-epochs", type=int, default=5)
+    parser.add_argument("--lr", type=float, default=3e-3)
+    parser.add_argument("--core-lr-scale", type=float, default=0.85, help="Weight-shared core.* LR mult (-1 = 1/sqrt(T))")
+    parser.add_argument("--warmup-epochs", type=int, default=3)
     parser.add_argument("--warmup-lr", type=float, default=1e-6)
     parser.add_argument("--min-lr", type=float, default=1e-5)
     parser.add_argument("--lr-cooldown-epochs", type=int, default=10)
-    parser.add_argument("--weight-decay", type=float, default=0.025)
+    parser.add_argument("--weight-decay", type=float, default=0.02)
     parser.add_argument("--drop-rate", type=float, default=-1.0, help="Classifier dropout (-1 = preset)")
     parser.add_argument("--grad-clip", type=float, default=3.0)
-    parser.add_argument("--label-smoothing", type=float, default=0.1)
+    parser.add_argument("--label-smoothing", type=float, default=-1.0, help="Label smoothing (-1 = 0.0 w/ KD else 0.1)")
 
     # LagNet 2-Term Objective & Augmentation
-    parser.add_argument("--flow-weight", type=float, default=0.05, help="Lagrangian Flow Consistency weight")
-    parser.add_argument("--eq-weight", type=float, default=0.02, help="Final-tick equilibrium speed damping weight")
+    parser.add_argument("--flow-weight", type=float, default=0.04, help="Lagrangian Flow Consistency weight")
+    parser.add_argument("--eq-weight", type=float, default=0.015, help="Final-tick equilibrium speed damping weight")
     parser.add_argument("--mono-weight", type=float, default=0.02, help="Monotonic tick refinement margin weight")
     parser.add_argument("--t0-aux-weight", type=float, default=0.10, help="Initial t=0 lattice auxiliary readout weight")
     parser.add_argument("--val-halt-thresh", type=float, default=0.0, help="Equilibrium speed halt threshold at val (0=off)")
@@ -167,20 +167,20 @@ def main() -> None:
     parser.add_argument("--mixup-alpha", type=float, default=0.2)
     parser.add_argument("--cutmix-alpha", type=float, default=1.0)
     parser.add_argument("--mixup-prob", type=float, default=-1.0, help="MixUp/CutMix prob (-1 = 0.0 w/ OfflineKD else 0.5)")
-    parser.add_argument("--crop-min-scale", type=float, default=0.20)
+    parser.add_argument("--crop-min-scale", type=float, default=0.25)
     parser.add_argument("--color-jitter", type=float, default=0.0)
     parser.add_argument("--three-aug-prob", type=float, default=0.0)
-    parser.add_argument("--random-erase", type=float, default=0.05)
+    parser.add_argument("--random-erase", type=float, default=0.0)
     parser.add_argument("--rand-augment", action="store_true", help="Enable GPU-vectorized RandAugment")
     parser.add_argument("--ra-num-ops", type=int, default=2)
-    parser.add_argument("--ra-magnitude", type=float, default=7.0)
+    parser.add_argument("--ra-magnitude", type=float, default=6.0)
     parser.add_argument("--ra-mstd", type=float, default=0.5)
     parser.add_argument("--ra-no-geo", action="store_true", help="Disable geometric Rotate/Shear/Translate inside RandAugment")
     parser.add_argument("--distill-alpha", type=float, default=0.0, help="Offline Top-K KD weight (0 = pure labels)")
-    parser.add_argument("--distill-temp", type=float, default=1.5)
+    parser.add_argument("--distill-temp", type=float, default=1.0)
 
     # Systems & Resume
-    parser.add_argument("--ema-decay", type=float, default=0.9996)
+    parser.add_argument("--ema-decay", type=float, default=0.999)
     parser.add_argument("--no-ema", action="store_true")
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--amp-dtype", type=str, choices=["bf16", "fp16"], default="bf16")
@@ -305,12 +305,13 @@ def main() -> None:
     ema = None if args.no_ema else ModelEMA(model, decay=args.ema_decay)
 
     has_offline_kd = bool(getattr(train_ds, "has_offline_logits", False)) and args.distill_alpha > 0.0
+    eff_label_smoothing = (0.0 if has_offline_kd else 0.1) if args.label_smoothing < 0.0 else args.label_smoothing
     criterion = LagNetLoss(
         flow_weight=args.flow_weight,
         eq_weight=args.eq_weight,
         mono_weight=args.mono_weight,
         t0_aux_weight=args.t0_aux_weight,
-        label_smoothing=args.label_smoothing,
+        label_smoothing=eff_label_smoothing,
         distill_alpha=args.distill_alpha if has_offline_kd else 0.0,
         distill_temp=args.distill_temp,
     ).to(device)
@@ -497,7 +498,7 @@ def main() -> None:
                 mixup_alpha=args.mixup_alpha,
                 cutmix_alpha=args.cutmix_alpha,
                 prob=mix_prob,
-                label_smoothing=args.label_smoothing,
+                label_smoothing=eff_label_smoothing,
             )
             if use_channels_last:
                 images_in = images_in.to(memory_format=torch.channels_last)

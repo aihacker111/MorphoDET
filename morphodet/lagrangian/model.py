@@ -51,6 +51,7 @@ class LagNet(nn.Module):
             v1_dim=cfg.v1_dim,
             v2_dim=cfg.v2_dim,
             v4_dim=cfg.v4_dim,
+            v5_dim=cfg.v5_dim,
             field_dim=cfg.field_dim,
         )
         self.core = LagrangianBlock(cfg)
@@ -103,15 +104,16 @@ class LagNet(nn.Module):
         t_total = max(1, int(num_ticks) if num_ticks is not None else int(self.config.num_ticks))
         min_h = int(self.config.min_halt_ticks if min_halt_ticks is None else min_halt_ticks)
 
-        # 1. Encode continuous multi-scale image field ONCE
+        # 1. Encode continuous 3-scale SPH image field ONCE
         fdict = self.field(images)
         fine_field = fdict["fine_field"]
+        mid_field = fdict["mid_field"]
         coarse_field = fdict["coarse_field"]
         grad_potential = fdict["grad_potential"]
 
-        # 2. Initialize N_0 particles on exact uniform lattice & sense initial field
+        # 2. Initialize N_0 particles on exact uniform lattice & sense initial 3-scale field
         coords, states, masses, sensed, grad_u = self.core.init_particles(
-            fine_field, coarse_field, grad_potential
+            fine_field, mid_field, coarse_field, grad_potential
         )
         # Tick-0 Eulerian lattice gist logits (exact same shared classifier -> 0 extra params!)
         logits_t0, _ = self._pool_and_classify(states, masses, apply_drop=False)
@@ -150,6 +152,7 @@ class LagNet(nn.Module):
                 sensed=sensed,
                 grad_u=grad_u,
                 fine_field=fine_field,
+                mid_field=mid_field,
                 coarse_field=coarse_field,
                 grad_potential=grad_potential,
                 do_mitosis=do_mitosis,

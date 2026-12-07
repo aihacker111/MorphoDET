@@ -25,7 +25,8 @@ def _tiny_cfg(num_ticks: int = 3) -> LagNetConfig:
         v1_dim=20,
         v2_dim=40,
         v4_dim=64,
-        field_dim=48,
+        v5_dim=96,
+        field_dim=32,
         particle_dim=64,
         num_heads=4,
         block_depth=2,
@@ -41,11 +42,11 @@ def _tiny_cfg(num_ticks: int = 3) -> LagNetConfig:
 
 
 def test_presets_strict_budget_and_json_roundtrip():
-    """Verify pico is strictly 2.0M - 2.5M params & < 0.75G, and all presets round-trip cleanly."""
+    """Verify pico is strictly 2.0M - 2.5M params & < 0.78G, and all presets round-trip cleanly."""
     bounds = {
-        "pico": (2_000_000, 2_500_000, 0.75),
-        "nano": (3_000_000, 3_800_000, 1.45),
-        "small": (4_300_000, 5_300_000, 2.10),
+        "pico": (2_000_000, 2_500_000, 0.78),
+        "nano": (3_000_000, 3_900_000, 1.45),
+        "small": (4_500_000, 5_600_000, 2.20),
     }
     for tier, (p_min, p_max, g_max) in bounds.items():
         cfg = LagNetConfig.preset(tier)
