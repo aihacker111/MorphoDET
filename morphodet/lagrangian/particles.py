@@ -108,7 +108,9 @@ class SinusoidalTimeFiLM(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        t = torch.tensor(float(tick_idx), device=device, dtype=torch.float32)
+        # Smooth asymptotic time tau(t) = 1 - exp(-0.6 * t) in [0, 1): NEVER goes OOD at T=4..32!
+        tau = 1.0 - math.exp(-0.6 * float(tick_idx))
+        t = torch.tensor(tau, device=device, dtype=torch.float32)
         ang = t * self.freqs.to(device=device)
         emb = torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1)
         raw = 0.5 * torch.tanh(self.mlp(emb.to(dtype=self.mlp[0].weight.dtype)).float())
@@ -206,7 +208,7 @@ class LagrangianBlock(nn.Module):
         super().__init__()
         self.config = config
         d = config.particle_dim
-        s_in = config.field_dim * 3  # 3-scale SPH: fine (28x28) + mid (14x14) + coarse (7x7)
+        s_in = config.sensed_dim  # Asymmetric 3-scale SPH: fine (28x28) + mid (14x14) + coarse (7x7)
         head_dim = d // config.num_heads
 
         # Exact uniform initial G_0 x G_0 lattice in [-1, 1]^2 (7x7 exact Nyquist match to V5!)
@@ -242,6 +244,8 @@ class LagrangianBlock(nn.Module):
             ]
         )
         self.post_norm = nn.LayerNorm(d)
+        # Learnable contractive fixed-point tick mixing (sigmoid(0.7) ~ 0.67): smooth T=3->5+ scaling!
+        self.raw_tick_mix = nn.Parameter(torch.tensor(0.70))
 
         # Eq. 3a: Physical-Semantic Velocity Field (Semantic + Image Boundary Force + Repulsion)
         vel_mid = max(64, d // 4)
@@ -404,9 +408,10 @@ class LagrangianBlock(nn.Module):
         for layer in self.layers:
             h_in = layer(h_in, coords, masses, self.rope_freqs)
 
-        # Clean unsaturated residual + LayerNorm sphere projection (fast gradients + Lyapunov bounded at T=24+!)
+        # Contractive fixed-point update + LayerNorm sphere (no RAW t1->t3 overshoot, smooth T=5+ scaling!)
         delta = h_in - states
-        h_updated = self.post_norm(states + delta)
+        alpha_tick = torch.sigmoid(self.raw_tick_mix).to(dtype=states.dtype)
+        h_updated = self.post_norm(states + alpha_tick * delta)
 
         # --- Eq. 3a: Physical-Semantic Lagrangian Advection ---
         vel_sem = self.vel_head(h_updated + 0.5 * s_emb).float()

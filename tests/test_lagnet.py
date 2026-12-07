@@ -26,11 +26,14 @@ def _tiny_cfg(num_ticks: int = 3) -> LagNetConfig:
         v2_dim=40,
         v4_dim=64,
         v5_dim=96,
-        field_dim=32,
+        fine_field_dim=16,
+        mid_field_dim=32,
+        coarse_field_dim=48,
         particle_dim=64,
         num_heads=4,
         block_depth=2,
         mlp_ratio=2.0,
+        head_dim=96,
         init_grid=4,
         num_ticks=num_ticks,
         mitosis_add=4,
@@ -208,8 +211,8 @@ def test_bf16_kd_optimization_and_coco_detector_1to1_transfer():
     # 1:1 ImageNet -> COCO backbone transfer (0 missing backbone keys!)
     det = LagNetDetector(config=cfg, num_classes=80)
     miss, unexp = det.backbone.load_backbone_state_dict(clf.backbone_state_dict(), strict=False)
-    # Only readout_norm / classifier are intentionally excluded from backbone_state_dict
-    assert all(k.startswith(("classifier.", "readout_norm.")) for k in miss), f"Unexpected missing keys: {miss}"
+    # Only readout head modules are intentionally excluded from backbone_state_dict
+    assert all(k.startswith(("classifier.", "readout_norm.", "readout_expand.")) for k in miss), f"Unexpected missing keys: {miss}"
     assert len(unexp) == 0, f"Unexpected keys on transfer: {unexp}"
 
     det_out = det(torch.randn(2, 3, 128, 128), use_cdn=False)

@@ -52,14 +52,21 @@ class LagNet(nn.Module):
             v2_dim=cfg.v2_dim,
             v4_dim=cfg.v4_dim,
             v5_dim=cfg.v5_dim,
-            field_dim=cfg.field_dim,
+            fine_field_dim=cfg.fine_field_dim,
+            mid_field_dim=cfg.mid_field_dim,
+            coarse_field_dim=cfg.coarse_field_dim,
         )
         self.core = LagrangianBlock(cfg)
 
-        # Single shared mass-weighted readout head (used for t=0 gist AND t=1..T anytime logits!)
+        # Single shared high-rank expanded readout head (particle_dim -> head_dim -> num_classes)
         self.readout_norm = nn.LayerNorm(cfg.particle_dim)
+        self.readout_expand = nn.Sequential(
+            nn.Linear(cfg.particle_dim, cfg.head_dim, bias=False),
+            nn.LayerNorm(cfg.head_dim),
+            nn.SiLU(inplace=True),
+        )
         self.head_drop = nn.Dropout(p=cfg.drop_rate) if cfg.drop_rate > 0.0 else nn.Identity()
-        self.classifier = nn.Linear(cfg.particle_dim, num_classes)
+        self.classifier = nn.Linear(cfg.head_dim, num_classes)
         nn.init.trunc_normal_(self.classifier.weight, std=0.02)
         nn.init.zeros_(self.classifier.bias)
 
@@ -73,7 +80,7 @@ class LagNet(nn.Module):
         w = masses.float().unsqueeze(-1)  # [B, N, 1]
         pooled = (states.float() * w).sum(dim=1) / w.sum(dim=1).clamp(min=1e-5)
         pooled = pooled.to(dtype=states.dtype)
-        feat = self.readout_norm(pooled)
+        feat = self.readout_expand(self.readout_norm(pooled))
         if apply_drop:
             feat = self.head_drop(feat)
         return self.classifier(feat), pooled
@@ -143,7 +150,13 @@ class LagNet(nn.Module):
                 mask = (torch.rand((b, states.shape[1], 1), device=device) < keep_p).to(dtype=states.dtype)
                 states = states * mask
 
-            do_mitosis = (t < t_total - 1) and (self.config.mitosis_add > 0 or mitosis_thresh > 0.0)
+            # In default fixed-k mode, cap Mitosis splits to training horizon (config.num_ticks - 1)
+            # so test-time scaling (T=4..32) refines cleanly without OOD particle-count drift;
+            # when mitosis_thresh > 0, unbounded inference Mitosis splits freely up to max_particles!
+            if mitosis_thresh > 0.0:
+                do_mitosis = t < t_total - 1
+            else:
+                do_mitosis = (t < min(t_total, self.config.num_ticks) - 1) and (self.config.mitosis_add > 0)
             step_out = self.core(
                 tick_idx=t,
                 coords=coords,
@@ -251,7 +264,7 @@ class LagNet(nn.Module):
         return {
             k: v
             for k, v in self.state_dict().items()
-            if not k.startswith(("classifier.", "readout_norm."))
+            if not k.startswith(("classifier.", "readout_norm.", "readout_expand."))
         }
 
     def load_backbone_state_dict(
@@ -262,7 +275,7 @@ class LagNet(nn.Module):
         filtered = {
             k.replace("_orig_mod.", ""): v
             for k, v in state_dict.items()
-            if not k.replace("_orig_mod.", "").startswith(("classifier.", "readout_norm."))
+            if not k.replace("_orig_mod.", "").startswith(("classifier.", "readout_norm.", "readout_expand."))
         }
         res = self.load_state_dict(filtered, strict=strict)
         return list(res.missing_keys), list(res.unexpected_keys)
@@ -274,7 +287,7 @@ class LagNet(nn.Module):
         return sum(
             p.numel()
             for n, p in self.named_parameters()
-            if not n.startswith(("classifier.", "readout_norm."))
+            if not n.startswith(("classifier.", "readout_norm.", "readout_expand."))
         )
 
     def parameter_breakdown(self) -> Dict[str, int]:
@@ -282,7 +295,8 @@ class LagNet(nn.Module):
             "image_field": sum(p.numel() for p in self.field.parameters()),
             "lagrangian_core": sum(p.numel() for p in self.core.parameters()),
             "readout_head": sum(p.numel() for p in self.classifier.parameters())
-            + sum(p.numel() for p in self.readout_norm.parameters()),
+            + sum(p.numel() for p in self.readout_norm.parameters())
+            + sum(p.numel() for p in self.readout_expand.parameters()),
             "total": self.total_parameter_count(),
         }
 

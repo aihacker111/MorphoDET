@@ -48,10 +48,10 @@ class LagNetLoss(nn.Module):
 
     def __init__(
         self,
-        flow_weight: float = 0.05,
-        eq_weight: float = 0.02,
+        flow_weight: float = 0.04,
+        eq_weight: float = 0.015,
         mono_weight: float = 0.02,
-        t0_aux_weight: float = 0.10,
+        t0_aux_weight: float = 0.05,
         label_smoothing: float = 0.1,
         distill_alpha: float = 0.0,
         distill_temp: float = 1.5,
@@ -97,7 +97,7 @@ class LagNetLoss(nn.Module):
 
         loss_final = ce_mat[:, -1].mean()
         loss_anytime = (ce_mat * ramp.unsqueeze(0)).sum(dim=1).mean()
-        loss_cls = 0.60 * loss_final + 0.40 * loss_anytime
+        loss_cls = 0.70 * loss_final + 0.30 * loss_anytime
 
         if "logits_t0" in outputs and self.t0_aux_weight > 0.0:
             loss_t0 = self._per_sample_ce(outputs["logits_t0"], targets).mean()
@@ -112,7 +112,7 @@ class LagNetLoss(nn.Module):
                     for t in range(t_steps)
                 ]
             )  # [T]
-            loss_kd = 0.60 * kd_ticks[-1] + 0.40 * (kd_ticks * ramp).sum()
+            loss_kd = 0.70 * kd_ticks[-1] + 0.30 * (kd_ticks * ramp).sum()
             if "logits_t0" in outputs and self.t0_aux_weight > 0.0:
                 loss_kd = loss_kd + self.t0_aux_weight * sparse_kd_loss(
                     outputs["logits_t0"], teacher_idx, teacher_val, temp=self.distill_temp

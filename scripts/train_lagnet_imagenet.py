@@ -161,7 +161,7 @@ def main() -> None:
     parser.add_argument("--flow-weight", type=float, default=0.04, help="Lagrangian Flow Consistency weight")
     parser.add_argument("--eq-weight", type=float, default=0.015, help="Final-tick equilibrium speed damping weight")
     parser.add_argument("--mono-weight", type=float, default=0.02, help="Monotonic tick refinement margin weight")
-    parser.add_argument("--t0-aux-weight", type=float, default=0.10, help="Initial t=0 lattice auxiliary readout weight")
+    parser.add_argument("--t0-aux-weight", type=float, default=0.05, help="Initial t=0 lattice auxiliary readout weight")
     parser.add_argument("--val-halt-thresh", type=float, default=0.0, help="Equilibrium speed halt threshold at val (0=off)")
     parser.add_argument("--no-channels-last", action="store_true", help="Disable NHWC channels_last layout")
     parser.add_argument("--mixup-alpha", type=float, default=0.2)

@@ -169,15 +169,20 @@ class ImageFieldEncoder(nn.Module):
         v1_dim: int = 32,
         v2_dim: int = 64,
         v4_dim: int = 128,
-        v5_dim: int = 224,
-        field_dim: int = 80,
+        v5_dim: int = 200,
+        fine_field_dim: int = 48,
+        mid_field_dim: int = 80,
+        coarse_field_dim: int = 160,
     ) -> None:
         super().__init__()
         self.v1_dim = v1_dim
         self.v2_dim = v2_dim
         self.v4_dim = v4_dim
         self.v5_dim = v5_dim
-        self.field_dim = field_dim
+        self.fine_field_dim = fine_field_dim
+        self.mid_field_dim = mid_field_dim
+        self.coarse_field_dim = coarse_field_dim
+        self.sensed_dim = fine_field_dim + mid_field_dim + coarse_field_dim
         c0 = max(20, v1_dim // 2)
 
         # Stage 1: Low-bandwidth 56x56 stem (H/4)
@@ -210,18 +215,18 @@ class ImageFieldEncoder(nn.Module):
             _InvertedResSE(v5_dim, expand=1.5, kernel_size=5),
         )
 
-        # 3-Scale Continuous SPH Field Projections -> field_dim each
+        # Asymmetric 3-Scale Continuous SPH Field Projections (preserves V5 semantic bandwidth!)
         self.proj_fine = nn.Sequential(
-            nn.Conv2d(v2_dim, field_dim, kernel_size=1, bias=False),
-            RMSNorm2d(field_dim),
+            nn.Conv2d(v2_dim, fine_field_dim, kernel_size=1, bias=False),
+            RMSNorm2d(fine_field_dim),
         )
         self.proj_mid = nn.Sequential(
-            nn.Conv2d(v4_dim, field_dim, kernel_size=1, bias=False),
-            RMSNorm2d(field_dim),
+            nn.Conv2d(v4_dim, mid_field_dim, kernel_size=1, bias=False),
+            RMSNorm2d(mid_field_dim),
         )
         self.proj_coarse = nn.Sequential(
-            nn.Conv2d(v5_dim, field_dim, kernel_size=1, bias=False),
-            RMSNorm2d(field_dim),
+            nn.Conv2d(v5_dim, coarse_field_dim, kernel_size=1, bias=False),
+            RMSNorm2d(coarse_field_dim),
         )
 
         # Scalar object/boundary potential field U(x) on H/16
