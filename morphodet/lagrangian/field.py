@@ -169,10 +169,10 @@ class ImageFieldEncoder(nn.Module):
         v1_dim: int = 32,
         v2_dim: int = 64,
         v4_dim: int = 128,
-        v5_dim: int = 200,
+        v5_dim: int = 192,
         fine_field_dim: int = 48,
-        mid_field_dim: int = 80,
-        coarse_field_dim: int = 160,
+        mid_field_dim: int = 96,
+        coarse_field_dim: int = 192,
     ) -> None:
         super().__init__()
         self.v1_dim = v1_dim

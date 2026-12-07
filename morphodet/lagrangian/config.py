@@ -28,17 +28,17 @@ class LagNetConfig:
     v1_dim: int = 32
     v2_dim: int = 64
     v4_dim: int = 128
-    v5_dim: int = 200
-    fine_field_dim: int = 48  # 28x28 fine texture/boundary field
-    mid_field_dim: int = 80  # 14x14 mid-level part field
-    coarse_field_dim: int = 160  # 7x7 rich semantic field (retains 80% of V5 channels!)
+    v5_dim: int = 192
+    fine_field_dim: int = 48  # 28x28 fine texture/boundary field (1:2:4 SPH ratio!)
+    mid_field_dim: int = 96  # 14x14 mid-level part field
+    coarse_field_dim: int = 192  # 7x7 rich semantic field (100% lossless V5 channels!)
 
     # 2. Unified Weight-Shared Lagrangian Particle Block
-    particle_dim: int = 208
+    particle_dim: int = 192
     num_heads: int = 4
     block_depth: int = 2
     mlp_ratio: float = 2.0
-    head_dim: int = 368  # High-rank classifier expansion (208 -> 368 -> 1000)
+    head_dim: int = 384  # Clean 2x high-rank classifier expansion (192 -> 384 -> 1000)
     init_grid: int = 7  # N_0 = 7x7 = 49 exact Nyquist lattice matching V5 (7x7)!
     num_ticks: int = 3  # Default Lagrangian advection ticks (scales smoothly to T=1..32)
     mitosis_add: int = 8  # Batched Mitosis splits per tick (49 -> 57 -> 65)
@@ -86,21 +86,21 @@ class LagNetConfig:
         """Return calibrated scale presets (pico / nano / small)."""
         t = tier.lower().strip()
         if t == "pico":
-            # Target: ~2.45M params (strictly in 2.0M - 2.5M), ~0.64 GFLOPs @ 224x224
+            # Clean 32/64/128/192 & 1:2:4 SPH (48/96/192), D=192 -> 384 -> 1000 (~2.38M, ~0.60G)
             return cls(
                 tier="pico",
                 v1_dim=32,
                 v2_dim=64,
                 v4_dim=128,
-                v5_dim=200,
+                v5_dim=192,
                 fine_field_dim=48,
-                mid_field_dim=80,
-                coarse_field_dim=160,
-                particle_dim=208,
+                mid_field_dim=96,
+                coarse_field_dim=192,
+                particle_dim=192,
                 num_heads=4,
                 block_depth=2,
                 mlp_ratio=2.0,
-                head_dim=368,
+                head_dim=384,
                 init_grid=7,
                 num_ticks=3,
                 mitosis_add=8,
@@ -117,18 +117,18 @@ class LagNetConfig:
                 forage_points=4,
             )
         if t == "nano":
-            # Target: ~3.60M params, ~1.05 GFLOPs @ 224x224
+            # Pure powers-of-2: 32/64/128/256 & SPH (64/128/256), D=256 -> 512 -> 1000 (~3.65M, ~0.95G)
             return cls(
                 tier="nano",
-                v1_dim=40,
-                v2_dim=80,
-                v4_dim=152,
-                v5_dim=240,
+                v1_dim=32,
+                v2_dim=64,
+                v4_dim=128,
+                v5_dim=256,
                 fine_field_dim=64,
-                mid_field_dim=96,
-                coarse_field_dim=192,
-                particle_dim=264,
-                num_heads=6,
+                mid_field_dim=128,
+                coarse_field_dim=256,
+                particle_dim=256,
+                num_heads=4,
                 block_depth=2,
                 mlp_ratio=2.0,
                 head_dim=512,
@@ -148,20 +148,20 @@ class LagNetConfig:
                 forage_points=4,
             )
         if t == "small":
-            # Target: ~5.25M params, ~1.60 GFLOPs @ 224x224
+            # Clean 48/96/192/288 & SPH (64/128/256), D=320 -> 640 -> 1000 (~5.25M, ~1.48G)
             return cls(
                 tier="small",
                 v1_dim=48,
                 v2_dim=96,
-                v4_dim=184,
-                v5_dim=304,
+                v4_dim=192,
+                v5_dim=288,
                 fine_field_dim=64,
-                mid_field_dim=112,
-                coarse_field_dim=240,
-                particle_dim=312,
-                num_heads=6,
+                mid_field_dim=128,
+                coarse_field_dim=256,
+                particle_dim=320,
+                num_heads=5,
                 block_depth=2,
-                mlp_ratio=2.25,
+                mlp_ratio=2.0,
                 head_dim=640,
                 init_grid=7,
                 num_ticks=3,
