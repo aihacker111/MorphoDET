@@ -2,6 +2,7 @@
 
 import torch
 
+from morphodet.lagrangian import LagNetConfig, LagNetDetector
 from morphodet.losses import (
     DenseO2MAuxHead,
     HungarianMatcher,
@@ -10,7 +11,26 @@ from morphodet.losses import (
     box_xyxy_to_cxcywh,
     generalized_box_iou,
 )
-from morphodet.brain import ActiveCortexDetector, LivingCortexConfig
+
+
+def _tiny_det_cfg() -> LagNetConfig:
+    return LagNetConfig(
+        tier="tiny",
+        v1_dim=20,
+        v2_dim=40,
+        v4_dim=64,
+        field_dim=48,
+        particle_dim=64,
+        num_heads=4,
+        block_depth=1,
+        mlp_ratio=2.0,
+        init_grid=4,
+        num_ticks=3,
+        mitosis_add=4,
+        det_channels=48,
+        num_agents=32,
+        agent_steps=2,
+    )
 
 
 def test_box_roundtrip_and_giou():
@@ -25,24 +45,8 @@ def test_box_roundtrip_and_giou():
 
 
 def test_matcher_and_criterion_with_empty_and_nonempty_targets():
-    cfg = LivingCortexConfig(
-        v1_dim=24,
-        v2_dim=48,
-        cortical_dim=64,
-        it_dim=96,
-        cortical_grid=8,
-        fovea_grid=4,
-        num_osc_groups=4,
-        osc_dim=4,
-        mem_heads=2,
-        mem_key_dim=16,
-        mem_val_dim=16,
-        num_ticks=3,
-        det_channels=48,
-        num_agents=32,
-        agent_steps=2,
-    )
-    model = ActiveCortexDetector(config=cfg, num_classes=5)
+    cfg = _tiny_det_cfg()
+    model = LagNetDetector(config=cfg, num_classes=5)
     criterion = MorphoDetCriterion(num_classes=5)
 
     images = torch.randn(2, 3, 128, 128)
@@ -132,24 +136,8 @@ def test_elementwise_giou_and_crowd_memory_safety():
     assert feat.grad is not None
 
     # 150-object crowd target must bound CDN queries <= 200
-    cfg = LivingCortexConfig(
-        v1_dim=24,
-        v2_dim=48,
-        cortical_dim=64,
-        it_dim=96,
-        cortical_grid=8,
-        fovea_grid=4,
-        num_osc_groups=4,
-        osc_dim=4,
-        mem_heads=2,
-        mem_key_dim=16,
-        mem_val_dim=16,
-        num_ticks=3,
-        det_channels=48,
-        num_agents=32,
-        agent_steps=2,
-    )
-    model = ActiveCortexDetector(config=cfg, num_classes=80)
+    cfg = _tiny_det_cfg()
+    model = LagNetDetector(config=cfg, num_classes=80)
     crowd_targets = [
         {
             "boxes": torch.rand(150, 4).clamp(0.05, 0.95),

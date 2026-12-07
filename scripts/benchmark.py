@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark Active Living Cortex (ImageNet classifier or COCO detector): Params, INT8 MB, GFLOPs, Latency/FPS."""
+"""Benchmark LagNet (ImageNet classifier or COCO detector): Params, INT8 MB, GFLOPs, Latency/FPS."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from morphodet.brain import ActiveCortexDetector, ActiveCortexNet, LivingCortexConfig
+from morphodet.lagrangian import LagNet, LagNetConfig, LagNetDetector
 from morphodet.utils.metrics import profile_model
 
 
@@ -28,7 +28,7 @@ def select_device(requested: str) -> torch.device:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark Active Living Cortex efficiency.")
+    parser = argparse.ArgumentParser(description="Benchmark LagNet efficiency.")
     parser.add_argument("--mode", type=str, choices=["cls", "det"], default="cls", help="cls (ImageNet) or det (COCO)")
     parser.add_argument("--tiers", nargs="+", default=["pico", "nano", "small"], choices=["pico", "nano", "small"])
     parser.add_argument("--config-json", type=str, default="")
@@ -44,7 +44,7 @@ def main() -> None:
     img_size = args.img_size if args.img_size > 0 else (224 if args.mode == "cls" else 640)
 
     device = select_device(args.device)
-    print(f"Active Living Cortex Benchmark ({args.mode.upper()}) | Device: {device}\n")
+    print(f"LagNet Benchmark ({args.mode.upper()}) | Device: {device}\n")
     header = (
         f"{'Model':<22} | {'Input':>9} | {'Params':>10} | {'INT8(MB)':>8} | "
         f"{'GFLOPs':>7} | {'Lat(ms)':>8} | {'FPS':>7}"
@@ -52,24 +52,24 @@ def main() -> None:
     print(header)
     print("-" * len(header))
 
-    targets: list[tuple[str, LivingCortexConfig]] = []
+    targets: list[tuple[str, LagNetConfig]] = []
     if args.checkpoint:
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-        cfg_d = ckpt.get("cortex_config") or ckpt.get("config")
-        cfg = LivingCortexConfig.from_dict(cfg_d)
+        cfg_d = ckpt.get("lagnet_config") or ckpt.get("config")
+        cfg = LagNetConfig.from_dict(cfg_d)
         targets.append((Path(args.checkpoint).stem, cfg))
     elif args.config_json:
-        cfg = LivingCortexConfig.from_json(Path(args.config_json).read_text(encoding="utf-8"))
+        cfg = LagNetConfig.from_json(Path(args.config_json).read_text(encoding="utf-8"))
         targets.append((Path(args.config_json).stem, cfg))
     else:
         for tier in args.tiers:
-            targets.append((f"LivingCortex-{tier}", LivingCortexConfig.preset(tier)))
+            targets.append((f"LagNet-{tier}", LagNetConfig.preset(tier)))
 
     for name, cfg in targets:
         model = (
-            ActiveCortexNet(config=cfg, num_classes=num_classes)
+            LagNet(config=cfg, num_classes=num_classes)
             if args.mode == "cls"
-            else ActiveCortexDetector(config=cfg, num_classes=num_classes)
+            else LagNetDetector(config=cfg, num_classes=num_classes)
         )
         model.eval()
         prof = profile_model(model, img_size=img_size, device=device, warmup=args.warmup, runs=args.runs)

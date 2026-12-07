@@ -1,42 +1,34 @@
-"""MorphoDet: Active Living Cortex v5 — Dual-System Multi-Hypothesis Debate Brain."""
+"""MorphoDet: LagNet — Lagrangian Vision with Moving Visual Particles."""
 
-from morphodet.brain import (
-    ActiveCortexDetector,
-    ActiveCortexNet,
-    AdaptiveElasticContourField,
-    FoveatedRetina,
-    KuramotoOscillatorSheet,
-    LivingCortexConfig,
-    LivingCortexLoss,
-    LivingCorticalCycle,
-    MultiHypothesisDebateCortex,
-    PonderHaltingGate,
-    PyramidalCorticalColumn,
+from morphodet.lagrangian import (
+    ImageFieldEncoder,
+    LagNet,
+    LagNetConfig,
+    LagNetDetector,
+    LagNetLoss,
+    LagrangianBlock,
     RMSNorm2d,
     SinusoidalTimeFiLM,
-    TripartiteLivingMemory,
     apply_2d_rope,
     build_2d_rope_freqs,
+    soft_cross_entropy,
+    sparse_kd_loss,
 )
 
-__version__ = "5.0.0"
+__version__ = "6.0.0"
 
 __all__ = [
-    "LivingCortexConfig",
+    "LagNetConfig",
     "RMSNorm2d",
-    "FoveatedRetina",
+    "ImageFieldEncoder",
     "build_2d_rope_freqs",
     "apply_2d_rope",
     "SinusoidalTimeFiLM",
-    "KuramotoOscillatorSheet",
-    "TripartiteLivingMemory",
-    "PyramidalCorticalColumn",
-    "AdaptiveElasticContourField",
-    "MultiHypothesisDebateCortex",
-    "PonderHaltingGate",
-    "LivingCorticalCycle",
-    "LivingCortexLoss",
-    "ActiveCortexNet",
-    "ActiveCortexDetector",
+    "LagrangianBlock",
+    "LagNet",
+    "LagNetDetector",
+    "LagNetLoss",
+    "soft_cross_entropy",
+    "sparse_kd_loss",
     "__version__",
 ]

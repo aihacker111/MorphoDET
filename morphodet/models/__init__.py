@@ -1,9 +1,9 @@
-"""NMS-free particle probe head and FoveatedRetina re-export for Active Living Cortex."""
+"""NMS-free particle probe head and ImageFieldEncoder re-export for LagNet."""
 
-from morphodet.brain.retina import FoveatedRetina
+from morphodet.lagrangian.field import ImageFieldEncoder
 from morphodet.models.agents import CompetitiveHunterAgents
 
 __all__ = [
-    "FoveatedRetina",
+    "ImageFieldEncoder",
     "CompetitiveHunterAgents",
 ]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train ActiveCortexDetector on COCO2017 from ImageNet-1K pretrained ActiveCortexNet backbone."""
+"""Train LagNetDetector on COCO2017 from ImageNet-1K pretrained LagNet backbone."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from morphodet.brain import ActiveCortexDetector, LivingCortexConfig
 from morphodet.data import COCOFormatDataset, SyntheticDetectionDataset, detection_collate_fn
+from morphodet.lagrangian import LagNetConfig, LagNetDetector
 from morphodet.losses import DenseO2MAuxHead, MorphoDetCriterion
 from morphodet.utils.coco_eval import COCOEvaluator
 from morphodet.utils.ema import ModelEMA
@@ -59,10 +59,10 @@ def build_lr_lambda(warmup_steps: int, total_steps: int, min_lr_ratio: float = 0
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train ActiveCortexDetector on COCO2017.")
+    parser = argparse.ArgumentParser(description="Train LagNetDetector on COCO2017.")
     parser.add_argument("--tier", type=str, choices=["pico", "nano", "small"], default="pico")
-    parser.add_argument("--config-json", type=str, default="", help="Optional LivingCortexConfig JSON")
-    parser.add_argument("--pretrained-backbone", type=str, default="", help="Pretrained best_cortex.pt from ImageNet")
+    parser.add_argument("--config-json", type=str, default="", help="Optional LagNetConfig JSON")
+    parser.add_argument("--pretrained-backbone", type=str, default="", help="Pretrained best_lagnet.pt from ImageNet")
     parser.add_argument("--backbone-lr-mult", type=float, default=-1.0)
 
     parser.add_argument("--dataset", type=str, choices=["coco2017", "coco", "synthetic"], default="coco2017")
@@ -91,7 +91,7 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--eval-interval", type=int, default=1)
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--save-dir", type=str, default="outputs/living_cortex_coco_pico")
+    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_coco_pico")
     args = parser.parse_args()
 
     device = select_device(args.device)
@@ -126,16 +126,16 @@ def main() -> None:
 
     pre_meta = torch.load(args.pretrained_backbone, map_location="cpu", weights_only=False) if args.pretrained_backbone else None
     if args.config_json:
-        cfg = LivingCortexConfig.from_json(Path(args.config_json).read_text(encoding="utf-8"))
-    elif pre_meta is not None and "cortex_config" in pre_meta:
-        cfg = LivingCortexConfig.from_dict(pre_meta["cortex_config"])
+        cfg = LagNetConfig.from_json(Path(args.config_json).read_text(encoding="utf-8"))
+    elif pre_meta is not None and ("lagnet_config" in pre_meta or "config" in pre_meta):
+        cfg = LagNetConfig.from_dict(pre_meta.get("lagnet_config") or pre_meta.get("config"))
     else:
-        cfg = LivingCortexConfig.preset(args.tier)
+        cfg = LagNetConfig.preset(args.tier)
 
-    model = ActiveCortexDetector(config=cfg, num_classes=num_classes).to(device)
+    model = LagNetDetector(config=cfg, num_classes=num_classes).to(device)
     if args.pretrained_backbone:
         miss, unexp = model.load_pretrained_backbone(args.pretrained_backbone)
-        print(f"Loaded pretrained Living Cortex backbone ({len(miss)} missing, {len(unexp)} unexpected)", flush=True)
+        print(f"Loaded pretrained LagNet backbone ({len(miss)} missing, {len(unexp)} unexpected)", flush=True)
 
     o2m_head = None if args.no_o2m else DenseO2MAuxHead(in_channels=cfg.det_channels, num_classes=num_classes).to(device)
     criterion = MorphoDetCriterion(num_classes=num_classes).to(device)
@@ -146,7 +146,7 @@ def main() -> None:
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if name.startswith("brain."):
+        if name.startswith("backbone."):
             bb_params.append(p)
         else:
             head_params.append(p)
@@ -169,7 +169,7 @@ def main() -> None:
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     tot_p, _ = count_parameters(model)
-    print(f"Training ActiveCortexDetector ({cfg.tier.upper()}) | params={tot_p:,d} | img={args.img_size} | {cfg.summary()}", flush=True)
+    print(f"Training LagNetDetector ({cfg.tier.upper()}) | params={tot_p:,d} | img={args.img_size} | {cfg.summary()}", flush=True)
 
     best_map = -1.0
     for epoch in range(1, args.epochs + 1):
@@ -222,7 +222,7 @@ def main() -> None:
             map_str = f" | mAP={cur_map:.4f}"
             if cur_map >= best_map:
                 best_map = cur_map
-                torch.save({"epoch": epoch, "config": cfg.to_dict(), "model_state_dict": ev_model.state_dict(), "mAP": cur_map}, save_dir / "best_detector.pt")
+                torch.save({"epoch": epoch, "lagnet_config": cfg.to_dict(), "model_state_dict": ev_model.state_dict(), "mAP": cur_map}, save_dir / "best_detector.pt")
         print(f"Epoch {epoch:03d}/{args.epochs:03d} ({format_duration(dt)}) | loss={avg_loss:.4f}{map_str}", flush=True)
 
 

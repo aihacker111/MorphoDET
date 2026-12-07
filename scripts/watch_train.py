@@ -291,7 +291,7 @@ def _capture_screen(
                     score += 40
                 else:
                     score -= 30
-            if "Epoch " in txt or "MorphoPDE" in txt:
+            if "Epoch " in txt or "LagNet" in txt or "MorphoPDE" in txt:
                 score += 10
             if score > best_score and (score > 0 or live is not None or "Epoch " in txt):
                 best_score = score
@@ -374,7 +374,7 @@ def _read_metrics(save_dir: Path) -> Dict[str, Any]:
     plots_dir = save_dir / "plots"
     plot_files = []
     if plots_dir.exists():
-        for name in ("training_curves.png", "living_dynamics.png", "evolution_dynamics.png", "morphology_heatmap.png"):
+        for name in ("training_curves.png", "lagnet_dynamics.png", "living_dynamics.png", "evolution_dynamics.png"):
             p = plots_dir / name
             if p.exists():
                 plot_files.append({"name": name, "mtime": int(p.stat().st_mtime)})
@@ -767,7 +767,7 @@ def main() -> None:
 
             if parsed.path.startswith("/plots/"):
                 fname = Path(parsed.path).name
-                if fname not in ("training_curves.png", "living_dynamics.png", "evolution_dynamics.png", "morphology_heatmap.png"):
+                if fname not in ("training_curves.png", "lagnet_dynamics.png", "living_dynamics.png", "evolution_dynamics.png"):
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
                 fpath = save_dir / "plots" / fname
