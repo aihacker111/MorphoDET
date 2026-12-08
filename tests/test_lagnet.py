@@ -103,6 +103,7 @@ def test_stage2_gradients_reach_every_supervised_parameter():
     assert torch.isfinite(loss)
     assert all(torch.isfinite(v) for v in parts.values())
     assert 0.0 <= float(out["certainty_seq"].min().item()) <= float(out["certainty_seq"].max().item()) <= 1.0
+    assert 0.0 <= float(out["surprise_seq"].min().item()) <= float(out["surprise_seq"].max().item()) <= 2.0
 
     loss.backward()
     zero_grad_names = []

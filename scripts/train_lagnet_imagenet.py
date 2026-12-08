@@ -707,7 +707,7 @@ def main() -> None:
         if is_pretrain:
             assert ema is not None and ssl_criterion is not None
             model.eval()
-            val_ssl_sum, val_pred_sum, val_surp_sum, tot_v = 0.0, 0.0, 0.0, 0
+            val_ssl_sum, val_pred_sum, val_std_sum, val_surp_sum, tot_v = 0.0, 0.0, 0.0, 0.0, 0
             with torch.no_grad():
                 for batch in val_loader:
                     images = batch[0].to(device, non_blocking=pin)
@@ -726,14 +726,18 @@ def main() -> None:
                     bs_cur = int(images.shape[0])
                     val_ssl_sum += float(v_loss.item()) * bs_cur
                     val_pred_sum += float(v_parts["loss_pred"].item()) * bs_cur
+                    val_std_sum += float(v_parts["sync_std"].item()) * bs_cur
                     val_surp_sum += float(v_parts["surprise_last"].item()) * bs_cur
                     tot_v += bs_cur
 
             val_ssl = val_ssl_sum / max(tot_v, 1)
             val_pred = val_pred_sum / max(tot_v, 1)
+            val_std = val_std_sum / max(tot_v, 1)
             val_surp = val_surp_sum / max(tot_v, 1)
-            is_new_best = val_ssl <= best_ssl_val
-            if is_new_best:
+            # Avoid trapping best_ssl.pt in early warmup epochs where moving EMA target is still trivial
+            eligible_best = (epoch > args.warmup_epochs and val_std >= 0.85) or (epoch == args.epochs)
+            is_new_best = (eligible_best and val_ssl <= best_ssl_val) or (not (save_dir / "best_ssl.pt").exists())
+            if is_new_best and eligible_best:
                 best_ssl_val = val_ssl
 
             dt = time.perf_counter() - t0
@@ -744,10 +748,11 @@ def main() -> None:
 
             prefix = "\r" if is_tty else ""
             eol = "\033[K" if is_tty else ""
+            best_str = f"{best_ssl_val:.4f}" if math.isfinite(best_ssl_val) else "warmup"
             ep_line = (
                 f"SSL Ep {epoch:03d}/{args.epochs:03d} ({format_duration(dt)}, rem={format_duration(rem_eta)}) | "
                 f"lr={ep_lr:.2e} | train_ssl={train_loss:.4f} (pred={train_aux:.4f}, std={train_std:.2f}) | "
-                f"val_ssl={val_ssl:.4f} (pred={val_pred:.4f}, best={best_ssl_val:.4f}) | "
+                f"val_ssl={val_ssl:.4f} (pred={val_pred:.4f}, std={val_std:.2f}, best={best_str}) | "
                 f"surp={val_surp:.3f} | params={ep_params:,d} ({init_gflops:.3f}G)"
             )
             print(f"{prefix}{ep_line}{eol}", flush=True)

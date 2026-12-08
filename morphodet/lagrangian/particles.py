@@ -507,9 +507,19 @@ class LagrangianBlock(nn.Module):
         expected_sight = self.sc_expect(sc_in)  # [B, C, D]
         pred_error = sight - expected_sight  # [B, C, D]
 
-        # Scalar surprise ||e^(t)|| driving Norepinephrine neuromodulation
-        surprise = pred_error.float().pow(2).mean(dim=(-2, -1)).add(1e-6).sqrt()  # [B]
-        ts_cos_err = (1.0 - F.cosine_similarity(expected_sight.float(), sight.detach().float(), dim=-1, eps=1e-5)).mean(dim=-1)
+        # Scale-invariant relative surprise ||o - o_hat|| / ||o|| driving Norepinephrine neuromodulation
+        # Naturally stays in [0, 2]: ~1.0 at init, decreases smoothly as SC learns, never saturates!
+        sight_det = sight.detach().float()
+        err_sq = pred_error.float().pow(2).mean(dim=(-2, -1))
+        sight_sq = sight_det.pow(2).mean(dim=(-2, -1)).add(1e-4)
+        surprise = (err_sq.add(1e-6).sqrt() / sight_sq.sqrt()).clamp(0.0, 2.0)  # [B]
+
+        # Scale-matched trans-saccadic prediction error: aligns BOTH direction AND magnitude of o_hat to sg(o)
+        # Uses sg(sight) strictly so SC chases real vision rather than collapsing sight toward a constant.
+        cos_err = (1.0 - F.cosine_similarity(expected_sight.float(), sight_det, dim=-1, eps=1e-5)).mean(dim=-1)
+        ts_err_sq = (expected_sight.float() - sight_det).pow(2).mean(dim=(-2, -1))
+        rel_mse = (ts_err_sq / sight_sq).clamp(max=4.0)
+        ts_cos_err = 0.5 * cos_err + 0.5 * rel_mse
 
         # --- Step 3: 16 Living Cortical Columns (Dendritic Input -> Horizontal Voting -> Temporal Cells) ---
         dendritic = sight + self.err_gate.to(dtype=dtype) * pred_error + self.efference_proj(efference_dg.to(dtype=dtype))
@@ -536,7 +546,7 @@ class LagrangianBlock(nn.Module):
         # Norepinephrine modulates forgetting rate: high surprise -> faster forgetting of stale belief!
         base_gamma = F.softplus(r_decay.float()).clamp(min=0.01, max=4.0).unsqueeze(0)  # [1, S]
         alpha_ne = F.softplus(r_ne.float()).clamp(max=2.0)
-        gamma_eff = base_gamma * (1.0 + alpha_ne * surprise.clamp(0.0, 3.0).unsqueeze(-1))  # [B, S]
+        gamma_eff = base_gamma * (1.0 + alpha_ne * surprise.unsqueeze(-1))  # [B, S]
         decay_factor = torch.exp(-gamma_eff)  # [B, S] in (0, 1]
 
         # Exact paired Hebbian phase-locking along Connectome wiring (i_m, j_m)
