@@ -1,4 +1,6 @@
-"""Comprehensive unit & property tests for LagNet v7.2 (16-Column Synchronized Organism)."""
+"""Comprehensive unit & property tests for LagNet v8.0
+(Active Cortical Magnification x Contractive Delta-Hebbian Brain x Baldwin Morphology Evolution).
+"""
 
 from __future__ import annotations
 
@@ -35,8 +37,9 @@ def _tiny_cfg(num_ticks: int = 4) -> LagNetConfig:
         embed_dim=64,
         num_heads=4,
         ffn_dim=64,
+        fovea_ffn_dim=32,
         num_columns=8,
-        sync_dim=64,
+        sync_dim=32,
         history_len=4,
         cell_hidden=4,
         zoom_topk=12,
@@ -89,7 +92,7 @@ def test_2d_rope_norm_preservation_and_translation_equivariance():
 
 
 def test_gradients_reach_100_percent_of_parameters():
-    """100% of EVERY parameter (and ALL H=4 temporal cell slots!) in LagNet v7.2 gets finite non-zero grad."""
+    """100% of EVERY parameter (and ALL H=4 temporal cell slots!) in LagNet v8.0 gets finite non-zero grad."""
     torch.manual_seed(42)
     cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10)
@@ -102,9 +105,10 @@ def test_gradients_reach_100_percent_of_parameters():
     assert torch.isfinite(loss)
     assert all(torch.isfinite(v) for v in parts.values())
     assert out["percept"].shape == (4, cfg.embed_dim + cfg.sync_dim)
+    d_m = cfg.sync_dim // cfg.num_heads
+    assert out["m_mem"].shape == (4, cfg.num_heads, d_m, d_m)
     assert 0.0 <= float(out["certainty_seq"].min().item()) <= float(out["certainty_seq"].max().item()) <= 1.0
     assert 0.0 <= float(out["surprise_seq"].min().item()) <= float(out["surprise_seq"].max().item()) <= 2.0
-    # Verify loss_ts uses strictly t >= 1 (true saccades), never tick 0!
     assert torch.allclose(parts["loss_ts"], out["ts_cos_err_seq"][:, 1:].float().mean(), atol=1e-6)
 
     loss.backward()
@@ -122,17 +126,9 @@ def test_gradients_reach_100_percent_of_parameters():
     for h_idx in range(cfg.history_len):
         assert w1_grad[:, h_idx, :].abs().max().item() > 0.0, f"Dead temporal trace slot {h_idx}!"
 
-    # Verify Superior Colliculus decoupling: L_task alone produces ZERO gradient on sc_expect!
-    model.zero_grad(set_to_none=True)
-    out2 = model.forward_lagrangian(x)
-    loss_task_only, _ = LagNetLoss(ts_weight=0.0)(out2, y)
-    loss_task_only.backward()
-    for name, p in model.core.sc_expect.named_parameters():
-        assert p.grad is None or p.grad.abs().max().item() == 0.0, f"L_task hijacked sc_expect.{name}!"
 
-
-def test_curiosity_ior_free_form_zoom_and_cross_column_sync_causality():
-    """Free-Form Foveal Zoom (w/ IOR exploration) and Cross-Column Hebbian Sync must causally affect logits."""
+def test_cortical_magnification_and_delta_hebbian_causality():
+    """Top-Down Foveal Magnification (w/ Dual-Aperture IOR) & Delta-Hebbian Matrix M^(t) must causally affect logits."""
     torch.manual_seed(7)
     cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10).eval()
@@ -143,19 +139,19 @@ def test_curiosity_ior_free_form_zoom_and_cross_column_sync_causality():
         out_no_zoom = model.forward_lagrangian(x, disable_zoom=True, disable_sync=False)
         out_no_sync = model.forward_lagrangian(x, disable_zoom=False, disable_sync=True)
 
-    # Free-form zoom runs on ticks 1, 2, 3 -> 3 zoom steps recorded + IOR visitation map populated!
     assert len(out_full["zoom_traj"]) == 3
     assert len(out_no_zoom["zoom_traj"]) == 0
     assert out_full["visited"].sum().item() > 0.0
     assert out_no_zoom["visited"].sum().item() == 0.0
-    # IOR encourages different zoom coordinates across ticks (not stuck on identical 32 cells!)
+    assert out_full["m_mem"].abs().max().item() > 1e-3
+    # Dual-Aperture IOR explores distinct explorer cells across ticks!
     assert not torch.allclose(out_full["zoom_traj"][0], out_full["zoom_traj"][1])
     assert (out_full["logits"] - out_no_zoom["logits"]).abs().max().item() > 1e-3
     assert (out_full["logits"] - out_no_sync["logits"]).abs().max().item() > 1e-3
 
 
-def test_lifelong_streaming_sync_state_continuity():
-    """Carrying sync_state=(sync_num, sync_den) across 20 frames stays bounded & alters predictions with 0 backprop."""
+def test_lifelong_streaming_delta_memory_contraction():
+    """Carrying live Delta-Hebbian Matrix M^(t) across 20 video frames stays strictly contractive & alters predictions."""
     torch.manual_seed(11)
     cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10).eval()
@@ -172,12 +168,14 @@ def test_lifelong_streaming_sync_state_continuity():
         for _ in range(20):
             o = model.forward_lagrangian(torch.randn(2, 3, 128, 128), sync_state=state)
             state = tuple(s.detach() for s in o["sync_state"])
+            assert torch.isfinite(o["m_mem"]).all()
             assert torch.isfinite(o["sync_vec"]).all()
-            assert o["sync_vec"].abs().max().item() < 30.0
+            assert o["m_mem"].abs().max().item() < 25.0
+            assert o["sync_vec"].abs().max().item() < 25.0
 
 
-def test_certainty_halting_and_baldwin_evolution_with_ema_sync():
-    """Verify certainty-driven early halting & Baldwin Evolution evaluating on EMA + full Model/EMA sync."""
+def test_certainty_halting_and_baldwin_morphology_evolution_with_ema_sync():
+    """Verify certainty early halting & Baldwin Sensory-Morphology Evolution with full Model/EMA sync."""
     torch.manual_seed(13)
     cfg = _tiny_cfg(num_ticks=6)
     model = LagNet(config=cfg, num_classes=10).eval()
@@ -193,19 +191,20 @@ def test_certainty_halting_and_baldwin_evolution_with_ema_sync():
         assert out_early["ticks_used"] == 2
         assert torch.allclose(out_early["sample_ticks"], torch.full((8,), 2.0))
 
-    # 2. Population-Based Baldwin Connectome Evolution with EMA scorer & min_gain=0.0 (test sync)
-    evolver = BaldwinConnectomeEvolver(pop_size=6, elite_count=2, rewire_prob=0.15, min_gain=-1.0)
+    # 2. Population-Based Baldwin Sensory-Morphology Evolution with EMA scorer & min_gain=-1.0 (verify sync)
+    evolver = BaldwinConnectomeEvolver(pop_size=6, elite_count=2, min_gain=-1.0)
     stats1 = evolver.evolve_generation(model, val_images=x, val_targets=y, num_ticks=4, eval_model=ema_model, progress=0.2)
     stats2 = evolver.evolve_generation(model, val_images=x, val_targets=y, num_ticks=4, eval_model=ema_model, progress=0.8)
     assert stats1["generation"] == 1
     assert stats2["generation"] == 2
     assert len(evolver.population) == 6
-    # Model & EMA remain 100% synchronized across ALL evolved connectome + neuromodulatory genes!
-    assert torch.equal(model.core.pair_left, ema_model.core.pair_left)
-    assert torch.equal(model.core.pair_right, ema_model.core.pair_right)
+    # Model & EMA remain 100% synchronized across ALL evolved sensory morphology + neuromodulatory genes!
+    assert torch.allclose(model.core.morph_ior_weight, ema_model.core.morph_ior_weight)
+    assert torch.allclose(model.core.morph_ior_decay, ema_model.core.morph_ior_decay)
+    assert torch.allclose(model.core.morph_curiosity, ema_model.core.morph_curiosity)
+    assert torch.allclose(model.core.scale_route, ema_model.core.scale_route)
     assert torch.allclose(model.core.raw_decay, ema_model.core.raw_decay)
     assert torch.allclose(model.core.raw_alpha_ne, ema_model.core.raw_alpha_ne)
-    assert not bool((model.core.pair_left == model.core.pair_right).any().item())
     assert 0.45 <= model.config.cert_halt_thresh <= 0.92
 
 
@@ -219,8 +218,9 @@ def test_long_horizon_stability_and_column_lesion_recovery():
     with torch.no_grad():
         out_long = model.forward_lagrangian(x, num_ticks=16)
         assert torch.isfinite(out_long["logits"]).all()
-        assert torch.isfinite(out_long["sync_vec"]).all()
+        assert torch.isfinite(out_long["m_mem"]).all()
         assert out_long["gaze"].abs().max().item() <= 0.9801
+        assert out_long["m_mem"].abs().max().item() < 25.0
         assert out_long["percept"].abs().max().item() < 30.0
 
         out_lesion = model.forward_lagrangian(x, num_ticks=5, lesion_tick=1, lesion_frac=0.5)
@@ -232,7 +232,7 @@ def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
     torch.manual_seed(23)
     cfg = _tiny_cfg(num_ticks=4)
     clf = LagNet(config=cfg, num_classes=12)
-    criterion = LagNetLoss(ts_weight=0.02, distill_alpha=0.85, distill_temp=1.0)
+    criterion = LagNetLoss(ts_weight=0.10, distill_alpha=0.85, distill_temp=1.0)
     opt = torch.optim.AdamW(clf.parameters(), lr=2e-3)
 
     x = torch.randn(4, 3, 128, 128)
@@ -265,10 +265,10 @@ def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
     assert torch.isfinite(det_out["pred_logits"]).all()
 
 
-def test_train_lagnet_v72_synthetic_cli_smoke(tmp_path: Path):
-    """End-to-end CLI smoke test of train_lagnet_imagenet.py with Baldwin Evolution + plots."""
+def test_train_lagnet_v80_synthetic_cli_smoke(tmp_path: Path):
+    """End-to-end CLI smoke test of train_lagnet_imagenet.py (LagNet v8.0) with Baldwin Evolution + plots."""
     repo_root = Path(__file__).resolve().parents[1]
-    save_dir = tmp_path / "lagnet_v72_smoke"
+    save_dir = tmp_path / "lagnet_v80_smoke"
     cfg_path = tmp_path / "tiny_cfg.json"
     cfg_path.write_text(_tiny_cfg(num_ticks=3).to_json(), encoding="utf-8")
 

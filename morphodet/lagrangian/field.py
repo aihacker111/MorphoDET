@@ -1,19 +1,20 @@
-"""Organ 1: Biological Retina & Fast Free-Form Foveal Aperture (1-Pass, v7.1).
+"""Organ 1: 1-Pass Biological Retina with Lossless Sub-Pixel V2 Bank & Dual-Aperture Zoom (LagNet v8.0).
 
-Encodes raw visual input ONCE into:
-  - Peripheral Visual Field : ``coarse_tokens [B, 49, D]`` @ 7x7 (100% pixel coverage)
-  - Fused Foveal Bank       : ``fine_raw [B, 196, v4_dim + v2_dim]`` @ 14x14 (V4 + 2x2-pooled V2)
+Encodes the input image ONCE into a multi-scale visual world:
+  - V1 @ 56x56 (32 ch)  -> sharp edges
+  - V2 @ 28x28 (64 ch)  -> high-res sub-pixel texture preserved LOSSLESSLY via ``PixelUnshuffle(2)``!
+  - V4 @ 14x14 (128 ch) -> mid-level object part shapes
+  - V5 @  7x7  (256 ch) -> 49 peripheral context tokens (100% pixel coverage)
 
-Key v7.1 improvements:
-  - Pre-aligns V2 onto the 14x14 lattice via ``avg_pool2d`` ONCE per image so active ticks
-    use a single vectorized ``torch.gather`` instead of slow CUDA ``grid_sample`` backward atomics!
-  - Relative per-sample salience normalization for foveal gates (fixes saturated sigmoid on small
-    softmax attention probabilities!).
+During active sensorimotor ticks (t >= 1), ``gather_foveal_zoom`` selects Top-M free-form cells
+using a Dual-Aperture policy (Anchor Lock + Baldwin-evolved IOR Explorer) and projects the
+lossless sub-pixel V2 (4x64=256) + V4 (128) features ONLY on the M=32 selected foveal locations
+(6x cheaper than dense projection, zero grid_sample, zero blur!).
 """
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -21,24 +22,23 @@ import torch.nn.functional as F
 
 
 class RMSNorm2d(nn.Module):
-    """BF16/FP32-safe channel-wise RMSNorm for 2D visual fields."""
+    """Channel-wise 2D RMSNorm (safe in FP16/BF16, batch-size independent)."""
 
-    def __init__(self, channels: int, eps: float = 1e-5) -> None:
+    def __init__(self, channels: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.eps = eps
-        self.weight = nn.Parameter(torch.ones(1, channels, 1, 1))
-        self.bias = nn.Parameter(torch.zeros(1, channels, 1, 1))
+        self.weight = nn.Parameter(torch.ones(channels))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         xf = x.float()
         rms = torch.rsqrt(xf.pow(2).mean(dim=1, keepdim=True) + self.eps)
-        out = xf * rms * self.weight.float() + self.bias.float()
-        return out.to(dtype=orig_dtype)
+        w = self.weight.float().view(1, -1, 1, 1)
+        return (xf * rms * w).to(dtype=orig_dtype)
 
 
 class _SEBlock(nn.Module):
-    """Lightweight Squeeze-and-Excitation channel gain control."""
+    """Lightweight Squeeze-and-Excitation channel recalibration."""
 
     def __init__(self, channels: int, reduction: int = 4) -> None:
         super().__init__()
@@ -48,21 +48,14 @@ class _SEBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         s = x.mean(dim=(-2, -1), keepdim=True)
-        w = torch.sigmoid(self.fc2(F.silu(self.fc1(s), inplace=True)))
-        return x * w
+        s = torch.sigmoid(self.fc2(F.silu(self.fc1(s), inplace=True)))
+        return x * s
 
 
 class _ConvBNAct(nn.Module):
-    """Stationary 1-pass Conv2d + BatchNorm2d + SiLU (strictly zero-padded for cuDNN)."""
+    """Fast Conv2d + BatchNorm2d + SiLU stem/downsampler."""
 
-    def __init__(
-        self,
-        in_ch: int,
-        out_ch: int,
-        kernel_size: int = 3,
-        stride: int = 1,
-        groups: int = 1,
-    ) -> None:
+    def __init__(self, in_ch: int, out_ch: int, kernel_size: int = 3, stride: int = 1) -> None:
         super().__init__()
         self.conv = nn.Conv2d(
             in_ch,
@@ -70,7 +63,6 @@ class _ConvBNAct(nn.Module):
             kernel_size=kernel_size,
             stride=stride,
             padding=kernel_size // 2,
-            groups=groups,
             bias=False,
         )
         self.bn = nn.BatchNorm2d(out_ch)
@@ -81,7 +73,7 @@ class _ConvBNAct(nn.Module):
 
 
 class _SepDownsample(nn.Module):
-    """Fast depthwise-separable stride-2 downsampler."""
+    """Compact depthwise-separable stride-2 downsampler."""
 
     def __init__(self, in_ch: int, out_ch: int, kernel_size: int = 3) -> None:
         super().__init__()
@@ -155,7 +147,7 @@ class _InvertedResSE(nn.Module):
 
 
 class ImageFieldEncoder(nn.Module):
-    """1-Pass Biological Retina (V1@56 -> V2@28 -> V4@14 -> V5@7)."""
+    """1-Pass Biological Retina with Lossless Sub-Pixel V2 PixelUnshuffle Bank (v8.0)."""
 
     def __init__(
         self,
@@ -173,7 +165,8 @@ class ImageFieldEncoder(nn.Module):
         self.v4_dim = v4_dim
         self.v5_dim = v5_dim
         self.embed_dim = embed_dim
-        self.fine_raw_dim = v4_dim + v2_dim
+        self.v2_subpixel_dim = v2_dim * 4  # Exact lossless 2x2 sub-pixel fold!
+        self.fine_raw_dim = v4_dim + self.v2_subpixel_dim
         c0 = max(16, v1_dim // 2)
 
         self.v1_stage = nn.Sequential(
@@ -188,7 +181,7 @@ class ImageFieldEncoder(nn.Module):
         )
         v4_layers = [_ConvBNAct(v2_dim, v4_dim, kernel_size=3, stride=2)]
         for i in range(max(1, v4_blocks)):
-            v4_layers.append(_InvertedResSE(v4_dim, expand=1.5, kernel_size=(3 if i == 0 else 5)))
+            v4_layers.append(_InvertedResSE(v4_dim, expand=1.75, kernel_size=(3 if i == 0 else 5)))
         self.v4_stage = nn.Sequential(*v4_layers)
 
         v5_layers = [_SepDownsample(v4_dim, v5_dim, kernel_size=3)]
@@ -204,17 +197,15 @@ class ImageFieldEncoder(nn.Module):
                 RMSNorm2d(embed_dim),
             )
 
-        self.v2_to_fine = nn.Sequential(
-            nn.Conv2d(v2_dim, v2_dim, kernel_size=3, stride=2, padding=1, groups=v2_dim, bias=False),
-            nn.BatchNorm2d(v2_dim),
-            nn.SiLU(inplace=True),
-        )
         self.v2_norm = RMSNorm2d(v2_dim)
         self.v4_norm = RMSNorm2d(v4_dim)
-        self.fine_proj = nn.Sequential(
-            nn.Linear(self.fine_raw_dim, embed_dim, bias=False),
-            nn.LayerNorm(embed_dim),
-        )
+
+        # Compact split projection executed ONLY on the M=32 selected foveal tokens (zero wasted background FLOPs!):
+        #   V4 (128 -> D//2) + Lossless 2x2 V2 sub-pixels (256 -> D//2) -> LayerNorm(D)!
+        half_d = embed_dim // 2
+        self.v4_to_fov = nn.Linear(v4_dim, half_d, bias=False) if v4_dim != half_d else nn.Identity()
+        self.v2_sub_to_fov = nn.Linear(self.v2_subpixel_dim, embed_dim - half_d, bias=False)
+        self.fine_norm = nn.LayerNorm(embed_dim)
 
     @staticmethod
     def build_coords(h: int, w: int, device: torch.device) -> torch.Tensor:
@@ -225,7 +216,7 @@ class ImageFieldEncoder(nn.Module):
         return torch.stack([gx, gy], dim=-1).view(1, h * w, 2)
 
     def forward(self, images: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Encode image ONCE into peripheral (7x7) and aligned fine foveal (14x14 V4+V2) banks."""
+        """Encode image ONCE into peripheral (7x7) and lossless sub-pixel fine foveal (14x14) banks."""
         v1 = self.v1_stage(images)
         v2 = self.v2_stage(v1)
         v4 = self.v4_stage(v2)
@@ -237,12 +228,21 @@ class ImageFieldEncoder(nn.Module):
 
         coarse_tokens = coarse_map.flatten(2).transpose(1, 2).contiguous()  # [B, N_c, D]
         v4_normed = self.v4_norm(v4)
-        # Edge-preserving learned stride-2 DWConv maps sharp 28x28 V2 onto 14x14 lattice ONCE (zero blur, zero grid_sample!)
-        v2_sharp = self.v2_to_fine(v2)
-        if v2_sharp.shape[-2:] != (hf, wf):
-            v2_sharp = F.adaptive_avg_pool2d(v2_sharp, (hf, wf))
-        v2_aligned = self.v2_norm(v2_sharp)
-        fine_raw = torch.cat([v4_normed, v2_aligned], dim=1).flatten(2).transpose(1, 2).contiguous()  # [B, N_f, C4+C2]
+        v2_normed = self.v2_norm(v2)
+
+        # Exact lossless 2x2 sub-pixel folding of sharp V2 (28x28 -> 4*C2 @ 14x14, ZERO blur, ZERO FBGEMM!)
+        if v2_normed.shape[-2] != hf * 2 or v2_normed.shape[-1] != wf * 2:
+            v2_rs = F.interpolate(v2_normed, size=(hf * 2, wf * 2), mode="bilinear", align_corners=False)
+        else:
+            v2_rs = v2_normed
+        b_sz, c2 = v2_rs.shape[0], v2_rs.shape[1]
+        v2_sub = (
+            v2_rs.reshape(b_sz, c2, hf, 2, wf, 2)
+            .permute(0, 1, 3, 5, 2, 4)
+            .reshape(b_sz, c2 * 4, hf, wf)
+        )
+
+        fine_raw = torch.cat([v4_normed, v2_sub], dim=1).flatten(2).transpose(1, 2).contiguous()  # [B, N_f, C4+4*C2]
 
         return {
             "v1": v1,
@@ -264,16 +264,9 @@ class ImageFieldEncoder(nn.Module):
         zoom_scores: torch.Tensor,
         topk: int,
         visited: Optional[torch.Tensor] = None,
-        ior_weight: float = 0.30,
+        ior_weight: torch.Tensor | float = 0.28,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Select Top-M Dual-Aperture free-form foveal cells via fast gather.
-
-        When ``visited`` is provided (active multi-tick loop):
-          - First ``M // 2`` cells (**Anchor Lock**, 0 IOR): always stay locked on the sharpest
-            core object features so later ticks NEVER drift off the object onto background!
-          - Remaining ``M - M // 2`` cells (**IOR Explorer**): mask out anchor cells and subtract
-            ``ior_weight * visited`` so consecutive ticks sweep across complementary object parts!
-        """
+        """Select Top-M Dual-Aperture free-form foveal cells & project lossless sub-pixel V2+V4."""
         b, n_fine, c_fine = fine_raw.shape
         m = min(int(topk), n_fine)
         scores_f = zoom_scores.float()
@@ -282,7 +275,8 @@ class ImageFieldEncoder(nn.Module):
             m_anchor = m // 2
             m_explore = m - m_anchor
             _, anchor_idx = torch.topk(scores_f, k=m_anchor, dim=1, largest=True, sorted=False)
-            explore_scores = (scores_f - float(ior_weight) * visited.float()).scatter(1, anchor_idx, -1e4)
+            iw = ior_weight.float() if isinstance(ior_weight, torch.Tensor) else float(ior_weight)
+            explore_scores = (scores_f - iw * visited.float()).scatter(1, anchor_idx, -1e4)
             _, explore_idx = torch.topk(explore_scores, k=m_explore, dim=1, largest=True, sorted=False)
             top_idx = torch.cat([anchor_idx, explore_idx], dim=1)
         else:
@@ -296,13 +290,16 @@ class ImageFieldEncoder(nn.Module):
         gates = 0.60 + 0.40 * ((sal_sel - v_min) / v_span)
 
         idx_f = top_idx.unsqueeze(-1).expand(-1, -1, c_fine)
-        raw_sel = torch.gather(fine_raw, dim=1, index=idx_f)
+        raw_sel = torch.gather(fine_raw, dim=1, index=idx_f)  # [B, M, C4 + 4*C2]
+
+        v4_sel = raw_sel[..., : self.v4_dim]
+        v2_sub_sel = raw_sel[..., self.v4_dim :]
+        fov_feat = torch.cat([self.v4_to_fov(v4_sel), self.v2_sub_to_fov(v2_sub_sel)], dim=-1)
+        zoom_tokens = self.fine_norm(fov_feat) * gates.unsqueeze(-1).to(dtype=fov_feat.dtype)
 
         coords_exp = fine_coords.expand(b, -1, -1)
         idx_2 = top_idx.unsqueeze(-1).expand(-1, -1, 2)
         zoom_coords = torch.gather(coords_exp, dim=1, index=idx_2)
-
-        zoom_tokens = self.fine_proj(raw_sel) * gates.unsqueeze(-1).to(dtype=raw_sel.dtype)
         return zoom_tokens, zoom_coords, top_idx, explore_idx
 
     @staticmethod

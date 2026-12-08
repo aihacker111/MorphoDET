@@ -1,30 +1,32 @@
-"""Configuration & Pure Power-of-2 Presets for LagNet v7.2 (16-Column Synchronized Organism).
+"""Configuration & Pure Power-of-2 Presets for LagNet v8.0
+(Active Cortical Magnification x Delta-Hebbian Fast-Weight Brain x Baldwin Morphology Evolution).
 
-Two biological organs governed by ONE unified temporal binding representation —
-the Cross-Column Hebbian Synchronization Vector S^(t):
+Three mathematically unified biological pillars under ONE strict edge budget (pico <= 2.50M):
 
-  Organ 1 — 1-Pass Biological Retina (32/64/128/256, 4x V4 blocks):
-    * Peripheral Vision (7x7 = 49 tokens, 100% pixel coverage)
-    * Crisp Strided V2 Detail (learned DWConv3x3 stride-2, zero blur, zero grid_sample!)
-    * Dual-Aperture Free-Form Foveal Zoom: 16 Anchor Lock (0 IOR) + 16 IOR Explorer
+  Pillar 1 — Active Cortical Magnification (Organ 1 + Top-Down Foveal Magnifier):
+    * 1-Pass Peripheral Retina (32/64/128/256): 7x7 = 49 peripheral context tokens (100% pixels)
+    * Lossless Sub-Pixel V2 Bank via ``PixelUnshuffle(2)`` (zero blur, zero grid_sample!)
+    * Dual-Aperture Free-Form Zoom (Anchor Lock + IOR Explorer) fed into a dedicated
+      Top-Down-Modulated Foveal Magnifier (focusing deep nonlinear capacity on the 32 foveal cells!)
 
-  Organ 2 — 16 Living Cortical Columns (Thousand Brains x CTM Temporal Sync):
-    * Fovea-Centered Grid Cells: 2D-RoPE on (p_j - g_c^(t)) + Efference Copy dg_c^(t)
-    * Decoupled Nonlinear Superior Colliculus: pure trans-saccadic world-model predictor
-      (zero L_task gradient hijacking) -> true monotonic surprise u^(t) & NE arousal
-    * Horizontal 16-Column Cortical Voting + Private Neuron-Level Temporal Cells (BF16, H=4)
-    * Semantic-Weighted Pure Coarse Salience + Cross-Column Hebbian Sync S^(t)
-    * Dual-Order 512-d Readout: [LN(pop_z) || sync_mix * LN(S)] -> 1000 classes!
+  Pillar 2 — Surprise-Gated Delta-Hebbian Fast-Weight Connectome M^(t) (Organ 2):
+    * ONE unified contractive Delta-Rule synaptic matrix M^(t) in R^{H x d_v x d_k} (||k||_2 = 1):
+        v_hat = M^(t-1) k,   u = ||v - v_hat|| / ||v||,   lambda = exp(-gamma*(1 + alpha_NE*u))
+        M^(t) = lambda * M^(t-1) + sum_c w_c * beta_c * (v_c - lambda * v_hat_c) k_c^T
+      Unifies Trans-Saccadic Expectation (Superior Colliculus), Scale-Invariant Surprise & NE Reset,
+      Full Continuous Pairwise Hebbian Binding, Top-Down Feedback, and 0-Backprop Video/1-Shot Memory!
+    * 16 Living Cortical Columns (2D-RoPE Grid-Cell Eye + Horizontal Voting + BF16 H=4 Temporal Cells)
+    * Dual-Order Readout: [LN(pop_z: D) || sync_mix * LN(M_recall: S)] -> num_classes!
 
-  Two-Timescale Living Learning & Evolution:
-    * Within-Lifetime: Calibrated Certainty-Driven Self-Paced Loss (CE + Offline Top-K KD)
-    * Generational: Population-Based Baldwin Connectome Evolution (P=16, 512-img EMA eval,
-      annealed rewiring, strict min-gain acceptance, full Model+EMA sync)
+  Pillar 3 — Baldwin Sensory-Morphology & Survival Evolution (Every 15 Ep <= Ep 180):
+    * Evolves strictly non-differentiable sensory morphology & survival genes on 512 EMA val images:
+      (ior_weight, ior_decay, curiosity_mix, scale_route[H], raw_decay[H], raw_alpha_ne[H], tau_cert)
+      optimizing Clean Acc + 0.50 * Occlusion-40% Survival - 0.04 * E[T]/T with 0 torch.compile breaks!
 
-Strict parameter targets (pure powers of 2 / clean multiples):
-  - ``pico``  : ~2.49M params (strictly 2.0M - 2.5M), ~0.48 GFLOPs @ 224x224
-  - ``nano``  : ~3.75M params, ~0.66 GFLOPs @ 224x224
-  - ``small`` : ~5.40M params, ~1.22 GFLOPs @ 224x224
+Strict parameter targets:
+  - ``pico``  : ~2.45M params (strictly 2.0M - 2.5M), ~0.48 GFLOPs @ 224x224
+  - ``nano``  : ~3.60M params, ~0.66 GFLOPs @ 224x224
+  - ``small`` : ~5.10M params, ~1.20 GFLOPs @ 224x224
 """
 
 from __future__ import annotations
@@ -36,34 +38,35 @@ from typing import Any, Dict
 
 @dataclass
 class LagNetConfig:
-    """Complete architectural configuration for the Synchronized Sensorimotor Organism."""
+    """Complete architectural configuration for LagNet v8.0."""
 
     tier: str = "pico"
 
-    # 1. Organ 1: Biological Retina (1-pass V1@56 -> V2@28 -> V4@14 -> V5@7)
+    # 1. Organ 1: 1-Pass Biological Retina (V1@56 -> V2@28 -> V4@14 -> V5@7)
     v1_dim: int = 32
     v2_dim: int = 64
     v4_dim: int = 128
     v5_dim: int = 256
-    v4_blocks: int = 4
+    v4_blocks: int = 3
     v5_blocks: int = 2
 
-    # 2. Organ 2: 16 Living Cortical Columns + Temporal Synchronization S^(t)
+    # 2. Organ 2: Cortical Magnification + 16 Living Columns + Delta-Hebbian Matrix M^(t)
     embed_dim: int = 256  # D neurons per cortical column
     num_heads: int = 4  # Head dim = 64 (contrastive half-head = 32, % 4 == 0)
-    ffn_dim: int = 256  # Pure power-of-2 SwiGLU hidden dim
-    num_columns: int = 16  # C cortical columns (Thousand Brains voting!)
-    sync_dim: int = 256  # Number of Hebbian synchronization connectome pairs (i_m, j_m)
-    history_len: int = 4  # Per-neuron temporal trace window H (matches T=4 -> 0 dead slots!)
+    ffn_dim: int = 256  # Cortical Voting SwiGLU hidden dim
+    fovea_ffn_dim: int = 128  # Dedicated Top-Down Foveal Magnifier SwiGLU hidden dim
+    num_columns: int = 16  # C cortical columns (Thousand Brains horizontal voting!)
+    sync_dim: int = 128  # Delta-Hebbian synaptic memory dim S = H * d_mem (4 x 32x32 = 4,096 live synapses!)
+    history_len: int = 4  # Per-neuron temporal trace window H (exact match to T=4 -> 0 dead slots!)
     cell_hidden: int = 8  # Private neuron-level temporal cell hidden width
-    zoom_topk: int = 32  # Free-form foveal cells (16 Anchor Lock + 16 IOR Explorer)
+    zoom_topk: int = 32  # Dual-Aperture free-form foveal cells (16 Anchor Lock + 16 IOR Explorer)
     num_ticks: int = 4  # Default internal biological ticks (scales freely to T=1..16)
     min_halt_ticks: int = 2  # Earliest tick for certainty-driven halting
     cert_halt_thresh: float = 0.78  # Default biological certainty threshold tau_cert
 
     # 3. Regularization
     drop_rate: float = 0.05
-    drop_path: float = 0.03
+    drop_path: float = 0.04
 
     # 4. Downstream COCO Object Detection Head (LagNetDetector)
     det_channels: int = 128
@@ -81,10 +84,12 @@ class LagNetConfig:
             raise ValueError(
                 f"Contrastive Grid-Cell 2D-RoPE requires head_dim=embed_dim//num_heads ({head_dim}) divisible by 8"
             )
+        if self.sync_dim % self.num_heads != 0:
+            raise ValueError(
+                f"Delta-Hebbian sync_dim ({self.sync_dim}) must be divisible by num_heads ({self.num_heads})"
+            )
         if self.num_columns < 2:
             raise ValueError(f"num_columns must be >= 2, got {self.num_columns}")
-        if self.sync_dim < 8:
-            raise ValueError(f"sync_dim must be >= 8, got {self.sync_dim}")
         if self.history_len < 2:
             raise ValueError(f"history_len must be >= 2, got {self.history_len}")
         if self.num_ticks < 1:
@@ -95,20 +100,20 @@ class LagNetConfig:
         """Return calibrated pure-power-of-2 / clean-multiple presets (pico / nano / small)."""
         t = tier.lower().strip()
         if t == "pico":
-            # 100% pure powers of 2: 32/64/128/256, 4x V4, D=256, H=4x64, C=16, Sync=256 (512 Readout), Trace=4, Zoom=32, T=4
             return cls(
                 tier="pico",
                 v1_dim=32,
                 v2_dim=64,
                 v4_dim=128,
                 v5_dim=256,
-                v4_blocks=4,
+                v4_blocks=3,
                 v5_blocks=2,
                 embed_dim=256,
                 num_heads=4,
                 ffn_dim=256,
+                fovea_ffn_dim=128,
                 num_columns=16,
-                sync_dim=256,
+                sync_dim=128,
                 history_len=4,
                 cell_hidden=8,
                 zoom_topk=32,
@@ -116,7 +121,7 @@ class LagNetConfig:
                 min_halt_ticks=2,
                 cert_halt_thresh=0.78,
                 drop_rate=0.05,
-                drop_path=0.03,
+                drop_path=0.04,
                 det_channels=128,
                 num_agents=100,
                 agent_steps=3,
@@ -129,13 +134,14 @@ class LagNetConfig:
                 v2_dim=64,
                 v4_dim=160,
                 v5_dim=320,
-                v4_blocks=4,
+                v4_blocks=3,
                 v5_blocks=2,
                 embed_dim=320,
                 num_heads=5,
                 ffn_dim=320,
+                fovea_ffn_dim=160,
                 num_columns=16,
-                sync_dim=320,
+                sync_dim=160,
                 history_len=4,
                 cell_hidden=8,
                 zoom_topk=32,
@@ -156,13 +162,14 @@ class LagNetConfig:
                 v2_dim=96,
                 v4_dim=192,
                 v5_dim=384,
-                v4_blocks=4,
+                v4_blocks=3,
                 v5_blocks=2,
                 embed_dim=384,
                 num_heads=6,
                 ffn_dim=384,
+                fovea_ffn_dim=192,
                 num_columns=24,
-                sync_dim=384,
+                sync_dim=192,
                 history_len=4,
                 cell_hidden=8,
                 zoom_topk=48,
@@ -194,8 +201,9 @@ class LagNetConfig:
         return cls.from_dict(json.loads(text))
 
     def summary(self) -> str:
+        d_m = self.sync_dim // self.num_heads
         return (
-            f"BioSync-v7.2-{self.tier} Retina=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}x{self.v4_blocks}/{self.v5_dim}) "
-            f"Cols={self.num_columns}x{self.embed_dim} H={self.num_heads} "
-            f"Sync={self.sync_dim}(Readout={self.embed_dim + self.sync_dim}) Trace={self.history_len} Zoom={self.zoom_topk} T={self.num_ticks}"
+            f"LagNet-v8.0-{self.tier} Retina=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}x{self.v4_blocks}/{self.v5_dim}) "
+            f"Cols={self.num_columns}x{self.embed_dim} DeltaM={self.num_heads}x{d_m}x{d_m} "
+            f"Readout={self.embed_dim + self.sync_dim} FovMag={self.fovea_ffn_dim} Zoom={self.zoom_topk} T={self.num_ticks}"
         )

@@ -1,4 +1,4 @@
-"""MorphoDet: LagNet v7.2 — 16-Column Synchronized Sensorimotor Organism."""
+"""MorphoDet: LagNet v8.0 — Active Cortical Magnification x Delta-Hebbian Fast-Weight Brain."""
 
 from morphodet.lagrangian import (
     BaldwinConnectomeEvolver,
@@ -19,7 +19,7 @@ from morphodet.lagrangian import (
     sparse_kd_loss_per_sample,
 )
 
-__version__ = "7.2.0"
+__version__ = "8.0.0"
 
 __all__ = [
     "LagNetConfig",

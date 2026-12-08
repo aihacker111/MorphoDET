@@ -1,9 +1,9 @@
-"""Complete 16-Column Synchronized Sensorimotor Organism (LagNet v7.2):
-  - LagNet         : Organ 1 (1-Pass Biological Retina w/ 4x V4 + Crisp Strided V2 + Dual-Aperture Zoom)
-                     + Organ 2 (16 Living Cortical Columns + Decoupled Nonlinear Superior Colliculus +
-                     Native-BF16 H=4 Temporal Cells + Cross-Column Hebbian Sync S^(t))
-                     + Dual-Order 512-d Percept Readout [LN(pop_z) || LN(S)] -> 1000 & Zero-Param Halting
-                     + Lifelong Streaming Continuity (sync_state carried across frames)
+"""Complete Active Cortical Magnification x Delta-Hebbian Fast-Weight Organism (LagNet v8.0):
+  - LagNet         : Organ 1 (1-Pass Biological Retina w/ Lossless PixelUnshuffle V2 + Dual-Aperture Zoom)
+                     + Organ 2 (Top-Down Foveal Magnifier + 16 Living Cortical Columns +
+                     Unified Contractive Delta-Hebbian Fast-Weight Matrix M^(t) + BF16 H=4 Cells)
+                     + Dual-Order Percept Readout [LN(pop_z) || LN(M_recall)] & Zero-Param Early Halting
+                     + Lifelong Video Streaming & 0-Backprop Episodic Memory via M^(t)
   - LagNetDetector : 1:1 ImageNet -> COCO Object Detector via Differentiable Cortical
                      Column Splatting into CompetitiveHunterAgents
 """
@@ -24,7 +24,7 @@ from morphodet.models.agents import CompetitiveHunterAgents
 
 
 class LagNet(nn.Module):
-    """16-Column Synchronized Sensorimotor Visual Organism (LagNet v7.2)."""
+    """Active Cortical Magnification x Delta-Hebbian Fast-Weight Organism (LagNet v8.0)."""
 
     def __init__(
         self,
@@ -47,7 +47,7 @@ class LagNet(nn.Module):
         )
         self.core = LagrangianBlock(cfg)
 
-        # Dual-Order wide shared Percept Readout: [LN(pop_z) (D) || sync_mix*LN(S) (S)] -> num_classes!
+        # Dual-Order wide shared Percept Readout: [LN(pop_z: D) || sync_mix*LN(M_recall: S)] -> num_classes!
         readout_dim = cfg.embed_dim + cfg.sync_dim
         self.readout_norm = nn.LayerNorm(readout_dim)
         self.head_drop = nn.Dropout(p=cfg.drop_rate) if cfg.drop_rate > 0.0 else nn.Identity()
@@ -66,21 +66,19 @@ class LagNet(nn.Module):
         self,
         fdict: Dict[str, Any],
         num_ticks: Optional[int] = None,
-        sync_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        sync_state: Optional[Tuple[torch.Tensor, ...]] = None,
         cert_halt_thresh: float = 0.0,
         min_halt_ticks: Optional[int] = None,
         disable_zoom: bool = False,
         disable_sync: bool = False,
         lesion_tick: int = -1,
         lesion_frac: float = 0.0,
-        pair_override: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        decay_override: Optional[torch.Tensor] = None,
-        alpha_ne_override: Optional[torch.Tensor] = None,
+        morph_override: Optional[Dict[str, torch.Tensor]] = None,
     ) -> Dict[str, Any]:
         """Run T sensorimotor ticks starting from cached Retina features ``fdict``.
 
         Reused directly by both ``forward_lagrangian`` and ``BaldwinConnectomeEvolver``
-        so P=16 evolutionary genomes evaluate in <3s without re-running the Retina!
+        so P=16 evolutionary morphology genomes evaluate in <3s without re-running the Retina!
         """
         coarse_tokens = fdict["coarse_tokens"]
         b = coarse_tokens.shape[0]
@@ -124,9 +122,7 @@ class LagNet(nn.Module):
                 field_encoder=self.field,
                 disable_zoom=disable_zoom,
                 disable_sync=disable_sync,
-                pair_override=pair_override,
-                decay_override=decay_override,
-                alpha_ne_override=alpha_ne_override,
+                morph_override=morph_override,
             )
 
             state = step_out["state"]
@@ -178,9 +174,10 @@ class LagNet(nn.Module):
             "certainty_seq": torch.stack(certainty_list, dim=1),  # [B, T_exec]
             "surprise_seq": torch.stack(surprise_list, dim=1),  # [B, T_exec]
             "ts_cos_err_seq": torch.stack(ts_err_list, dim=1),  # [B, T_exec]
-            "percept": last_step["percept"],  # [B, D]
+            "percept": last_step["percept"],  # [B, D + S]
             "sync_vec": last_step["sync_vec"],  # [B, S]
-            "sync_state": (state["sync_num"], state["sync_den"]),  # pass to next video frame!
+            "m_mem": last_step["m_mem"],  # [B, H, d_m, d_m]
+            "sync_state": (state["m_mem"],),  # Carry live Delta-Hebbian matrix M^(t) across video frames!
             "columns": last_step["columns"],  # [B, C, D]
             "gaze": last_step["gaze"],  # [B, C, 2]
             "col_weights": last_step["col_weights"],  # [B, C]
@@ -203,7 +200,7 @@ class LagNet(nn.Module):
         self,
         images: torch.Tensor,
         num_ticks: Optional[int] = None,
-        sync_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        sync_state: Optional[Tuple[torch.Tensor, ...]] = None,
         cert_halt_thresh: float = 0.0,
         min_halt_ticks: Optional[int] = None,
         disable_zoom: bool = False,
@@ -211,7 +208,7 @@ class LagNet(nn.Module):
         lesion_tick: int = -1,
         lesion_frac: float = 0.0,
     ) -> Dict[str, Any]:
-        """Run 1-pass Biological Retina encoding + T Synchronized Sensorimotor ticks."""
+        """Run 1-pass Biological Retina encoding + T Active Cortical Magnification ticks."""
         fdict = self.field(images)
         return self.forward_from_field(
             fdict=fdict,
@@ -229,7 +226,7 @@ class LagNet(nn.Module):
         self,
         images: torch.Tensor,
         num_ticks: Optional[int] = None,
-        sync_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        sync_state: Optional[Tuple[torch.Tensor, ...]] = None,
         cert_halt_thresh: float = 0.0,
         disable_zoom: bool = False,
         disable_sync: bool = False,
@@ -295,12 +292,7 @@ class LagNet(nn.Module):
 
 
 class LagNetDetector(nn.Module):
-    """End-to-End NMS-Free Object Detector built 1:1 on the 16-Column LagNet v7.2 Backbone.
-
-    Differentiably splats the C=16 living cortical columns (gaze, state, learned weights)
-    onto the 14x14 map, fuses with sharp V2/V4 retinal fields and coarse foreground salience,
-    and feeds CompetitiveHunterAgents.
-    """
+    """End-to-End NMS-Free Object Detector built 1:1 on the LagNet v8.0 Backbone."""
 
     def __init__(
         self,
