@@ -1,31 +1,30 @@
-"""Configuration & Pure Power-of-2 Presets for the 16-Column Synchronized Sensorimotor Organism.
+"""Configuration & Pure Power-of-2 Presets for LagNet v7.1 (16-Column Synchronized Organism).
 
-Unifies human eye-brain biology, Artificial Life, and GPU-native primitives into
-TWO anatomical organs governed by ONE temporal representation — the Hebbian
-Synchronization Matrix S^(t):
+Two biological organs governed by ONE unified temporal binding representation —
+the Cross-Column Hebbian Synchronization Vector S^(t):
 
-  Organ 1 — Biological Retina (1-Pass, 32/64/128/256):
+  Organ 1 — 1-Pass Biological Retina (32/64/128/256):
     * Peripheral Vision (7x7 = 49 tokens, 100% pixel coverage)
-    * Free-Form Foveal Aperture (Top-32 arbitrary non-box, non-polygon 14x14+28x28 cells)
+    * Fast Free-Form Foveal Aperture (Top-32 non-box, non-polygon 14x14 V4 + pooled V2 cells,
+      zero grid_sample overhead, relative-normalized salience gating)
 
   Organ 2 — 16 Living Cortical Columns (Thousand Brains x CTM Temporal Sync):
     * Fovea-Centered Grid Cells: 2D-RoPE on (p_j - g_c^(t)) + Efference Copy dg_c^(t)
-    * Superior Colliculus: Trans-Saccadic Expectation o_hat & Surprise Error e^(t) = o - o_hat
-    * Horizontal 16-Column Cortical Voting (2D-RoPE Self-Attention + SwiGLU)
-    * Private Neuron-Level Temporal Cells: z_i^(t) = Cell_i(a_i^{t-H+1:t}) (refractory curiosity!)
-    * Norepinephrine Neuromodulation: gamma_eff = gamma * (1 + alpha_NE * ||e^(t)||)
-    * Hebbian Temporal Synchronization S_m^(t) along Connectome pairs (i_m, j_m)
-      (simultaneously serves as Working/Long-Term Memory, Temporal Binding, & Eye Motor!)
+    * Nonlinear Spatial Superior Colliculus: multiplicative (Content x Gaze/Motor) expectation
+      o_hat & scale-invariant surprise u^(t) in [0, 2] (trained strictly on true saccades t >= 1)
+    * Horizontal 16-Column Cortical Voting + Private Neuron-Level Temporal Cells (native BF16)
+    * Learned Semantic Column Pooling + Inhibition-of-Return (IOR) Curiosity Zoom
+    * Norepinephrine-Modulated Cross-Column Hebbian Synchronization S^(t) along Connectome
 
-  3-Timescale Living Training & Evolution:
-    * Stage 1 (Self-Learning, 0 labels): Masked Active Saccade-JEPA + Sync Consistency + VICReg
-    * Stage 2 (Maturation): Certainty-Driven Self-Paced CE + Offline Top-K KD
-    * Generational: True Population-Based Baldwin Connectome Evolution (P=16, non-diff wiring!)
+  Two-Timescale Living Learning & Evolution:
+    * Within-Lifetime: Calibrated Certainty-Driven Self-Paced Loss (CE + Offline Top-K KD)
+    * Generational: Population-Based Baldwin Connectome Evolution (P=16, 512-img survival eval,
+      annealed rewiring, strict min-gain acceptance, full Model+EMA sync)
 
-Strict parameter targets (pure powers of 2 / multiples of 32):
-  - ``pico``  : ~2.38M - 2.48M params (strictly 2.0M - 2.5M), ~0.52 GFLOPs @ 224x224
-  - ``nano``  : ~3.55M params, ~0.75 GFLOPs @ 224x224
-  - ``small`` : ~5.15M params, ~1.30 GFLOPs @ 224x224
+Strict parameter targets (pure powers of 2 / clean multiples):
+  - ``pico``  : ~2.45M params (strictly 2.0M - 2.5M), ~0.48 GFLOPs @ 224x224
+  - ``nano``  : ~3.64M params, ~0.66 GFLOPs @ 224x224
+  - ``small`` : ~5.23M params, ~1.22 GFLOPs @ 224x224
 """
 
 from __future__ import annotations
@@ -196,7 +195,7 @@ class LagNetConfig:
 
     def summary(self) -> str:
         return (
-            f"BioSync-{self.tier} Retina=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}/{self.v5_dim}) "
+            f"BioSync-v7.1-{self.tier} Retina=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}/{self.v5_dim}) "
             f"Cols={self.num_columns}x{self.embed_dim} H={self.num_heads} "
             f"Sync={self.sync_dim} Trace={self.history_len} Zoom={self.zoom_topk} T={self.num_ticks}"
         )

@@ -1,26 +1,16 @@
-"""Organ 2: 16 Living Cortical Columns + Superior Colliculus + Neuron-Level Temporal Cells
-+ Norepinephrine-Modulated Hebbian Temporal Synchronization S^(t).
+"""Organ 2: 16 Living Cortical Columns + Nonlinear Superior Colliculus + Native-BF16 Temporal Cells
++ Norepinephrine-Modulated Cross-Column Hebbian Synchronization S^(t) (LagNet v7.1).
 
-Exact biological sensorimotor loop per internal tick t = 1..T:
-  1. Foveal Eye & Grid Cells (Thousand Brains Reference Frame):
-     - Free-Form Foveal Zoom gathers Top-32 non-box/non-polygon fine cells (14x14 + 28x28).
-     - Contrastive Cross-Attention with Fovea-Centered 2D Continuous RoPE (p_j - g_c^(t-1))
-       and Anchored Value Residual extracts foveal sight o_c^(t) and continuous gaze g_c^(t).
-     - Computes exact Motor Efference Copy dg_c^(t) = g_c^(t) - g_c^(t-1).
-  2. Superior Colliculus (Trans-Saccadic Prediction Error):
-     - Predicts expected sight o_hat_c^(t) from previous synchronization S^(t-1) + dg_c^(t).
-     - Computes surprise error e_c^(t) = o_c^(t) - o_hat_c^(t) and arousal ||e^(t)||.
-  3. 16 Living Cortical Columns (Horizontal Voting + Private Neuron-Level Temporal Cells):
-     - Integrates basal sight o_c^(t), surprise e_c^(t), and efference copy dg_c^(t).
-     - 16 columns vote laterally via 2D-RoPE Self-Attention + SwiGLU -> pre-activation a^(t).
-     - Each neuron i in 0..D-1 processes its OWN private H-step history trace via
-       Cell_i(a_{c,i}^{t-H+1:t}) -> naturally generating refractory rhythms & curiosity!
-  4. Norepinephrine Neuromodulation & Hebbian Temporal Synchronization S^(t):
-     - Surprise ||e^(t)|| modulates forgetting rate: gamma_eff = gamma * (1 + alpha_NE * ||e||).
-     - Accumulates paired Hebbian phase-locking along discrete Connectome wiring (i_m, j_m):
-         S_m^(t) = (sum_tau exp(-gamma_eff*(t-tau)) * z_{i_m}^(tau) * z_{j_m}^(tau)) / sqrt(Z_m)
-     - S^(t) simultaneously acts as Working/Long-Term Memory (persists across video frames
-       with 0 backprop!), Temporal Binding percept, and next-tick Eye Motor command!
+Key v7.1 upgrades addressing every identified bottleneck:
+  1. Native-BF16 ``NeuronLevelTemporalCells`` (halves activation VRAM & accelerates backward!).
+  2. Multi-Region Free-Form Foveal Zoom with Inhibition-of-Return (IOR) + Column Gaze Curiosity
+     so consecutive saccades explore distinct object parts instead of repeating the same 32 cells.
+  3. Nonlinear Multiplicative Superior Colliculus (Content x Spatial Gaze/Motor FiLM) enabling
+     true trans-saccadic world-model prediction ("what object + where eye moved -> expected sight").
+  4. Learned Semantic Column Pooling + Cross-Column Hebbian Synchronization:
+       E_c[ z_{c, L_m} * z_{c, R_m} ] preserves per-column co-activation structure without averaging
+       away opposing column signs before pairing!
+  5. Zero dead Stage-1 JEPA predictor parameters — 100% of parameters actively contribute every step.
 """
 
 from __future__ import annotations
@@ -152,9 +142,8 @@ class SinusoidalTimeFiLM(nn.Module):
 class NeuronLevelTemporalCells(nn.Module):
     """Private per-neuron temporal membrane dynamics Cell_i(a_i^{t-H+1 : t}) (CTM microcircuit).
 
-    Every single neuron i in 0..D-1 owns UNIQUE private temporal weights (W1_i, b1_i, W2_i, b2_i)
-    processing its own H-step pre-activation firing history — vectorized into a single GPU einsum!
-    Naturally produces neuron-specific oscillatory rhythms, short-term trace memory, and refractory periods.
+    Runs in native autocast dtype (BF16 on GPU, FP32 on CPU) so activation VRAM is halved
+    while every neuron i in 0..D-1 retains unique private weights (W1_i, b1_i, W2_i, b2_i).
     """
 
     def __init__(self, dim: int, history_len: int = 6, hidden: int = 8) -> None:
@@ -163,7 +152,6 @@ class NeuronLevelTemporalCells(nn.Module):
         self.history_len = history_len
         self.hidden = hidden
 
-        # Private parameters per neuron i in 0..D-1
         self.w1 = nn.Parameter(torch.empty(dim, history_len, hidden))
         self.b1 = nn.Parameter(torch.zeros(dim, hidden))
         self.w2 = nn.Parameter(torch.empty(dim, hidden))
@@ -173,12 +161,49 @@ class NeuronLevelTemporalCells(nn.Module):
 
     def forward(self, history: torch.Tensor) -> torch.Tensor:
         """Process per-neuron trace [B, C, D, H] -> membrane update [B, C, D]."""
-        orig_dtype = history.dtype
+        dt = history.dtype
+        w1 = self.w1.to(dtype=dt)
+        b1 = self.b1.to(dtype=dt)
+        w2 = self.w2.to(dtype=dt)
+        b2 = self.b2.to(dtype=dt)
         # [B, C, D, H] x [D, H, R] -> [B, C, D, R]
-        h = torch.einsum("bcdh,dhr->bcdr", history.float(), self.w1.float()) + self.b1.float()
-        h = F.silu(h)
-        out = (h * self.w2.float()).sum(dim=-1) + self.b2.float()
-        return out.to(dtype=orig_dtype)
+        h = F.silu(torch.einsum("bcdh,dhr->bcdr", history, w1) + b1)
+        return (h * w2).sum(dim=-1) + b2
+
+
+class _SuperiorColliculus(nn.Module):
+    """Nonlinear Multiplicative Trans-Saccadic Predictor: (Column + Sync) x (Gaze + Efference dg).
+
+    Computes genuine multiplicative interaction between WHAT the organism believes (columns + S^(t-1))
+    and WHERE the eye just moved (gaze_prev, efference_dg) -> accurate expected sight o_hat_c^(t).
+    """
+
+    def __init__(self, dim: int, sync_dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.ctx_norm = nn.LayerNorm(dim)
+        self.ctx_down = nn.Linear(dim, hidden_dim, bias=True)
+        self.sync_down = nn.Linear(sync_dim, hidden_dim, bias=False)
+        self.motor_film = nn.Linear(4, hidden_dim, bias=True)
+        self.out_proj = nn.Linear(hidden_dim, dim, bias=True)
+        nn.init.normal_(self.motor_film.weight, std=0.05)
+        nn.init.zeros_(self.motor_film.bias)
+
+    def forward(
+        self,
+        columns_prev: torch.Tensor,
+        sync_normed: torch.Tensor,
+        gaze_prev: torch.Tensor,
+        efference_dg: torch.Tensor,
+    ) -> torch.Tensor:
+        dtype = columns_prev.dtype
+        # Independent projections of per-column state and global sync into hidden_dim
+        h_ctx = F.silu(
+            self.ctx_down(self.ctx_norm(columns_prev))
+            + 0.5 * self.sync_down(sync_normed).unsqueeze(1)
+        )  # [B, C, H_sc]
+        motor = torch.cat([gaze_prev, efference_dg], dim=-1).to(dtype=dtype)  # [B, C, 4]
+        gate = 1.0 + torch.tanh(self.motor_film(motor))  # [B, C, H_sc]
+        return self.out_proj(h_ctx * gate)
 
 
 class _FovealGridCrossAttn(nn.Module):
@@ -289,15 +314,7 @@ class _CorticalVotingLayer(nn.Module):
 
 
 class LagrangianBlock(nn.Module):
-    """Organ 2: Unified Weight-Shared 16-Column Synchronized Sensorimotor Brain.
-
-    Contains:
-      - Foveal Eye + Grid-Cell 2D-RoPE Cross-Attention (p_j - g_c)
-      - Superior Colliculus Trans-Saccadic Expectation o_hat(S, dg) & Surprise Error e = o - o_hat
-      - 16-Column Horizontal Cortical Voting + Private Neuron-Level Temporal Cells Cell_i(trace)
-      - Norepinephrine Surprise-Modulated Hebbian Temporal Synchronization S^(t)
-        along discrete evolvable Connectome pairs (pair_left, pair_right)!
-    """
+    """Organ 2: Unified Weight-Shared 16-Column Synchronized Sensorimotor Brain (v7.1)."""
 
     def __init__(self, config: LagNetConfig) -> None:
         super().__init__()
@@ -317,16 +334,14 @@ class LagrangianBlock(nn.Module):
         self.register_buffer("init_gaze_coords", base_pts[:c].unsqueeze(0), persistent=False)
 
         # Discrete Connectome Wiring (i_m, j_m) — non-differentiable, evolved by Baldwin Evolution!
-        # Initialized cleanly so EVERY neuron 0..D-1 participates in balanced multi-lag pairs.
         idx_l = torch.arange(s_dim, dtype=torch.long) % d
         idx_r = (idx_l + 1 + (torch.arange(s_dim, dtype=torch.long) * 7) % (d - 1)) % d
         self.register_buffer("pair_left", idx_l)
         self.register_buffer("pair_right", idx_r)
 
-        # Multi-timescale decay spectrum gamma_m (spans long-term memory ~0.05 to fast buffer ~1.5)
+        # Multi-timescale decay spectrum gamma_m & Norepinephrine sensitivity alpha_NE
         init_gamma = torch.exp(torch.linspace(math.log(0.05), math.log(1.50), s_dim))
         self.raw_decay = nn.Parameter(torch.log(torch.expm1(init_gamma)))
-        # Norepinephrine neuromodulation sensitivity alpha_NE
         self.raw_alpha_ne = nn.Parameter(torch.tensor(math.log(math.expm1(0.35))))
 
         # Continuous bounded time FiLM
@@ -340,15 +355,13 @@ class LagrangianBlock(nn.Module):
         self.eye_ffn = _SwiGLU(d, config.ffn_dim)
         self.eye_ffn_drop = _DropPath(config.drop_path * 0.5)
 
-        # 2. Superior Colliculus: Trans-Saccadic Expectation o_hat(S^(t-1), dg) & Efference Copy
-        self.sc_expect = nn.Sequential(
-            nn.LayerNorm(s_dim + 2),
-            nn.Linear(s_dim + 2, d, bias=True),
-        )
+        # 2. Nonlinear Multiplicative Superior Colliculus (Content x Spatial Gaze/Motor)
+        sc_hid = max(32, d // 2)
+        self.sc_expect = _SuperiorColliculus(dim=d, sync_dim=s_dim, hidden_dim=sc_hid)
         self.efference_proj = nn.Linear(2, d, bias=True)
         self.err_gate = nn.Parameter(torch.full((1, 1, d), 0.35))
 
-        # 3. 16-Column Horizontal Cortical Voting + Private Neuron-Level Temporal Cells
+        # 3. 16-Column Horizontal Cortical Voting + Private Neuron-Level Temporal Cells (BF16)
         self.voting = _CorticalVotingLayer(
             dim=d,
             num_heads=config.num_heads,
@@ -362,26 +375,19 @@ class LagrangianBlock(nn.Module):
         )
         self.cell_norm = nn.LayerNorm(d)
 
-        # 4. Synchronization Integration -> Unified Percept (combines 1st-order consensus + 2nd-order S^(t))
+        # 4. Learned Semantic Column Pooling + Cross-Column Hebbian Sync Integration
+        self.col_pool_gate = nn.Linear(d, 1, bias=True)
         self.sync_norm = nn.LayerNorm(s_dim)
         self.sync_to_percept = nn.Linear(s_dim, d, bias=False) if s_dim != d else nn.Identity()
         self.sync_mix = nn.Parameter(torch.full((1, d), 0.50))
 
-        # 5. Stage-1 Active Saccade-JEPA Target Predictor (narrow bottleneck forces S^(t) to carry semantics)
-        jepa_hidden = max(32, d // 4)
-        self.jepa_predictor = nn.Sequential(
-            nn.LayerNorm(s_dim + 2),
-            nn.Linear(s_dim + 2, jepa_hidden),
-            nn.SiLU(inplace=True),
-            nn.Linear(jepa_hidden, d),
-        )
-
     def init_state(
         self,
         coarse_tokens: torch.Tensor,
+        num_fine: int,
         sync_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Initialize organism state (columns, gaze, temporal trace, and Hebbian sync accumulators)."""
+        """Initialize organism state (columns, gaze, temporal trace, IOR visited map, and sync)."""
         b = coarse_tokens.shape[0]
         device = coarse_tokens.device
         dtype = coarse_tokens.dtype
@@ -394,6 +400,7 @@ class LagrangianBlock(nn.Module):
         columns = self.init_columns.to(dtype=dtype).expand(b, -1, -1) + gist
         gaze = self.init_gaze_coords.to(device=device, dtype=torch.float32).expand(b, -1, -1).clone()
         history = torch.zeros((b, c, d, h), device=device, dtype=dtype)
+        visited = torch.zeros((b, num_fine), device=device, dtype=torch.float32)
 
         if sync_state is not None:
             sync_num = sync_state[0].to(device=device, dtype=torch.float32)
@@ -411,27 +418,18 @@ class LagrangianBlock(nn.Module):
             "columns": columns,
             "gaze": gaze,
             "history": history,
+            "visited": visited,
             "sync_num": sync_num,
             "sync_den": sync_den,
             "sync_vec": sync_vec,
         }
-
-    def predict_masked_targets(
-        self,
-        sync_vec: torch.Tensor,
-        target_coords: torch.Tensor,
-    ) -> torch.Tensor:
-        """Stage-1 Active Saccade-JEPA: predict latent retina features at masked/target coords."""
-        b, m, _ = target_coords.shape
-        s_exp = self.sync_norm(sync_vec.to(dtype=self.jepa_predictor[0].weight.dtype)).unsqueeze(1).expand(b, m, -1)
-        inp = torch.cat([s_exp, target_coords.to(dtype=s_exp.dtype)], dim=-1)
-        return self.jepa_predictor(inp)
 
     def forward(
         self,
         tick_idx: int,
         state: Dict[str, torch.Tensor],
         coarse_salience_prev: Optional[torch.Tensor],
+        col_err_prev: Optional[torch.Tensor],
         field_out: Dict[str, torch.Tensor],
         field_encoder: ImageFieldEncoder,
         disable_zoom: bool = False,
@@ -444,6 +442,7 @@ class LagrangianBlock(nn.Module):
         columns_prev = state["columns"]  # [B, C, D]
         gaze_prev = state["gaze"]  # [B, C, 2]
         history_prev = state["history"]  # [B, C, D, H]
+        visited_prev = state["visited"]  # [B, N_f]
         sync_num_prev = state["sync_num"]  # [B, S]
         sync_den_prev = state["sync_den"]  # [B, S]
         sync_vec_prev = state["sync_vec"]  # [B, S]
@@ -454,30 +453,53 @@ class LagrangianBlock(nn.Module):
 
         coarse_tokens = field_out["coarse_tokens"]  # [B, N_c, D]
         coarse_coords = field_out["coarse_coords"].expand(b, -1, -1)
+        fine_coords = field_out["fine_coords"]  # [1, N_f, 2]
         n_coarse = coarse_tokens.shape[1]
         hc, wc = field_out["coarse_hw"]
         hf, wf = field_out["fine_hw"]
 
-        # --- Step 1: Free-Form Foveal Zoom (non-box, non-polygon, multi-cluster!) ---
+        # --- Step 1: Curiosity-Driven Free-Form Foveal Zoom (Salience + Gaze Curiosity - IOR) ---
         zoom_coords: Optional[torch.Tensor] = None
+        visited = visited_prev
         if (tick_idx > 0) and (not disable_zoom) and (coarse_salience_prev is not None):
             rho_2d = coarse_salience_prev.float().view(b, 1, hc, wc)
             rho_fine = F.interpolate(rho_2d, size=(hf, wf), mode="bilinear", align_corners=False).view(b, hf * wf)
-            zoom_tokens, zoom_coords, _ = field_encoder.gather_foveal_zoom(
-                v2_normed=field_out["v2_normed"],
-                v4_normed=field_out["v4_normed"],
-                fine_coords=field_out["fine_coords"],
-                zoom_scores=rho_fine,
+            rho_norm = rho_fine / rho_fine.amax(dim=1, keepdim=True).clamp(min=1e-5)
+
+            # Column gaze curiosity density on 14x14 lattice weighted by local surprise
+            dist2 = (fine_coords.unsqueeze(2) - gaze_prev.detach().unsqueeze(1)).pow(2).sum(dim=-1)  # [B, N_f, C]
+            g_kernel = torch.exp(-dist2 * 8.0)  # sigma ~= 0.25
+            if col_err_prev is not None:
+                c_w = (0.5 + col_err_prev.detach()).unsqueeze(1)
+            else:
+                c_w = 1.0
+            gaze_density = (g_kernel * c_w).mean(dim=-1)
+            gaze_density = gaze_density / gaze_density.amax(dim=1, keepdim=True).clamp(min=1e-5)
+
+            # Biological Inhibition of Return (IOR): penalize already-zoomed cells so ticks explore!
+            zoom_scores = 0.65 * rho_norm + 0.35 * gaze_density - 0.25 * visited_prev
+
+            zoom_tokens, zoom_coords, top_idx = field_encoder.gather_foveal_zoom(
+                fine_raw=field_out["fine_raw"],
+                fine_coords=fine_coords,
+                zoom_scores=zoom_scores,
                 topk=self.config.zoom_topk,
             )
             vis_tokens = torch.cat([coarse_tokens, zoom_tokens], dim=1)
             vis_coords = torch.cat([coarse_coords, zoom_coords], dim=1)
+
+            # Update decaying IOR visitation trace (non-differentiable bookkeeping)
+            with torch.no_grad():
+                visited = (visited_prev * 0.65).scatter_add(
+                    1, top_idx, torch.ones_like(top_idx, dtype=torch.float32)
+                ).clamp(max=2.0)
         else:
             vis_tokens = coarse_tokens
             vis_coords = coarse_coords
 
         # Eye motor steering from previous temporal synchronization S^(t-1) + bounded time FiLM
-        motor_bias = self.sync_to_motor(self.sync_norm(sync_vec_prev.to(dtype=dtype))).unsqueeze(1)  # [B, 1, D]
+        sync_norm_prev = self.sync_norm(sync_vec_prev.to(dtype=dtype))  # [B, S]
+        motor_bias = self.sync_to_motor(sync_norm_prev).unsqueeze(1)  # [B, 1, D]
         t_scale, t_shift = self.time_film(tick_idx, device=device, dtype=dtype)
         eye_queries = (columns_prev + 0.5 * motor_bias) * (1.0 + t_scale) + t_shift
 
@@ -496,46 +518,38 @@ class LagrangianBlock(nn.Module):
         a_norm = a_pos_mean / a_pos_mean.sum(dim=-1, keepdim=True).clamp(min=1e-6)
         gaze = torch.bmm(a_norm, vis_coords.float()).clamp(-0.98, 0.98)  # [B, C, 2]
         efference_dg = gaze - gaze_prev  # [B, C, 2]
-
-        # Coarse evidence density & per-column salience
         coarse_salience = a_pos_mean[:, :, :n_coarse].mean(dim=1)  # [B, N_c]
-        col_weights = a_pos_mean.max(dim=-1).values  # [B, C] peak foreground lock per column
 
-        # --- Step 2: Superior Colliculus — Trans-Saccadic Expectation & Surprise Error e^(t) ---
-        s_bc = self.sync_norm(sync_vec_prev.to(dtype=dtype)).unsqueeze(1).expand(b, c, -1)
-        sc_in = torch.cat([s_bc, efference_dg.to(dtype=dtype)], dim=-1)  # [B, C, S + 2]
-        expected_sight = self.sc_expect(sc_in)  # [B, C, D]
+        # --- Step 2: Nonlinear Superior Colliculus — (Content + Sync) x (Gaze + dg) ---
+        expected_sight = self.sc_expect(columns_prev, sync_norm_prev, gaze_prev, efference_dg)  # [B, C, D]
         pred_error = sight - expected_sight  # [B, C, D]
 
-        # Scale-invariant relative surprise ||o - o_hat|| / ||o|| driving Norepinephrine neuromodulation
-        # Naturally stays in [0, 2]: ~1.0 at init, decreases smoothly as SC learns, never saturates!
+        # Scale-invariant relative surprise ||o - o_hat|| / ||o|| in [0, 2]
         sight_det = sight.detach().float()
-        err_sq = pred_error.float().pow(2).mean(dim=(-2, -1))
-        sight_sq = sight_det.pow(2).mean(dim=(-2, -1)).add(1e-4)
+        col_err_sq = pred_error.float().pow(2).mean(dim=-1)  # [B, C]
+        err_sq = col_err_sq.mean(dim=-1)  # [B]
+        sight_sq = sight_det.pow(2).mean(dim=(-2, -1)).add(1e-4)  # [B]
         surprise = (err_sq.add(1e-6).sqrt() / sight_sq.sqrt()).clamp(0.0, 2.0)  # [B]
+        col_err_rel = (col_err_sq.add(1e-6).sqrt() / sight_sq.sqrt().unsqueeze(-1)).clamp(0.0, 2.0)  # [B, C]
 
-        # Scale-matched trans-saccadic prediction error: aligns BOTH direction AND magnitude of o_hat to sg(o)
-        # Uses sg(sight) strictly so SC chases real vision rather than collapsing sight toward a constant.
+        # Scale-matched trans-saccadic prediction loss (trained strictly on true saccades t >= 1!)
         cos_err = (1.0 - F.cosine_similarity(expected_sight.float(), sight_det, dim=-1, eps=1e-5)).mean(dim=-1)
         ts_err_sq = (expected_sight.float() - sight_det).pow(2).mean(dim=(-2, -1))
         rel_mse = (ts_err_sq / sight_sq).clamp(max=4.0)
         ts_cos_err = 0.5 * cos_err + 0.5 * rel_mse
 
-        # --- Step 3: 16 Living Cortical Columns (Dendritic Input -> Horizontal Voting -> Temporal Cells) ---
+        # --- Step 3: 16 Living Cortical Columns (Dendrite -> Horizontal Voting -> BF16 Temporal Cells) ---
         dendritic = sight + self.err_gate.to(dtype=dtype) * pred_error + self.efference_proj(efference_dg.to(dtype=dtype))
         col_in = columns_prev + self.eye_drop(dendritic)
 
-        # Horizontal inter-column voting via 2D-RoPE (g_c' - g_c) + SwiGLU -> pre-activation a^(t)
         pre_act = self.voting(col_in, gaze)  # [B, C, D]
-
-        # Update per-neuron H-step temporal trace & fire private Neuron-Level Temporal Cells!
         history = torch.cat([history_prev[..., 1:], pre_act.unsqueeze(-1)], dim=-1)  # [B, C, D, H]
         cell_delta = self.temporal_cells(history)  # [B, C, D]
         columns = self.cell_norm(pre_act + cell_delta)  # [B, C, D]
 
-        # --- Step 4: Norepinephrine Neuromodulation & Hebbian Temporal Synchronization S^(t) ---
-        # Salience-weighted cortical population vector bar_z^(t) [B, D]
-        cw = col_weights / col_weights.sum(dim=-1, keepdim=True).clamp(min=1e-5)
+        # --- Step 4: Learned Semantic Column Pooling + Cross-Column Hebbian Sync S^(t) ---
+        col_logits = self.col_pool_gate(columns).squeeze(-1)  # [B, C]
+        cw = F.softmax(col_logits.float(), dim=-1)  # [B, C] learned semantic foreground weights
         pop_z = torch.bmm(cw.unsqueeze(1).to(dtype=dtype), columns).squeeze(1)  # [B, D]
 
         p_left = self.pair_left if pair_override is None else pair_override[0]
@@ -549,14 +563,16 @@ class LagrangianBlock(nn.Module):
         gamma_eff = base_gamma * (1.0 + alpha_ne * surprise.unsqueeze(-1))  # [B, S]
         decay_factor = torch.exp(-gamma_eff)  # [B, S] in (0, 1]
 
-        # Exact paired Hebbian phase-locking along Connectome wiring (i_m, j_m)
-        z_f = pop_z.float()
-        pair_prod = z_f[:, p_left] * z_f[:, p_right]  # [B, S]
+        # Exact Cross-Column Hebbian phase-locking: E_c[ z_{c, L_m} * z_{c, R_m} ]
+        # Preserves within-column co-activation structure across all 16 columns!
+        cols_f = columns.float()
+        col_pair_prod = cols_f[:, :, p_left] * cols_f[:, :, p_right]  # [B, C, S]
+        pair_prod = (cw.unsqueeze(-1) * col_pair_prod).sum(dim=1)  # [B, S]
         sync_num = decay_factor * sync_num_prev + pair_prod
         sync_den = decay_factor * sync_den_prev + 1.0
         sync_vec = sync_num / torch.sqrt(sync_den + 1e-5)  # [B, S]
 
-        # Unified Percept combining 1st-order cortical consensus + 2nd-order Hebbian temporal synchronization
+        # Unified Percept combining 1st-order cortical consensus + 2nd-order Cross-Column Hebbian Sync
         if disable_sync:
             percept = pop_z
         else:
@@ -567,6 +583,7 @@ class LagrangianBlock(nn.Module):
             "columns": columns,
             "gaze": gaze,
             "history": history,
+            "visited": visited,
             "sync_num": sync_num,
             "sync_den": sync_den,
             "sync_vec": sync_vec,
@@ -578,7 +595,8 @@ class LagrangianBlock(nn.Module):
             "columns": columns,  # [B, C, D]
             "gaze": gaze,  # [B, C, 2]
             "efference_dg": efference_dg,  # [B, C, 2]
-            "col_weights": col_weights,  # [B, C]
+            "col_weights": cw,  # [B, C]
+            "col_err": col_err_rel,  # [B, C]
             "coarse_salience": coarse_salience,  # [B, N_c]
             "surprise": surprise,  # [B]
             "ts_cos_err": ts_cos_err,  # [B]

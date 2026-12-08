@@ -1,4 +1,4 @@
-"""MorphoDet: LagNet v7.0 — 16-Column Synchronized Sensorimotor Organism."""
+"""MorphoDet: LagNet v7.1 — 16-Column Synchronized Sensorimotor Organism."""
 
 from morphodet.lagrangian import (
     BaldwinConnectomeEvolver,
@@ -11,7 +11,6 @@ from morphodet.lagrangian import (
     LagrangianBlock,
     NeuronLevelTemporalCells,
     RMSNorm2d,
-    SelfSupervisedSaccadeLoss,
     SinusoidalTimeFiLM,
     apply_2d_rope,
     build_2d_rope_freqs,
@@ -20,7 +19,7 @@ from morphodet.lagrangian import (
     sparse_kd_loss_per_sample,
 )
 
-__version__ = "7.0.0"
+__version__ = "7.1.0"
 
 __all__ = [
     "LagNetConfig",
@@ -36,7 +35,6 @@ __all__ = [
     "LagNet",
     "LagNetDetector",
     "LagNetLoss",
-    "SelfSupervisedSaccadeLoss",
     "soft_cross_entropy",
     "sparse_kd_loss",
     "sparse_kd_loss_per_sample",

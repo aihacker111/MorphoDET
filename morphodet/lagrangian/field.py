@@ -1,19 +1,19 @@
-"""Organ 1: Biological Retina & Free-Form Foveal Aperture (1-Pass).
+"""Organ 1: Biological Retina & Fast Free-Form Foveal Aperture (1-Pass, v7.1).
 
 Encodes raw visual input ONCE into:
   - Peripheral Visual Field : ``coarse_tokens [B, 49, D]`` @ 7x7 (100% pixel coverage)
-  - High-Acuity Foveal Banks: ``v4_normed [B, 128, 14, 14]`` + ``v2_normed [B, 64, 28, 28]``
+  - Fused Foveal Bank       : ``fine_raw [B, 196, v4_dim + v2_dim]`` @ 14x14 (V4 + 2x2-pooled V2)
 
-Supports:
-  - **Free-Form Foveal Sampling** (non-box, non-polygon, multi-cluster Top-M cells)
-    combining 14x14 V4 part features + 28x28 sub-pixel V2 detail ONLY at zoomed cells.
-  - **Developmental Self-Learning Masking** (``mask_ratio > 0``): masks a fraction of
-    spatial patches for Stage-1 Active Saccade-JEPA without altering architecture weights.
+Key v7.1 improvements:
+  - Pre-aligns V2 onto the 14x14 lattice via ``avg_pool2d`` ONCE per image so active ticks
+    use a single vectorized ``torch.gather`` instead of slow CUDA ``grid_sample`` backward atomics!
+  - Relative per-sample salience normalization for foveal gates (fixes saturated sigmoid on small
+    softmax attention probabilities!).
 """
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 
 import torch
 import torch.nn as nn
@@ -219,18 +219,8 @@ class ImageFieldEncoder(nn.Module):
         gy, gx = torch.meshgrid(ly, lx, indexing="ij")
         return torch.stack([gx, gy], dim=-1).view(1, h * w, 2)
 
-    def forward(
-        self,
-        images: torch.Tensor,
-        coarse_keep_mask: Optional[torch.Tensor] = None,
-    ) -> Dict[str, torch.Tensor]:
-        """Encode image ONCE into frozen peripheral (7x7) and foveal (14x14 + 28x28) banks.
-
-        Args:
-            images: ``[B, 3, H, W]`` input tensor.
-            coarse_keep_mask: Optional ``[B, H_c*W_c]`` binary mask (1=visible, 0=masked)
-                used during Stage-1 Active Saccade-JEPA self-learning.
-        """
+    def forward(self, images: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Encode image ONCE into peripheral (7x7) and aligned fine foveal (14x14 V4+V2) banks."""
         v1 = self.v1_stage(images)
         v2 = self.v2_stage(v1)
         v4 = self.v4_stage(v2)
@@ -244,22 +234,16 @@ class ImageFieldEncoder(nn.Module):
         v4_normed = self.v4_norm(v4)
         v2_normed = self.v2_norm(v2)
 
-        if coarse_keep_mask is not None:
-            m_c = coarse_keep_mask.to(device=coarse_tokens.device, dtype=coarse_tokens.dtype)
-            coarse_tokens = coarse_tokens * m_c.unsqueeze(-1)
-            m_2d = m_c.view(images.shape[0], 1, hc, wc)
-            m_v4 = F.interpolate(m_2d.float(), size=(hf, wf), mode="nearest").to(dtype=v4_normed.dtype)
-            m_v2 = F.interpolate(m_2d.float(), size=v2_normed.shape[-2:], mode="nearest").to(dtype=v2_normed.dtype)
-            v4_normed = v4_normed * m_v4
-            v2_normed = v2_normed * m_v2
+        # Pre-align sharp V2 detail onto the 14x14 foveal lattice ONCE -> fast gather, zero grid_sample!
+        v2_aligned = F.adaptive_avg_pool2d(v2_normed, (hf, wf))
+        fine_raw = torch.cat([v4_normed, v2_aligned], dim=1).flatten(2).transpose(1, 2).contiguous()  # [B, N_f, C4+C2]
 
         return {
             "v1": v1,
             "v2": v2,
             "v4": v4,
             "v5": v5,
-            "v2_normed": v2_normed,
-            "v4_normed": v4_normed,
+            "fine_raw": fine_raw,
             "coarse_tokens": coarse_tokens,
             "coarse_coords": self.build_coords(hc, wc, images.device),
             "coarse_hw": (hc, wc),
@@ -269,35 +253,30 @@ class ImageFieldEncoder(nn.Module):
 
     def gather_foveal_zoom(
         self,
-        v2_normed: torch.Tensor,
-        v4_normed: torch.Tensor,
+        fine_raw: torch.Tensor,
         fine_coords: torch.Tensor,
         zoom_scores: torch.Tensor,
         topk: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Select Top-M free-form (non-box, non-polygon, multi-cluster) foveal cells."""
-        b, c4, hf, wf = v4_normed.shape
-        n_fine = hf * wf
+        """Select Top-M free-form (non-box, non-polygon, multi-cluster) foveal cells via fast gather."""
+        b, n_fine, c_fine = fine_raw.shape
         m = min(int(topk), n_fine)
 
         top_vals, top_idx = torch.topk(zoom_scores.float(), k=m, dim=1, largest=True, sorted=False)
-        gates = 0.5 + 0.5 * torch.sigmoid(top_vals)
 
-        v4_flat = v4_normed.flatten(2).transpose(1, 2)
-        idx_c4 = top_idx.unsqueeze(-1).expand(-1, -1, c4)
-        f_v4 = torch.gather(v4_flat, dim=1, index=idx_c4)
+        # Relative per-sample salience gate in [0.55, 1.0]: fixes constant-saturation on small softmax probs!
+        v_min = top_vals.amin(dim=1, keepdim=True)
+        v_span = (top_vals.amax(dim=1, keepdim=True) - v_min).clamp(min=1e-5)
+        gates = 0.55 + 0.45 * ((top_vals - v_min) / v_span)
+
+        idx_f = top_idx.unsqueeze(-1).expand(-1, -1, c_fine)
+        raw_sel = torch.gather(fine_raw, dim=1, index=idx_f)
 
         coords_exp = fine_coords.expand(b, -1, -1)
         idx_2 = top_idx.unsqueeze(-1).expand(-1, -1, 2)
         zoom_coords = torch.gather(coords_exp, dim=1, index=idx_2)
 
-        grid = zoom_coords.unsqueeze(2).to(dtype=v2_normed.dtype)
-        f_v2 = F.grid_sample(
-            v2_normed, grid, mode="bilinear", padding_mode="border", align_corners=False
-        ).squeeze(-1).transpose(1, 2)
-
-        raw_fine = torch.cat([f_v4, f_v2], dim=-1)
-        zoom_tokens = self.fine_proj(raw_fine) * gates.unsqueeze(-1).to(dtype=raw_fine.dtype)
+        zoom_tokens = self.fine_proj(raw_sel) * gates.unsqueeze(-1).to(dtype=raw_sel.dtype)
         return zoom_tokens, zoom_coords, top_idx
 
     @staticmethod

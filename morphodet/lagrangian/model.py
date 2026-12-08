@@ -1,9 +1,8 @@
-"""Complete 16-Column Synchronized Sensorimotor Organism (LagNet v7.0):
-  - LagNet         : Organ 1 (1-Pass Biological Retina with Free-Form Foveal Aperture)
-                     + Organ 2 (16 Living Cortical Columns + Superior Colliculus +
-                     Neuron-Level Temporal Cells + Norepinephrine Hebbian Sync S^(t))
-                     + Stage-1 Active Saccade-JEPA (forward_ssl)
-                     + Stage-2 Certainty-Driven Classification & Early Halting
+"""Complete 16-Column Synchronized Sensorimotor Organism (LagNet v7.1):
+  - LagNet         : Organ 1 (1-Pass Biological Retina with Fast Free-Form Foveal Aperture)
+                     + Organ 2 (16 Living Cortical Columns + Nonlinear Superior Colliculus +
+                     Native-BF16 Neuron-Level Temporal Cells + Cross-Column Hebbian Sync S^(t))
+                     + Certainty-Driven Classification & Zero-Param Early Halting
                      + Lifelong Streaming Continuity (sync_state carried across frames)
   - LagNetDetector : 1:1 ImageNet -> COCO Object Detector via Differentiable Cortical
                      Column Splatting into CompetitiveHunterAgents
@@ -24,51 +23,8 @@ from morphodet.lagrangian.particles import LagrangianBlock
 from morphodet.models.agents import CompetitiveHunterAgents
 
 
-def _sample_structured_mask(
-    batch_size: int,
-    grid_hw: Tuple[int, int],
-    mask_ratio: float,
-    device: torch.device,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Generate a combined block + scatter spatial mask with fixed masked count M per sample.
-
-    Returns:
-      - ``keep_mask`` : [B, N] bool (True = visible to student retina, False = masked)
-      - ``masked_idx``: [B, M] int64 indices of masked coarse patches to predict
-    """
-    h, w = grid_hw
-    n = h * w
-    m = max(1, min(n - 1, int(round(n * float(mask_ratio)))))
-
-    # Combine a smooth random 2D spatial blob (encourages multi-patch object completion)
-    # with i.i.d. scatter noise so both coherent regions and fine gaps are masked.
-    gy = torch.linspace(-1.0, 1.0, h, device=device).view(1, h, 1)
-    gx = torch.linspace(-1.0, 1.0, w, device=device).view(1, 1, w)
-    cy = torch.empty((batch_size, 1, 1), device=device).uniform_(-0.75, 0.75)
-    cx = torch.empty((batch_size, 1, 1), device=device).uniform_(-0.75, 0.75)
-    dist2 = (gx - cx).pow(2) + (gy - cy).pow(2)
-    blob_score = torch.exp(-dist2 / 0.45).view(batch_size, n)
-    scores = 0.65 * blob_score + 0.35 * torch.rand((batch_size, n), device=device)
-
-    masked_idx = torch.topk(scores, k=m, dim=-1, largest=True).indices  # [B, M]
-    keep_mask = torch.ones((batch_size, n), device=device, dtype=torch.bool)
-    keep_mask.scatter_(1, masked_idx, False)
-    return keep_mask, masked_idx
-
-
 class LagNet(nn.Module):
-    """16-Column Synchronized Sensorimotor Visual Organism (LagNet v7.0).
-
-    Two anatomical organs unified by one temporal binding representation S^(t):
-      1. ``ImageFieldEncoder`` encodes the Retina ONCE (Peripheral 7x7 + Free-Form Foveal Zoom).
-      2. ``LagrangianBlock`` runs T biological sensorimotor ticks:
-           * Fovea-Centered Grid-Cell Cross-Attention (2D-RoPE on p_j - g_c)
-           * Superior Colliculus trans-saccadic expectation o_hat(S, dg) & surprise e = o - o_hat
-           * 16-Column Horizontal Voting + Private Neuron-Level Temporal Cells Cell_i(trace)
-           * Norepinephrine-modulated Hebbian Temporal Synchronization S^(t) along Connectome
-      3. Direct high-width Percept Readout (D -> K) enables Certainty-Driven Self-Paced
-         Training and natural Certainty-Driven Halting at inference with 0 extra halting params.
-    """
+    """16-Column Synchronized Sensorimotor Visual Organism (LagNet v7.1)."""
 
     def __init__(
         self,
@@ -123,17 +79,19 @@ class LagNet(nn.Module):
         """Run T sensorimotor ticks starting from cached Retina features ``fdict``.
 
         Reused directly by both ``forward_lagrangian`` and ``BaldwinConnectomeEvolver``
-        so P=16 evolutionary genomes evaluate in <2s without re-running the Retina!
+        so P=16 evolutionary genomes evaluate in <3s without re-running the Retina!
         """
         coarse_tokens = fdict["coarse_tokens"]
         b = coarse_tokens.shape[0]
         device = coarse_tokens.device
+        hf, wf = fdict["fine_hw"]
         t_total = max(1, int(num_ticks) if num_ticks is not None else int(self.config.num_ticks))
         min_h = int(self.config.min_halt_ticks if min_halt_ticks is None else min_halt_ticks)
         log_k = math.log(float(max(2, self.num_classes)))
 
-        state = self.core.init_state(coarse_tokens, sync_state=sync_state)
+        state = self.core.init_state(coarse_tokens, num_fine=hf * wf, sync_state=sync_state)
         coarse_salience: Optional[torch.Tensor] = None
+        col_err_prev: Optional[torch.Tensor] = None
 
         logits_list: List[torch.Tensor] = []
         certainty_list: List[torch.Tensor] = []
@@ -160,6 +118,7 @@ class LagNet(nn.Module):
                 tick_idx=t,
                 state=state,
                 coarse_salience_prev=coarse_salience,
+                col_err_prev=col_err_prev,
                 field_out=fdict,
                 field_encoder=self.field,
                 disable_zoom=disable_zoom,
@@ -171,6 +130,7 @@ class LagNet(nn.Module):
 
             state = step_out["state"]
             coarse_salience = step_out["coarse_salience"]
+            col_err_prev = step_out["col_err"]
             last_step = step_out
 
             logits_t = self._classify_percept(step_out["percept"], apply_drop=True)
@@ -223,6 +183,7 @@ class LagNet(nn.Module):
             "columns": last_step["columns"],  # [B, C, D]
             "gaze": last_step["gaze"],  # [B, C, 2]
             "col_weights": last_step["col_weights"],  # [B, C]
+            "visited": state["visited"],  # [B, N_f] IOR visitation map
             "coarse_salience": coarse_salience,  # [B, N_c]
             "gaze_traj": gaze_traj,
             "zoom_traj": zoom_traj,
@@ -242,7 +203,6 @@ class LagNet(nn.Module):
         images: torch.Tensor,
         num_ticks: Optional[int] = None,
         sync_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        coarse_keep_mask: Optional[torch.Tensor] = None,
         cert_halt_thresh: float = 0.0,
         min_halt_ticks: Optional[int] = None,
         disable_zoom: bool = False,
@@ -250,17 +210,8 @@ class LagNet(nn.Module):
         lesion_tick: int = -1,
         lesion_frac: float = 0.0,
     ) -> Dict[str, Any]:
-        """Run 1-pass Biological Retina encoding + T Synchronized Sensorimotor ticks.
-
-        Supports:
-          - Lifelong video streaming (pass ``sync_state=tuple(s.detach() for s in prev["sync_state"])``)
-          - Stage-1 masked retina input (``coarse_keep_mask``)
-          - Arbitrary test-time compute scaling (``num_ticks = 1..16``)
-          - Certainty-Driven Early Halting at inference (``cert_halt_thresh > 0``)
-          - Controlled ablations (``disable_zoom=True``, ``disable_sync=True``)
-          - Mid-thought cortical column lesion stress testing (``lesion_tick``, ``lesion_frac``)
-        """
-        fdict = self.field(images, coarse_keep_mask=coarse_keep_mask)
+        """Run 1-pass Biological Retina encoding + T Synchronized Sensorimotor ticks."""
+        fdict = self.field(images)
         return self.forward_from_field(
             fdict=fdict,
             num_ticks=num_ticks,
@@ -272,57 +223,6 @@ class LagNet(nn.Module):
             lesion_tick=lesion_tick,
             lesion_frac=lesion_frac,
         )
-
-    def forward_ssl(
-        self,
-        images: torch.Tensor,
-        ema_model: "LagNet",
-        mask_ratio: float = 0.55,
-        num_ticks: Optional[int] = None,
-    ) -> Dict[str, torch.Tensor]:
-        """Stage-1 Developmental Self-Learning (0 Labels): Masked Active Saccade-JEPA.
-
-        1. EMA Target Organism observes the FULL unmasked image -> target retina features + S_EMA.
-        2. Student Organism observes a masked retina (~55% blind) over T active saccades -> S^(T).
-        3. Student predicts the masked target retina features from (S^(T), masked_coords).
-        """
-        b = images.shape[0]
-        device = images.device
-
-        # Unmasked EMA target (stop-gradient world model reference)
-        with torch.no_grad():
-            ema_out = ema_model.forward_lagrangian(images, num_ticks=num_ticks)
-            target_tokens = ema_out["coarse_tokens"].detach()  # [B, N_c, D]
-            coarse_coords = ema_out["coarse_coords"].expand(b, -1, -1)  # [B, N_c, 2]
-            sync_target = ema_out["sync_vec"].detach()  # [B, S]
-            coarse_hw = ema_out["coarse_hw"]
-
-        # Mask coarse retina cells (combined block + scatter) & run student active saccades
-        keep_mask, masked_idx = _sample_structured_mask(b, coarse_hw, mask_ratio=mask_ratio, device=device)
-        student_out = self.forward_lagrangian(
-            images,
-            num_ticks=num_ticks,
-            coarse_keep_mask=keep_mask,
-        )
-
-        # Gather coordinates & target latent representations for masked patches
-        idx_c = masked_idx.unsqueeze(-1).expand(-1, -1, 2)
-        idx_d = masked_idx.unsqueeze(-1).expand(-1, -1, target_tokens.shape[-1])
-        masked_coords = torch.gather(coarse_coords, dim=1, index=idx_c)  # [B, M, 2]
-        target_masked = torch.gather(target_tokens, dim=1, index=idx_d)  # [B, M, D]
-
-        # Predict masked latent patches from temporal synchronization S^(T)
-        pred_masked = self.core.predict_masked_targets(student_out["sync_vec"], masked_coords)  # [B, M, D]
-
-        return {
-            "pred_masked": pred_masked,
-            "target_masked": target_masked,
-            "sync_student": student_out["sync_vec"],
-            "sync_target": sync_target,
-            "percept_student": student_out["percept"],
-            "ts_cos_err_seq": student_out["ts_cos_err_seq"],
-            "surprise_seq": student_out["surprise_seq"],
-        }
 
     def forward(
         self,
@@ -375,12 +275,9 @@ class LagNet(nn.Module):
         )
 
     def parameter_breakdown(self) -> Dict[str, int]:
-        jepa_p = sum(p.numel() for p in self.core.jepa_predictor.parameters())
-        core_p = sum(p.numel() for p in self.core.parameters()) - jepa_p
         return {
             "retina": sum(p.numel() for p in self.field.parameters()),
-            "cortical_core": core_p,
-            "jepa_predictor": jepa_p,
+            "cortical_core": sum(p.numel() for p in self.core.parameters()),
             "readout": sum(p.numel() for p in self.classifier.parameters())
             + sum(p.numel() for p in self.readout_norm.parameters()),
             "total": self.total_parameter_count(),
@@ -397,11 +294,11 @@ class LagNet(nn.Module):
 
 
 class LagNetDetector(nn.Module):
-    """End-to-End NMS-Free Object Detector built 1:1 on the 16-Column LagNet v7.0 Backbone.
+    """End-to-End NMS-Free Object Detector built 1:1 on the 16-Column LagNet v7.1 Backbone.
 
-    Differentiably splats the C=16 living cortical columns (gaze, state) onto the 14x14 map,
-    fuses with sharp V2/V4 retinal fields and coarse foreground salience, and feeds
-    CompetitiveHunterAgents.
+    Differentiably splats the C=16 living cortical columns (gaze, state, learned weights)
+    onto the 14x14 map, fuses with sharp V2/V4 retinal fields and coarse foreground salience,
+    and feeds CompetitiveHunterAgents.
     """
 
     def __init__(
@@ -459,7 +356,7 @@ class LagNetDetector(nn.Module):
         splat_feat, density_map = ImageFieldEncoder.splat_particles(
             states=lag["columns"],
             coords=lag["gaze"],
-            weights=lag["col_weights"].clamp(min=0.05),
+            weights=lag["col_weights"].clamp(min=0.02),
             grid_hw=v4_hw,
         )
         splat_feat = splat_feat.to(dtype=v4.dtype)
