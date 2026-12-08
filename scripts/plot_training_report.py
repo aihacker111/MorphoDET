@@ -28,7 +28,7 @@ def _load_metrics_csv(path: Path) -> List[Dict[str, Any]]:
                         "ticks": int(float(row.get("ticks", 0))),
                         "lr": float(row.get("lr", 0.0)),
                         "train_loss": float(row.get("train_loss", 0.0)),
-                        "flow_loss": float(row.get("mono_loss", row.get("flow_loss", row.get("pc_loss", 0.0)))),
+                        "flow_loss": float(row.get("ts_loss", row.get("mono_loss", row.get("flow_loss", row.get("pc_loss", 0.0))))),
                         "val_loss": float(row.get("val_loss", 0.0)),
                         "val_top1": float(row.get("val_top1", 0.0)),
                         "val_top1_t1": float(row.get("val_top1_t1", 0.0)),

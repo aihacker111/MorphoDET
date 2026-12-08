@@ -1,21 +1,19 @@
-"""Frozen Multi-Scale Visual World Encoder for Living Active Bayesian Vision.
+"""Organ 1: Biological Retina & Free-Form Foveal Aperture (1-Pass).
 
-Runs ONCE per image to construct the anchored sensory environment I:
-  - ``coarse_tokens`` : [B, H_c*W_c, D]   (7x7 = 49 peripheral global tokens, 100% pixel coverage)
-  - ``coarse_coords`` : [1, H_c*W_c, 2]   (exact continuous 2D coords in [-1, 1]^2)
-  - ``v4``            : [B, v4_dim, H/16, W/16] (14x14 mid-level part map)
-  - ``v2``            : [B, v2_dim, H/8,  W/8 ] (28x28 high-res fine detail map)
-  - ``fine_coords``   : [1, H_f*W_f, 2]   (exact continuous 2D coords on 14x14 zoom lattice)
+Encodes raw visual input ONCE into:
+  - Peripheral Visual Field : ``coarse_tokens [B, 49, D]`` @ 7x7 (100% pixel coverage)
+  - High-Acuity Foveal Banks: ``v4_normed [B, 128, 14, 14]`` + ``v2_normed [B, 64, 28, 28]``
 
-During active reasoning ticks t >= 2, ``gather_foveal_zoom(...)`` selectively zooms
-into ONLY Top-M (e.g. 32) high-evidence locations on 14x14 AND simultaneously pulls
-28x28 sub-pixel V2 detail at those exact coordinates — giving 28x28 sharpness at ~4%
-of 28x28 attention cost!
+Supports:
+  - **Free-Form Foveal Sampling** (non-box, non-polygon, multi-cluster Top-M cells)
+    combining 14x14 V4 part features + 28x28 sub-pixel V2 detail ONLY at zoomed cells.
+  - **Developmental Self-Learning Masking** (``mask_ratio > 0``): masks a fraction of
+    spatial patches for Stage-1 Active Saccade-JEPA without altering architecture weights.
 """
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -157,11 +155,7 @@ class _InvertedResSE(nn.Module):
 
 
 class ImageFieldEncoder(nn.Module):
-    """1-Pass Anchored Multi-Scale Visual World I (V1@56 -> V2@28 -> V4@14 -> V5@7).
-
-    In Bayesian inference p(y | I, M), the sensory observation I is anchored ground
-    truth — never overwritten by iterative thoughts.
-    """
+    """1-Pass Biological Retina (V1@56 -> V2@28 -> V4@14 -> V5@7)."""
 
     def __init__(
         self,
@@ -182,34 +176,26 @@ class ImageFieldEncoder(nn.Module):
         self.fine_raw_dim = v4_dim + v2_dim
         c0 = max(16, v1_dim // 2)
 
-        # Stage 1: Low-bandwidth 56x56 stem (H/4)
         self.v1_stage = nn.Sequential(
             _ConvBNAct(3, c0, kernel_size=3, stride=2),
             _ConvBNAct(c0, v1_dim, kernel_size=3, stride=2),
             _SepConvRes(v1_dim, kernel_size=3),
         )
-
-        # Stage 2: Sharp 28x28 fine-detail map (H/8)
         self.v2_stage = nn.Sequential(
             _ConvBNAct(v1_dim, v2_dim, kernel_size=3, stride=2),
             _InvertedResSE(v2_dim, expand=2.0, kernel_size=3),
             _InvertedResSE(v2_dim, expand=2.0, kernel_size=5),
         )
-
-        # Stage 3: Deep 14x14 mid-level part map (H/16)
         v4_layers = [_ConvBNAct(v2_dim, v4_dim, kernel_size=3, stride=2)]
         for i in range(max(1, v4_blocks)):
-            k = 3 if i == 0 else 5
-            v4_layers.append(_InvertedResSE(v4_dim, expand=1.75, kernel_size=k))
+            v4_layers.append(_InvertedResSE(v4_dim, expand=1.75, kernel_size=(3 if i == 0 else 5)))
         self.v4_stage = nn.Sequential(*v4_layers)
 
-        # Stage 4: Full-receptive-field 7x7 peripheral world (H/32)
         v5_layers = [_SepDownsample(v4_dim, v5_dim, kernel_size=3)]
         for _ in range(max(1, v5_blocks)):
             v5_layers.append(_InvertedResSE(v5_dim, expand=1.5, kernel_size=5))
         self.v5_stage = nn.Sequential(*v5_layers)
 
-        # Anchored peripheral projection (lossless identity + RMSNorm when v5_dim == embed_dim!)
         if v5_dim == embed_dim:
             self.coarse_proj: nn.Module = RMSNorm2d(embed_dim)
         else:
@@ -218,11 +204,8 @@ class ImageFieldEncoder(nn.Module):
                 RMSNorm2d(embed_dim),
             )
 
-        # Lightweight norm on V2 & V4 before on-demand foveal zoom gathering
         self.v2_norm = RMSNorm2d(v2_dim)
         self.v4_norm = RMSNorm2d(v4_dim)
-
-        # Sparse fine zoom projection: runs ONLY on the Top-M (32) zoomed locations!
         self.fine_proj = nn.Sequential(
             nn.Linear(self.fine_raw_dim, embed_dim, bias=False),
             nn.LayerNorm(embed_dim),
@@ -236,32 +219,51 @@ class ImageFieldEncoder(nn.Module):
         gy, gx = torch.meshgrid(ly, lx, indexing="ij")
         return torch.stack([gx, gy], dim=-1).view(1, h * w, 2)
 
-    def forward(self, images: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Encode image ONCE into frozen multi-scale visual evidence banks."""
+    def forward(
+        self,
+        images: torch.Tensor,
+        coarse_keep_mask: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Encode image ONCE into frozen peripheral (7x7) and foveal (14x14 + 28x28) banks.
+
+        Args:
+            images: ``[B, 3, H, W]`` input tensor.
+            coarse_keep_mask: Optional ``[B, H_c*W_c]`` binary mask (1=visible, 0=masked)
+                used during Stage-1 Active Saccade-JEPA self-learning.
+        """
         v1 = self.v1_stage(images)
         v2 = self.v2_stage(v1)
         v4 = self.v4_stage(v2)
         v5 = self.v5_stage(v4)
 
-        coarse_map = self.coarse_proj(v5)  # [B, D, H_c, W_c]
+        coarse_map = self.coarse_proj(v5)
         hc, wc = coarse_map.shape[-2:]
         hf, wf = v4.shape[-2:]
 
-        coarse_tokens = coarse_map.flatten(2).transpose(1, 2).contiguous()  # [B, H_c*W_c, D]
-        coarse_coords = self.build_coords(hc, wc, images.device)  # [1, H_c*W_c, 2]
-        fine_coords = self.build_coords(hf, wf, images.device)  # [1, H_f*W_f, 2]
+        coarse_tokens = coarse_map.flatten(2).transpose(1, 2).contiguous()  # [B, N_c, D]
+        v4_normed = self.v4_norm(v4)
+        v2_normed = self.v2_norm(v2)
+
+        if coarse_keep_mask is not None:
+            m_c = coarse_keep_mask.to(device=coarse_tokens.device, dtype=coarse_tokens.dtype)
+            coarse_tokens = coarse_tokens * m_c.unsqueeze(-1)
+            m_2d = m_c.view(images.shape[0], 1, hc, wc)
+            m_v4 = F.interpolate(m_2d.float(), size=(hf, wf), mode="nearest").to(dtype=v4_normed.dtype)
+            m_v2 = F.interpolate(m_2d.float(), size=v2_normed.shape[-2:], mode="nearest").to(dtype=v2_normed.dtype)
+            v4_normed = v4_normed * m_v4
+            v2_normed = v2_normed * m_v2
 
         return {
             "v1": v1,
             "v2": v2,
             "v4": v4,
             "v5": v5,
-            "v2_normed": self.v2_norm(v2),
-            "v4_normed": self.v4_norm(v4),
+            "v2_normed": v2_normed,
+            "v4_normed": v4_normed,
             "coarse_tokens": coarse_tokens,
-            "coarse_coords": coarse_coords,
+            "coarse_coords": self.build_coords(hc, wc, images.device),
             "coarse_hw": (hc, wc),
-            "fine_coords": fine_coords,
+            "fine_coords": self.build_coords(hf, wf, images.device),
             "fine_hw": (hf, wf),
         }
 
@@ -273,44 +275,28 @@ class ImageFieldEncoder(nn.Module):
         zoom_scores: torch.Tensor,
         topk: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Selectively zoom into Top-M fine 14x14+28x28 locations guided by top-down evidence & curiosity.
-
-        Args:
-            v2_normed: ``[B, v2_dim, H/8, W/8]`` (28x28 high-res fine detail map).
-            v4_normed: ``[B, v4_dim, H/16, W/16]`` (14x14 mid-level part map).
-            fine_coords: ``[1, H_f*W_f, 2]`` continuous 2D coordinates on 14x14 lattice.
-            zoom_scores: ``[B, H_f*W_f]`` top-down priority scores (evidence - curiosity * visited).
-            topk: number of fine locations M to foveate.
-
-        Returns:
-            ``(zoom_tokens [B, M, D], zoom_coords [B, M, 2], top_idx [B, M])``.
-        """
+        """Select Top-M free-form (non-box, non-polygon, multi-cluster) foveal cells."""
         b, c4, hf, wf = v4_normed.shape
         n_fine = hf * wf
         m = min(int(topk), n_fine)
 
-        top_vals, top_idx = torch.topk(zoom_scores.float(), k=m, dim=1, largest=True, sorted=False)  # [B, M]
+        top_vals, top_idx = torch.topk(zoom_scores.float(), k=m, dim=1, largest=True, sorted=False)
+        gates = 0.5 + 0.5 * torch.sigmoid(top_vals)
 
-        # Differentiable soft gate passes clean gradients back into probe salience & curiosity!
-        gates = 0.5 + 0.5 * torch.sigmoid(top_vals)  # [B, M] in (0.5, 1.0)
-
-        # Gather V4 (14x14) features at Top-M locations
-        v4_flat = v4_normed.flatten(2).transpose(1, 2)  # [B, N_fine, C4]
+        v4_flat = v4_normed.flatten(2).transpose(1, 2)
         idx_c4 = top_idx.unsqueeze(-1).expand(-1, -1, c4)
-        f_v4 = torch.gather(v4_flat, dim=1, index=idx_c4)  # [B, M, C4]
+        f_v4 = torch.gather(v4_flat, dim=1, index=idx_c4)
 
-        # Gather exact continuous 2D coordinates [B, M, 2]
         coords_exp = fine_coords.expand(b, -1, -1)
         idx_2 = top_idx.unsqueeze(-1).expand(-1, -1, 2)
-        zoom_coords = torch.gather(coords_exp, dim=1, index=idx_2)  # [B, M, 2]
+        zoom_coords = torch.gather(coords_exp, dim=1, index=idx_2)
 
-        # Sample crisp 28x28 V2 high-res detail at ONLY those M=32 zoomed coordinates!
-        grid = zoom_coords.unsqueeze(2).to(dtype=v2_normed.dtype)  # [B, M, 1, 2]
+        grid = zoom_coords.unsqueeze(2).to(dtype=v2_normed.dtype)
         f_v2 = F.grid_sample(
             v2_normed, grid, mode="bilinear", padding_mode="border", align_corners=False
-        ).squeeze(-1).transpose(1, 2)  # [B, M, C2]
+        ).squeeze(-1).transpose(1, 2)
 
-        raw_fine = torch.cat([f_v4, f_v2], dim=-1)  # [B, M, C4 + C2]
+        raw_fine = torch.cat([f_v4, f_v2], dim=-1)
         zoom_tokens = self.fine_proj(raw_fine) * gates.unsqueeze(-1).to(dtype=raw_fine.dtype)
         return zoom_tokens, zoom_coords, top_idx
 
@@ -322,7 +308,7 @@ class ImageFieldEncoder(nn.Module):
         grid_hw: Tuple[int, int],
         sigma: float = 0.25,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Differentiably scatter K continuous probe states back onto a 2D Eulerian grid (for COCO)."""
+        """Differentiably scatter C cortical column states back onto a 2D spatial canvas (for COCO)."""
         b, _, d = states.shape
         h, w = grid_hw
         device = states.device

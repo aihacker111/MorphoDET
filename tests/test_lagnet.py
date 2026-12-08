@@ -1,7 +1,8 @@
-"""Comprehensive unit & property tests for Living Active Bayesian Vision (LagNet v6.5)."""
+"""Comprehensive unit & property tests for LagNet v7.0 (16-Column Synchronized Organism)."""
 
 from __future__ import annotations
 
+import copy
 import subprocess
 import sys
 from pathlib import Path
@@ -10,12 +11,16 @@ import torch
 import torch.nn as nn
 
 from morphodet.lagrangian import (
+    BaldwinConnectomeEvolver,
     LagNet,
     LagNetConfig,
     LagNetDetector,
     LagNetLoss,
+    SelfSupervisedSaccadeLoss,
     apply_2d_rope,
     build_2d_rope_freqs,
+    sparse_kd_loss,
+    sparse_kd_loss_per_sample,
 )
 
 
@@ -31,8 +36,10 @@ def _tiny_cfg(num_ticks: int = 4) -> LagNetConfig:
         embed_dim=64,
         num_heads=4,
         ffn_dim=64,
-        num_probes=8,
-        num_memory=8,
+        num_columns=8,
+        sync_dim=64,
+        history_len=4,
+        cell_hidden=4,
         zoom_topk=12,
         num_ticks=num_ticks,
         det_channels=48,
@@ -82,53 +89,81 @@ def test_2d_rope_norm_preservation_and_translation_equivariance():
     assert (dots_orig - dots_shift).abs().max().item() < 1e-4
 
 
-def test_end_to_end_gradients_reach_every_parameter():
-    """100% of parameters (visual world, contrastive attn, zoom, TD gain, curiosity, living memory, head) get finite non-zero grad."""
+def test_stage2_gradients_reach_every_supervised_parameter():
+    """100% of Stage-2 parameters (retina, grid eye, SC, voting, temporal cells, NE decay, sync, head) get non-zero grad."""
     torch.manual_seed(42)
     cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10)
-    criterion = LagNetLoss(mono_weight=0.02)
+    criterion = LagNetLoss(ts_weight=0.02)
 
-    x = torch.randn(2, 3, 128, 128)
-    y = torch.tensor([2, 7], dtype=torch.long)
+    x = torch.randn(4, 3, 128, 128)
+    y = torch.tensor([1, 2, 5, 7], dtype=torch.long)
     out = model.forward_lagrangian(x)
     loss, parts = criterion(out, y)
     assert torch.isfinite(loss)
     assert all(torch.isfinite(v) for v in parts.values())
+    assert 0.0 <= float(out["certainty_seq"].min().item()) <= float(out["certainty_seq"].max().item()) <= 1.0
 
     loss.backward()
     zero_grad_names = []
     for name, p in model.named_parameters():
+        if name.startswith("core.jepa_predictor."):
+            continue  # Stage-1 self-learning predictor only
         assert p.grad is not None, f"Missing gradient for {name}"
         assert torch.isfinite(p.grad).all(), f"Non-finite gradient for {name}"
         if p.grad.abs().max().item() == 0.0:
             zero_grad_names.append(name)
-    assert not zero_grad_names, f"Dead zero-gradient parameters: {zero_grad_names}"
+    assert not zero_grad_names, f"Dead zero-gradient parameters in Stage 2: {zero_grad_names}"
 
 
-def test_active_foveal_zoom_and_curiosity_ior_causality():
-    """Active Foveal Zoom must causally alter logits vs peripheral-only, and IOR must accumulate visitation."""
+def test_stage1_ssl_active_saccade_jepa_gradients_and_vicreg():
+    """Verify Stage-1 0-label Active Saccade-JEPA + VICReg loss yields finite non-zero grads incl. jepa_predictor."""
+    torch.manual_seed(5)
+    cfg = _tiny_cfg(num_ticks=4)
+    student = LagNet(config=cfg, num_classes=10)
+    ema_teacher = copy.deepcopy(student).eval()
+    ssl_loss_fn = SelfSupervisedSaccadeLoss()
+
+    x = torch.randn(4, 3, 128, 128)
+    ssl_out = student.forward_ssl(x, ema_model=ema_teacher, mask_ratio=0.55)
+    loss, parts = ssl_loss_fn(ssl_out)
+    assert torch.isfinite(loss)
+    assert all(torch.isfinite(v) for v in parts.values())
+    assert ssl_out["pred_masked"].shape == ssl_out["target_masked"].shape
+
+    loss.backward()
+    dead = []
+    for name, p in student.named_parameters():
+        if name.startswith(("classifier.", "readout_norm.")):
+            continue  # Supervised classification head not used in Stage-1 SSL
+        assert p.grad is not None, f"Missing SSL gradient for {name}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite SSL gradient for {name}"
+        if p.grad.abs().max().item() == 0.0:
+            dead.append(name)
+    assert not dead, f"Dead zero-gradient parameters in Stage-1 SSL: {dead}"
+
+
+def test_free_form_foveal_zoom_and_temporal_sync_causality():
+    """Free-Form Foveal Zoom and Hebbian Temporal Sync S^(t) must both causally affect logits."""
     torch.manual_seed(7)
     cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10).eval()
     x = torch.randn(2, 3, 128, 128)
 
     with torch.no_grad():
-        out_full = model.forward_lagrangian(x, disable_zoom=False)
-        out_no_zoom = model.forward_lagrangian(x, disable_zoom=True)
+        out_full = model.forward_lagrangian(x, disable_zoom=False, disable_sync=False)
+        out_no_zoom = model.forward_lagrangian(x, disable_zoom=True, disable_sync=False)
+        out_no_sync = model.forward_lagrangian(x, disable_zoom=False, disable_sync=True)
 
-    # Zoom runs on ticks 1, 2, 3 -> 3 zoom steps recorded
+    # Free-form zoom runs on ticks 1, 2, 3 -> 3 zoom steps recorded
     assert len(out_full["zoom_traj"]) == 3
     assert len(out_no_zoom["zoom_traj"]) == 0
-    assert out_full["visited"].sum().item() > 0.0
-    assert out_no_zoom["visited"].sum().item() == 0.0
-
-    diff = (out_full["logits"] - out_no_zoom["logits"]).abs().max().item()
-    assert diff > 1e-3, f"Active foveal zoom had no causal effect (diff={diff})"
+    assert (out_full["logits"] - out_no_zoom["logits"]).abs().max().item() > 1e-3
+    assert (out_full["logits"] - out_no_sync["logits"]).abs().max().item() > 1e-3
 
 
-def test_living_memory_causality_and_streaming_continuity():
-    """Living memory must causally affect perception and remain strictly bounded across 20 streaming frames."""
+def test_lifelong_streaming_sync_state_continuity():
+    """Carrying sync_state=(sync_num, sync_den) across 20 frames stays bounded & alters predictions with 0 backprop."""
     torch.manual_seed(11)
     cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10).eval()
@@ -136,60 +171,51 @@ def test_living_memory_causality_and_streaming_continuity():
     x2 = torch.randn(2, 3, 128, 128)
 
     with torch.no_grad():
-        out_mem = model.forward_lagrangian(x1, disable_memory=False)
-        out_nomem = model.forward_lagrangian(x1, disable_memory=True)
-        assert (out_mem["logits"] - out_nomem["logits"]).abs().max().item() > 1e-3
-
-        # Streaming across 20 consecutive frames with zero backprop stays strictly finite & bounded!
-        mem = out_mem["memory"].detach()
-        out_stream = model.forward_lagrangian(x2, memory=mem)
-        out_amnesia = model.forward_lagrangian(x2, memory=None)
-        assert (out_stream["logits"] - out_amnesia["logits"]).abs().max().item() > 1e-4
+        out1 = model.forward_lagrangian(x1)
+        state = tuple(s.detach() for s in out1["sync_state"])
+        out_stream = model.forward_lagrangian(x2, sync_state=state)
+        out_fresh = model.forward_lagrangian(x2, sync_state=None)
+        assert (out_stream["logits"] - out_fresh["logits"]).abs().max().item() > 1e-4
 
         for _ in range(20):
-            o = model.forward_lagrangian(torch.randn(2, 3, 128, 128), memory=mem)
-            mem = o["memory"].detach()
-            assert torch.isfinite(mem).all()
-            assert mem.abs().max().item() < 20.0
+            o = model.forward_lagrangian(torch.randn(2, 3, 128, 128), sync_state=state)
+            state = tuple(s.detach() for s in o["sync_state"])
+            assert torch.isfinite(o["sync_vec"]).all()
+            assert o["sync_vec"].abs().max().item() < 30.0
 
 
-def test_homeostatic_kl_halting_and_darwinian_evolution():
-    """Verify natural KL belief-convergence halting (0 extra params) & Darwinian probe/memory selection."""
+def test_certainty_halting_and_baldwin_connectome_evolution():
+    """Verify natural certainty-driven early halting (0 extra params) & Population-Based Baldwin Connectome Evolution."""
     torch.manual_seed(13)
     cfg = _tiny_cfg(num_ticks=6)
-    model = LagNet(config=cfg, num_classes=10)
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    model = LagNet(config=cfg, num_classes=10).eval()
+    x = torch.randn(8, 3, 96, 96)
+    y = torch.randint(0, 10, (8,), dtype=torch.long)
 
-    # One training step populates AdamW state & fitness EMA buffers
-    x = torch.randn(2, 3, 128, 128)
-    y = torch.tensor([1, 4], dtype=torch.long)
-    out_tr = model.forward_lagrangian(x, num_ticks=4)
-    loss, _ = LagNetLoss()(out_tr, y)
-    loss.backward()
-    opt.step()
-    opt.zero_grad(set_to_none=True)
-
-    # Darwinian natural selection replaces 1 probe & 1 memory slot cleanly
-    before_probes = model.core.init_probes.detach().clone()
-    before_mem = model.core.innate_memory.detach().clone()
-    ev = model.evolve_probes_and_memory(optimizer=opt)
-    assert 0 <= ev["probe_replaced"] < cfg.num_probes
-    assert 0 <= ev["mem_replaced"] < cfg.num_memory
-    assert not torch.allclose(model.core.init_probes, before_probes)
-    assert not torch.allclose(model.core.innate_memory, before_mem)
-
-    # Homeostatic KL halting at inference stops early when threshold is generous
-    model.eval()
+    # 1. Certainty-Driven Early Halting
     with torch.no_grad():
-        out_full = model.forward_lagrangian(x, num_ticks=6, kl_halt_thresh=0.0)
+        out_full = model.forward_lagrangian(x, num_ticks=6, cert_halt_thresh=0.0)
         assert out_full["ticks_used"] == 6
-        out_early = model.forward_lagrangian(x, num_ticks=6, kl_halt_thresh=10.0, min_halt_ticks=2)
+        out_early = model.forward_lagrangian(x, num_ticks=6, cert_halt_thresh=1e-6, min_halt_ticks=2)
         assert out_early["ticks_used"] == 2
-        assert torch.allclose(out_early["sample_ticks"], torch.full((2,), 2.0))
+        assert torch.allclose(out_early["sample_ticks"], torch.full((8,), 2.0))
+
+    # 2. True Population-Based Baldwin Connectome Evolution (P=6)
+    evolver = BaldwinConnectomeEvolver(pop_size=6, elite_count=2, rewire_prob=0.15)
+    stats1 = evolver.evolve_generation(model, val_images=x, val_targets=y, num_ticks=4)
+    stats2 = evolver.evolve_generation(model, val_images=x, val_targets=y, num_ticks=4)
+    assert stats1["generation"] == 1
+    assert stats2["generation"] == 2
+    assert len(evolver.population) == 6
+    # Connectome indices remain valid non-degenerate neuron pairs
+    assert int(model.core.pair_left.min().item()) >= 0
+    assert int(model.core.pair_left.max().item()) < cfg.embed_dim
+    assert not bool((model.core.pair_left == model.core.pair_right).any().item())
+    assert 0.45 <= model.config.cert_halt_thresh <= 0.92
 
 
-def test_long_horizon_stability_and_lesion_recovery():
-    """Rolling out to T=16 (4x training horizon) & mid-thought 50% probe lesion stay strictly bounded."""
+def test_long_horizon_stability_and_column_lesion_recovery():
+    """Rolling out to T=16 (4x training horizon) & mid-thought 50% cortical column lesion stay strictly bounded."""
     torch.manual_seed(19)
     cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10).eval()
@@ -198,26 +224,33 @@ def test_long_horizon_stability_and_lesion_recovery():
     with torch.no_grad():
         out_long = model.forward_lagrangian(x, num_ticks=16)
         assert torch.isfinite(out_long["logits"]).all()
-        assert torch.isfinite(out_long["belief"]).all()
-        assert out_long["probe_coords"].abs().max().item() <= 0.9801
-        assert out_long["belief"].abs().max().item() < 30.0
+        assert torch.isfinite(out_long["sync_vec"]).all()
+        assert out_long["gaze"].abs().max().item() <= 0.9801
+        assert out_long["percept"].abs().max().item() < 30.0
 
         out_lesion = model.forward_lagrangian(x, num_ticks=5, lesion_tick=1, lesion_frac=0.5)
         assert torch.isfinite(out_lesion["logits"]).all()
 
 
-def test_bf16_kd_optimization_and_coco_detector_1to1_transfer():
-    """Verify BF16 stability, Offline Top-K KD step, and 1:1 ImageNet -> COCO LagNetDetector transfer."""
+def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
+    """Verify per-sample KD exactness, BF16 Certainty-Driven KD step, and 1:1 ImageNet -> COCO transfer."""
     torch.manual_seed(23)
     cfg = _tiny_cfg(num_ticks=4)
     clf = LagNet(config=cfg, num_classes=12)
-    criterion = LagNetLoss(mono_weight=0.02, distill_alpha=0.85, distill_temp=1.0)
+    criterion = LagNetLoss(ts_weight=0.02, distill_alpha=0.85, distill_temp=1.0)
     opt = torch.optim.AdamW(clf.parameters(), lr=2e-3)
 
     x = torch.randn(4, 3, 128, 128)
     y = torch.tensor([0, 3, 7, 11], dtype=torch.long)
     t_idx = torch.arange(5).unsqueeze(0).expand(4, -1)
     t_val = torch.randn(4, 5)
+
+    # Exact consistency between per-sample and scalar sparse KD
+    dummy_logits = torch.randn(4, 12)
+    kd_ps = sparse_kd_loss_per_sample(dummy_logits, t_idx, t_val, temp=1.5)
+    kd_sc = sparse_kd_loss(dummy_logits, t_idx, t_val, temp=1.5)
+    assert kd_ps.shape == (4,)
+    assert torch.allclose(kd_ps.mean(), kd_sc, atol=1e-6)
 
     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
         out_bf16 = clf.forward_lagrangian(x)
@@ -238,16 +271,48 @@ def test_bf16_kd_optimization_and_coco_detector_1to1_transfer():
     assert torch.isfinite(det_out["pred_logits"]).all()
 
 
-def test_train_lagnet_imagenet_synthetic_cli_smoke(tmp_path: Path):
-    """End-to-end smoke test of train_lagnet_imagenet.py with Darwinian evolution + checkpoint + plots."""
+def test_two_stage_ssl_and_baldwin_cli_smoke(tmp_path: Path):
+    """End-to-end CLI smoke test: Stage-1 SSL pretrain -> Stage-2 train (--pretrained-ssl + Baldwin Evolution)."""
     repo_root = Path(__file__).resolve().parents[1]
-    save_dir = tmp_path / "lagnet_smoke"
+    ssl_dir = tmp_path / "stage1_ssl"
+    sup_dir = tmp_path / "stage2_sup"
     cfg_path = tmp_path / "tiny_cfg.json"
     cfg_path.write_text(_tiny_cfg(num_ticks=3).to_json(), encoding="utf-8")
 
-    cmd = [
+    # Stage 1: 0-label Active Saccade-JEPA pretrain
+    cmd_ssl = [
         sys.executable,
         str(repo_root / "scripts" / "train_lagnet_imagenet.py"),
+        "--stage",
+        "pretrain",
+        "--config-json",
+        str(cfg_path),
+        "--dataset",
+        "synthetic",
+        "--img-size",
+        "96",
+        "--epochs",
+        "1",
+        "--batch-size",
+        "16",
+        "--device",
+        "cpu",
+        "--save-dir",
+        str(ssl_dir),
+    ]
+    res1 = subprocess.run(cmd_ssl, capture_output=True, text=True, check=False)
+    assert res1.returncode == 0, f"Stage-1 SSL CLI failed:\nSTDOUT:\n{res1.stdout}\nSTDERR:\n{res1.stderr}"
+    assert (ssl_dir / "best_ssl.pt").exists()
+    assert (ssl_dir / "last_ssl.pt").exists()
+
+    # Stage 2: Load Stage-1 SSL backbone -> Certainty-Driven CE + Baldwin Connectome Evolution
+    cmd_sup = [
+        sys.executable,
+        str(repo_root / "scripts" / "train_lagnet_imagenet.py"),
+        "--stage",
+        "train",
+        "--pretrained-ssl",
+        str(ssl_dir / "best_ssl.pt"),
         "--config-json",
         str(cfg_path),
         "--dataset",
@@ -260,19 +325,22 @@ def test_train_lagnet_imagenet_synthetic_cli_smoke(tmp_path: Path):
         "16",
         "--cooldown-epochs",
         "0",
-        "--evolve-interval",
+        "--baldwin-interval",
         "1",
+        "--baldwin-pop",
+        "4",
         "--plot-interval",
         "1",
         "--device",
         "cpu",
         "--save-dir",
-        str(save_dir),
+        str(sup_dir),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    assert res.returncode == 0, f"CLI failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-    assert (save_dir / "best_lagnet.pt").exists()
-    assert (save_dir / "last_lagnet.pt").exists()
-    assert (save_dir / "metrics.csv").exists()
-    assert (save_dir / "plots" / "training_curves.png").exists()
-    assert (save_dir / "plots" / "lagnet_dynamics.png").exists()
+    res2 = subprocess.run(cmd_sup, capture_output=True, text=True, check=False)
+    assert res2.returncode == 0, f"Stage-2 CLI failed:\nSTDOUT:\n{res2.stdout}\nSTDERR:\n{res2.stderr}"
+    assert "Baldwin(g=1" in res2.stdout
+    assert (sup_dir / "best_lagnet.pt").exists()
+    assert (sup_dir / "last_lagnet.pt").exists()
+    assert (sup_dir / "metrics.csv").exists()
+    assert (sup_dir / "plots" / "training_curves.png").exists()
+    assert (sup_dir / "plots" / "lagnet_dynamics.png").exists()

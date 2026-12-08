@@ -1,14 +1,17 @@
-"""Complete Living Active Bayesian Vision Models (LagNet v6.5):
-  - LagNet         : Frozen Multi-Scale Visual World I + Unified Living Bayesian Core
-                     (Active Probes + Top-Down Foveal Zoom & Precision Gain + Epistemic
-                     Curiosity IOR + Surprise-Gated Living Memory M^(t) + Homeostatic KL
-                     Halting + Darwinian Probe & Memory Selection)
-  - LagNetDetector : 1:1 ImageNet -> COCO Object Detector via Differentiable Probe
-                     Splatting into CompetitiveHunterAgents
+"""Complete 16-Column Synchronized Sensorimotor Organism (LagNet v7.0):
+  - LagNet         : Organ 1 (1-Pass Biological Retina with Free-Form Foveal Aperture)
+                     + Organ 2 (16 Living Cortical Columns + Superior Colliculus +
+                     Neuron-Level Temporal Cells + Norepinephrine Hebbian Sync S^(t))
+                     + Stage-1 Active Saccade-JEPA (forward_ssl)
+                     + Stage-2 Certainty-Driven Classification & Early Halting
+                     + Lifelong Streaming Continuity (sync_state carried across frames)
+  - LagNetDetector : 1:1 ImageNet -> COCO Object Detector via Differentiable Cortical
+                     Column Splatting into CompetitiveHunterAgents
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -21,20 +24,50 @@ from morphodet.lagrangian.particles import LagrangianBlock
 from morphodet.models.agents import CompetitiveHunterAgents
 
 
-class LagNet(nn.Module):
-    """Living Active Bayesian Visual Organism.
+def _sample_structured_mask(
+    batch_size: int,
+    grid_hw: Tuple[int, int],
+    mask_ratio: float,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Generate a combined block + scatter spatial mask with fixed masked count M per sample.
 
-    Maintains coupled living state S^(t) = (belief y^(t), probes {(x_k, z_k)}, memory M^(t)):
-      - ``ImageFieldEncoder`` encodes the frozen external visual world I ONCE.
-      - ``LagrangianBlock`` runs T active Bayesian ticks:
-          * Contrastive World+Memory Cross-Attention (cancels clutter + anchors raw V)
-          * Top-Down Spatial Foveal Zoom (14x14 + 28x28) modulated by Epistemic Curiosity
-          * Top-Down Feature Precision Gain from belief y^(t-1)
-          * Continuous Probe Coordinates x_k = E_{A+}[p] + 2D-RoPE Belief Reconciliation
-          * Contractive Surprise-Gated Living Memory Consolidation (persists across frames!)
-      - Shared Belief Readout decodes y^(t) -> class logits at every tick t = 1..T,
-        enabling Homeostatic KL Belief-Convergence Halting with ZERO extra halting network.
-      - Optional Darwinian Probe & Innate-Memory Selection prevents slot collapse with 0 FLOPs.
+    Returns:
+      - ``keep_mask`` : [B, N] bool (True = visible to student retina, False = masked)
+      - ``masked_idx``: [B, M] int64 indices of masked coarse patches to predict
+    """
+    h, w = grid_hw
+    n = h * w
+    m = max(1, min(n - 1, int(round(n * float(mask_ratio)))))
+
+    # Combine a smooth random 2D spatial blob (encourages multi-patch object completion)
+    # with i.i.d. scatter noise so both coherent regions and fine gaps are masked.
+    gy = torch.linspace(-1.0, 1.0, h, device=device).view(1, h, 1)
+    gx = torch.linspace(-1.0, 1.0, w, device=device).view(1, 1, w)
+    cy = torch.empty((batch_size, 1, 1), device=device).uniform_(-0.75, 0.75)
+    cx = torch.empty((batch_size, 1, 1), device=device).uniform_(-0.75, 0.75)
+    dist2 = (gx - cx).pow(2) + (gy - cy).pow(2)
+    blob_score = torch.exp(-dist2 / 0.45).view(batch_size, n)
+    scores = 0.65 * blob_score + 0.35 * torch.rand((batch_size, n), device=device)
+
+    masked_idx = torch.topk(scores, k=m, dim=-1, largest=True).indices  # [B, M]
+    keep_mask = torch.ones((batch_size, n), device=device, dtype=torch.bool)
+    keep_mask.scatter_(1, masked_idx, False)
+    return keep_mask, masked_idx
+
+
+class LagNet(nn.Module):
+    """16-Column Synchronized Sensorimotor Visual Organism (LagNet v7.0).
+
+    Two anatomical organs unified by one temporal binding representation S^(t):
+      1. ``ImageFieldEncoder`` encodes the Retina ONCE (Peripheral 7x7 + Free-Form Foveal Zoom).
+      2. ``LagrangianBlock`` runs T biological sensorimotor ticks:
+           * Fovea-Centered Grid-Cell Cross-Attention (2D-RoPE on p_j - g_c)
+           * Superior Colliculus trans-saccadic expectation o_hat(S, dg) & surprise e = o - o_hat
+           * 16-Column Horizontal Voting + Private Neuron-Level Temporal Cells Cell_i(trace)
+           * Norepinephrine-modulated Hebbian Temporal Synchronization S^(t) along Connectome
+      3. Direct high-width Percept Readout (D -> K) enables Certainty-Driven Self-Paced
+         Training and natural Certainty-Driven Halting at inference with 0 extra halting params.
     """
 
     def __init__(
@@ -58,135 +91,109 @@ class LagNet(nn.Module):
         )
         self.core = LagrangianBlock(cfg)
 
-        # Direct high-width shared Belief Readout (embed_dim -> num_classes)
+        # Direct high-width shared Percept Readout (embed_dim -> num_classes)
         self.readout_norm = nn.LayerNorm(cfg.embed_dim)
         self.head_drop = nn.Dropout(p=cfg.drop_rate) if cfg.drop_rate > 0.0 else nn.Identity()
         self.classifier = nn.Linear(cfg.embed_dim, num_classes)
         nn.init.trunc_normal_(self.classifier.weight, std=0.02)
         nn.init.zeros_(self.classifier.bias)
 
-        # Running EMA fitness buffers for zero-FLOP Darwinian Probe & Memory evolution
-        self.register_buffer("probe_fitness_ema", torch.ones(cfg.num_probes, dtype=torch.float32))
-        self.register_buffer("mem_fitness_ema", torch.ones(cfg.num_memory, dtype=torch.float32))
-        self.register_buffer("fitness_steps", torch.zeros((), dtype=torch.long))
-
-    def _classify_belief(self, belief: torch.Tensor, apply_drop: bool = True) -> torch.Tensor:
-        """Decode explicit Belief Token [B, 1, D] -> class logits [B, K]."""
-        feat = self.readout_norm(belief.squeeze(1))
+    def _classify_percept(self, percept: torch.Tensor, apply_drop: bool = True) -> torch.Tensor:
+        """Decode unified percept [B, D] -> class logits [B, K]."""
+        feat = self.readout_norm(percept)
         if apply_drop:
             feat = self.head_drop(feat)
         return self.classifier(feat)
 
-    def forward_lagrangian(
+    def forward_from_field(
         self,
-        images: torch.Tensor,
+        fdict: Dict[str, Any],
         num_ticks: Optional[int] = None,
-        memory: Optional[torch.Tensor] = None,
-        kl_halt_thresh: float = 0.0,
+        sync_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        cert_halt_thresh: float = 0.0,
         min_halt_ticks: Optional[int] = None,
         disable_zoom: bool = False,
-        disable_memory: bool = False,
+        disable_sync: bool = False,
         lesion_tick: int = -1,
         lesion_frac: float = 0.0,
+        pair_override: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        decay_override: Optional[torch.Tensor] = None,
+        alpha_ne_override: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
-        """Run 1-pass Visual World encoding + T Living Bayesian inference ticks.
+        """Run T sensorimotor ticks starting from cached Retina features ``fdict``.
 
-        Supports:
-          - Streaming lifelong memory across consecutive frames (pass ``memory=prev["memory"].detach()``)
-          - Arbitrary test-time compute scaling (``num_ticks = 1..16``)
-          - Homeostatic KL Belief-Convergence Halting at inference (``kl_halt_thresh > 0``)
-          - Controlled ablations: ``disable_zoom=True`` (peripheral only), ``disable_memory=True``
-          - Mid-thought probe lesion stress testing (``lesion_tick``, ``lesion_frac``)
+        Reused directly by both ``forward_lagrangian`` and ``BaldwinConnectomeEvolver``
+        so P=16 evolutionary genomes evaluate in <2s without re-running the Retina!
         """
-        b = images.shape[0]
-        device = images.device
+        coarse_tokens = fdict["coarse_tokens"]
+        b = coarse_tokens.shape[0]
+        device = coarse_tokens.device
         t_total = max(1, int(num_ticks) if num_ticks is not None else int(self.config.num_ticks))
         min_h = int(self.config.min_halt_ticks if min_halt_ticks is None else min_halt_ticks)
+        log_k = math.log(float(max(2, self.num_classes)))
 
-        # 1. Encode frozen multi-scale visual world I ONCE
-        fdict = self.field(images)
-        hf, wf = fdict["fine_hw"]
-
-        # 2. Initialize living organism state (belief, K probes, probe_coords, E living memory slots)
-        belief, probes, probe_coords, mem = self.core.init_state(
-            fdict["coarse_tokens"], memory=memory
-        )
-        visited = torch.zeros((b, hf * wf), device=device, dtype=torch.float32)
-        surprise = torch.ones((b,), device=device, dtype=torch.float32)
+        state = self.core.init_state(coarse_tokens, sync_state=sync_state)
         coarse_salience: Optional[torch.Tensor] = None
 
         logits_list: List[torch.Tensor] = []
-        coords_traj: List[torch.Tensor] = [probe_coords]
-        zoom_traj: List[torch.Tensor] = []
+        certainty_list: List[torch.Tensor] = []
         surprise_list: List[torch.Tensor] = []
-        kl_list: List[torch.Tensor] = []
+        ts_err_list: List[torch.Tensor] = []
+        gaze_traj: List[torch.Tensor] = [state["gaze"]]
+        zoom_traj: List[torch.Tensor] = []
 
         halted_mask = torch.zeros((b,), device=device, dtype=torch.bool)
         sample_ticks = torch.full((b,), float(t_total), device=device, dtype=torch.float32)
         frozen_logits: Optional[torch.Tensor] = None
-        prev_probs: Optional[torch.Tensor] = None
         ticks_used = t_total
+        last_step: Dict[str, Any] = {}
 
-        probe_fit_accum = torch.zeros((self.config.num_probes,), device=device, dtype=torch.float32)
-        mem_fit_accum = torch.zeros((self.config.num_memory,), device=device, dtype=torch.float32)
-        last_step: Dict[str, torch.Tensor] = {}
-
-        # 3. Unified Living Bayesian Perception-Memory-Curiosity Loop
         for t in range(t_total):
             if lesion_tick == t and lesion_frac > 0.0:
+                cols = state["columns"]
                 keep_p = max(0.05, 1.0 - float(lesion_frac))
-                mask = (torch.rand((b, probes.shape[1], 1), device=device) < keep_p).to(dtype=probes.dtype)
-                probes = probes * mask
+                mask = (torch.rand((b, cols.shape[1], 1), device=device) < keep_p).to(dtype=cols.dtype)
+                state = dict(state)
+                state["columns"] = cols * mask
 
             step_out = self.core(
                 tick_idx=t,
-                belief_prev=belief,
-                probes_prev=probes,
-                probe_coords_prev=probe_coords,
-                memory_prev=mem,
-                visited_prev=visited,
+                state=state,
                 coarse_salience_prev=coarse_salience,
-                surprise_prev=surprise,
                 field_out=fdict,
                 field_encoder=self.field,
                 disable_zoom=disable_zoom,
-                disable_memory=disable_memory,
+                disable_sync=disable_sync,
+                pair_override=pair_override,
+                decay_override=decay_override,
+                alpha_ne_override=alpha_ne_override,
             )
 
-            belief = step_out["belief"]
-            probes = step_out["probes"]
-            probe_coords = step_out["probe_coords"]
-            mem = step_out["memory"]
-            visited = step_out["visited"]
+            state = step_out["state"]
             coarse_salience = step_out["coarse_salience"]
-            surprise = step_out["surprise"]
             last_step = step_out
 
-            logits_t = self._classify_belief(belief, apply_drop=True)
+            logits_t = self._classify_percept(step_out["percept"], apply_drop=True)
             logits_list.append(logits_t)
-            coords_traj.append(probe_coords)
-            surprise_list.append(surprise)
+            surprise_list.append(step_out["surprise"])
+            ts_err_list.append(step_out["ts_cos_err"])
+            gaze_traj.append(step_out["gaze"])
             if step_out["zoom_coords"] is not None:
                 zoom_traj.append(step_out["zoom_coords"])
 
+            # Biological normalized certainty: C^(t) = 1 - H(p^(t)) / log(K) in [0, 1]
             with torch.no_grad():
-                probe_fit_accum = probe_fit_accum + step_out["probe_fitness"].float().mean(dim=0)
-                mem_fit_accum = mem_fit_accum + step_out["mem_fitness"].float().mean(dim=0)
-
                 probs_t = F.softmax(logits_t.float(), dim=-1).clamp(min=1e-7)
-                if prev_probs is None:
-                    kl_t = torch.full((b,), 1.0, device=device, dtype=torch.float32)
-                else:
-                    kl_t = (probs_t * (probs_t.log() - prev_probs.log())).sum(dim=-1).clamp(min=0.0)
-                kl_list.append(kl_t)
-                prev_probs = probs_t
+                entropy_t = -(probs_t * probs_t.log()).sum(dim=-1)
+                cert_t = (1.0 - entropy_t / log_k).clamp(0.0, 1.0)
+            certainty_list.append(cert_t)
 
-            # Natural Homeostatic Belief-Convergence Halting (inference only, 0 extra params!)
-            if (not self.training) and kl_halt_thresh > 0.0 and (t + 1) >= min_h:
+            # Natural Certainty-Driven Early Halting (inference only, 0 extra halting params!)
+            if (not self.training) and cert_halt_thresh > 0.0 and (t + 1) >= min_h:
                 with torch.no_grad():
                     if frozen_logits is None:
                         frozen_logits = logits_t.clone()
-                    settled = (~halted_mask) & (kl_t <= kl_halt_thresh)
+                    settled = (~halted_mask) & (cert_t >= cert_halt_thresh)
                     if settled.any():
                         frozen_logits[settled] = logits_t[settled]
                         sample_ticks[settled] = float(t + 1)
@@ -194,17 +201,6 @@ class LagNet(nn.Module):
                     if bool(halted_mask.all().item()) and (t + 1) < t_total:
                         ticks_used = t + 1
                         break
-
-        # Update running Darwinian fitness buffers cleanly during training (zero autograd cost)
-        if self.training:
-            with torch.no_grad():
-                inv_t = 1.0 / float(max(1, len(logits_list)))
-                pf = probe_fit_accum * inv_t
-                mf = mem_fit_accum * inv_t
-                # Keep update strictly graph-break-free for torch.compile
-                self.probe_fitness_ema.mul_(0.98).add_(pf, alpha=0.02)
-                self.mem_fitness_ema.mul_(0.98).add_(mf, alpha=0.02)
-                self.fitness_steps.add_(1)
 
         if frozen_logits is not None and not self.training:
             still_running = ~halted_mask
@@ -218,16 +214,17 @@ class LagNet(nn.Module):
         return {
             "logits": final_logits,
             "logits_seq": torch.stack(logits_list, dim=1),  # [B, T_exec, K]
+            "certainty_seq": torch.stack(certainty_list, dim=1),  # [B, T_exec]
             "surprise_seq": torch.stack(surprise_list, dim=1),  # [B, T_exec]
-            "kl_seq": torch.stack(kl_list, dim=1),  # [B, T_exec]
-            "belief": belief,  # [B, 1, D]
-            "probes": probes,  # [B, K, D]
-            "probe_coords": probe_coords,  # [B, K, 2]
-            "probe_fitness": last_step["probe_fitness"],  # [B, K]
-            "memory": mem,  # [B, E, D] (pass to next frame for streaming!)
-            "visited": visited,  # [B, H_f*W_f]
+            "ts_cos_err_seq": torch.stack(ts_err_list, dim=1),  # [B, T_exec]
+            "percept": last_step["percept"],  # [B, D]
+            "sync_vec": last_step["sync_vec"],  # [B, S]
+            "sync_state": (state["sync_num"], state["sync_den"]),  # pass to next video frame!
+            "columns": last_step["columns"],  # [B, C, D]
+            "gaze": last_step["gaze"],  # [B, C, 2]
+            "col_weights": last_step["col_weights"],  # [B, C]
             "coarse_salience": coarse_salience,  # [B, N_c]
-            "coords_traj": coords_traj,
+            "gaze_traj": gaze_traj,
             "zoom_traj": zoom_traj,
             "sample_ticks": sample_ticks,
             "ticks_used": ticks_used,
@@ -235,82 +232,115 @@ class LagNet(nn.Module):
             "v2": fdict["v2"],
             "v4": fdict["v4"],
             "v5": fdict["v5"],
+            "coarse_tokens": fdict["coarse_tokens"],
+            "coarse_coords": fdict["coarse_coords"],
+            "coarse_hw": fdict["coarse_hw"],
         }
 
-    @torch.no_grad()
-    def evolve_probes_and_memory(
+    def forward_lagrangian(
         self,
-        optimizer: Optional[torch.optim.Optimizer] = None,
-        mutation_std: float = 0.03,
-        redundancy_thresh: float = 0.88,
+        images: torch.Tensor,
+        num_ticks: Optional[int] = None,
+        sync_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        coarse_keep_mask: Optional[torch.Tensor] = None,
+        cert_halt_thresh: float = 0.0,
+        min_halt_ticks: Optional[int] = None,
+        disable_zoom: bool = False,
+        disable_sync: bool = False,
+        lesion_tick: int = -1,
+        lesion_frac: float = 0.0,
     ) -> Dict[str, Any]:
-        """Darwinian Natural Selection on Probes & Innate Memory slots (0% extra FLOPs!).
+        """Run 1-pass Biological Retina encoding + T Synchronized Sensorimotor ticks.
 
-        Identifies the weakest or most redundant probe & innate memory slot based on
-        accumulated EMA fitness + pairwise cosine redundancy, replaces it with an
-        elite crossover + light Gaussian mutation, and resets its AdamW momentum slice.
+        Supports:
+          - Lifelong video streaming (pass ``sync_state=tuple(s.detach() for s in prev["sync_state"])``)
+          - Stage-1 masked retina input (``coarse_keep_mask``)
+          - Arbitrary test-time compute scaling (``num_ticks = 1..16``)
+          - Certainty-Driven Early Halting at inference (``cert_halt_thresh > 0``)
+          - Controlled ablations (``disable_zoom=True``, ``disable_sync=True``)
+          - Mid-thought cortical column lesion stress testing (``lesion_tick``, ``lesion_frac``)
         """
-        events: Dict[str, Any] = {"probe_replaced": -1, "mem_replaced": -1}
+        fdict = self.field(images, coarse_keep_mask=coarse_keep_mask)
+        return self.forward_from_field(
+            fdict=fdict,
+            num_ticks=num_ticks,
+            sync_state=sync_state,
+            cert_halt_thresh=cert_halt_thresh,
+            min_halt_ticks=min_halt_ticks,
+            disable_zoom=disable_zoom,
+            disable_sync=disable_sync,
+            lesion_tick=lesion_tick,
+            lesion_frac=lesion_frac,
+        )
 
-        def _select_and_mutate(
-            param: nn.Parameter,
-            fitness: torch.Tensor,
-            key_name: str,
-        ) -> None:
-            mat = param.data[0]  # [N, D]
-            n = mat.shape[0]
-            if n < 4:
-                return
-            fit = fitness.float()
-            order = torch.argsort(fit, descending=True)
-            elites = order[: max(2, n // 4)]
+    def forward_ssl(
+        self,
+        images: torch.Tensor,
+        ema_model: "LagNet",
+        mask_ratio: float = 0.55,
+        num_ticks: Optional[int] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Stage-1 Developmental Self-Learning (0 Labels): Masked Active Saccade-JEPA.
 
-            # Check for redundant slot (cosine > redundancy_thresh with a stronger elite)
-            normed = F.normalize(mat.float(), p=2, dim=-1, eps=1e-6)
-            sim = torch.matmul(normed, normed.t())
-            victim = int(order[-1].item())  # Default: weakest fitness slot
-            for idx_t in order[len(elites) :]:
-                i = int(idx_t.item())
-                if float(sim[i, elites].max().item()) > redundancy_thresh:
-                    victim = i
-                    break
+        1. EMA Target Organism observes the FULL unmasked image -> target retina features + S_EMA.
+        2. Student Organism observes a masked retina (~55% blind) over T active saccades -> S^(T).
+        3. Student predicts the masked target retina features from (S^(T), masked_coords).
+        """
+        b = images.shape[0]
+        device = images.device
 
-            p1, p2 = int(elites[0].item()), int(elites[1].item())
-            alpha = 0.65
-            child = alpha * mat[p1] + (1.0 - alpha) * mat[p2]
-            noise = torch.randn_like(child) * (mutation_std * mat.float().std().clamp(min=0.02))
-            mat[victim].copy_(child + noise.to(dtype=child.dtype))
-            fitness[victim] = fit[elites].mean()
-            events[key_name] = victim
+        # Unmasked EMA target (stop-gradient world model reference)
+        with torch.no_grad():
+            ema_out = ema_model.forward_lagrangian(images, num_ticks=num_ticks)
+            target_tokens = ema_out["coarse_tokens"].detach()  # [B, N_c, D]
+            coarse_coords = ema_out["coarse_coords"].expand(b, -1, -1)  # [B, N_c, 2]
+            sync_target = ema_out["sync_vec"].detach()  # [B, S]
+            coarse_hw = ema_out["coarse_hw"]
 
-            # Reset ONLY the victim row's AdamW momentum/variance so it adapts cleanly
-            if optimizer is not None and param in optimizer.state:
-                st = optimizer.state[param]
-                for buf_key in ("exp_avg", "exp_avg_sq"):
-                    if buf_key in st and st[buf_key].shape == param.shape:
-                        st[buf_key][0, victim].zero_()
+        # Mask coarse retina cells (combined block + scatter) & run student active saccades
+        keep_mask, masked_idx = _sample_structured_mask(b, coarse_hw, mask_ratio=mask_ratio, device=device)
+        student_out = self.forward_lagrangian(
+            images,
+            num_ticks=num_ticks,
+            coarse_keep_mask=keep_mask,
+        )
 
-        _select_and_mutate(self.core.init_probes, self.probe_fitness_ema, "probe_replaced")
-        _select_and_mutate(self.core.innate_memory, self.mem_fitness_ema, "mem_replaced")
-        return events
+        # Gather coordinates & target latent representations for masked patches
+        idx_c = masked_idx.unsqueeze(-1).expand(-1, -1, 2)
+        idx_d = masked_idx.unsqueeze(-1).expand(-1, -1, target_tokens.shape[-1])
+        masked_coords = torch.gather(coarse_coords, dim=1, index=idx_c)  # [B, M, 2]
+        target_masked = torch.gather(target_tokens, dim=1, index=idx_d)  # [B, M, D]
+
+        # Predict masked latent patches from temporal synchronization S^(T)
+        pred_masked = self.core.predict_masked_targets(student_out["sync_vec"], masked_coords)  # [B, M, D]
+
+        return {
+            "pred_masked": pred_masked,
+            "target_masked": target_masked,
+            "sync_student": student_out["sync_vec"],
+            "sync_target": sync_target,
+            "percept_student": student_out["percept"],
+            "ts_cos_err_seq": student_out["ts_cos_err_seq"],
+            "surprise_seq": student_out["surprise_seq"],
+        }
 
     def forward(
         self,
         images: torch.Tensor,
         num_ticks: Optional[int] = None,
-        memory: Optional[torch.Tensor] = None,
-        kl_halt_thresh: float = 0.0,
+        sync_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        cert_halt_thresh: float = 0.0,
         disable_zoom: bool = False,
-        disable_memory: bool = False,
+        disable_sync: bool = False,
         return_all: bool = False,
     ) -> torch.Tensor | Dict[str, Any]:
         out = self.forward_lagrangian(
             images,
             num_ticks=num_ticks,
-            memory=memory,
-            kl_halt_thresh=kl_halt_thresh,
+            sync_state=sync_state,
+            cert_halt_thresh=cert_halt_thresh,
             disable_zoom=disable_zoom,
-            disable_memory=disable_memory,
+            disable_sync=disable_sync,
         )
         return out if return_all else out["logits"]
 
@@ -345,10 +375,13 @@ class LagNet(nn.Module):
         )
 
     def parameter_breakdown(self) -> Dict[str, int]:
+        jepa_p = sum(p.numel() for p in self.core.jepa_predictor.parameters())
+        core_p = sum(p.numel() for p in self.core.parameters()) - jepa_p
         return {
-            "visual_world": sum(p.numel() for p in self.field.parameters()),
-            "living_bayesian_core": sum(p.numel() for p in self.core.parameters()),
-            "belief_readout": sum(p.numel() for p in self.classifier.parameters())
+            "retina": sum(p.numel() for p in self.field.parameters()),
+            "cortical_core": core_p,
+            "jepa_predictor": jepa_p,
+            "readout": sum(p.numel() for p in self.classifier.parameters())
             + sum(p.numel() for p in self.readout_norm.parameters()),
             "total": self.total_parameter_count(),
         }
@@ -364,10 +397,10 @@ class LagNet(nn.Module):
 
 
 class LagNetDetector(nn.Module):
-    """End-to-End NMS-Free Object Detector built 1:1 on Living Bayesian LagNet Backbone.
+    """End-to-End NMS-Free Object Detector built 1:1 on the 16-Column LagNet v7.0 Backbone.
 
-    Differentiably splats the K active visual probes (x_k, z_k) onto the 14x14 map,
-    fuses with sharp V2/V4 fields and coarse Bayesian evidence salience, and feeds
+    Differentiably splats the C=16 living cortical columns (gaze, state) onto the 14x14 map,
+    fuses with sharp V2/V4 retinal fields and coarse foreground salience, and feeds
     CompetitiveHunterAgents.
     """
 
@@ -424,9 +457,9 @@ class LagNetDetector(nn.Module):
 
         v4_hw = (v4.shape[-2], v4.shape[-1])
         splat_feat, density_map = ImageFieldEncoder.splat_particles(
-            states=lag["probes"],
-            coords=lag["probe_coords"],
-            weights=lag["probe_fitness"].clamp(min=0.05),
+            states=lag["columns"],
+            coords=lag["gaze"],
+            weights=lag["col_weights"].clamp(min=0.05),
             grid_hw=v4_hw,
         )
         splat_feat = splat_feat.to(dtype=v4.dtype)
@@ -458,7 +491,7 @@ class LagNetDetector(nn.Module):
             "dn_outputs": dn_outputs,
             "vitality_logits": vitality_logits,
             "foveated_features": foveated_canvas,
-            "probe_coords": lag["probe_coords"],
+            "gaze_coords": lag["gaze"],
             "equilibrium_residual": lag["surprise_seq"][:, -1].mean(),
         }
 
@@ -468,7 +501,7 @@ class LagNetDetector(nn.Module):
     def parameter_breakdown(self) -> Dict[str, int]:
         return {
             "lagnet_backbone": self.backbone.backbone_parameter_count(),
-            "probe_splat_fuse": sum(p.numel() for p in self.field_fuse.parameters())
+            "column_splat_fuse": sum(p.numel() for p in self.field_fuse.parameters())
             + sum(p.numel() for p in self.vitality_head.parameters()),
             "hunter_agents": sum(p.numel() for p in self.agents.parameters()),
             "total": self.total_parameter_count(),
