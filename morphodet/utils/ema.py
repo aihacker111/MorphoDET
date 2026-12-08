@@ -33,11 +33,11 @@ class ModelEMA:
         self.updates += 1
         d = self._current_decay()
         alpha = 1.0 - d
-        msd = model.state_dict()
+        msd = {k.replace("_orig_mod.", ""): v for k, v in model.state_dict().items()}
 
         fp_groups: dict[tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
         for k, v in self.ema.state_dict().items():
-            src = msd[k].detach()
+            src = msd[k.replace("_orig_mod.", "")].detach()
             if v.dtype.is_floating_point:
                 key = (v.device, v.dtype)
                 pair = fp_groups.get(key)

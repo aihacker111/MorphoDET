@@ -148,6 +148,25 @@ def build_param_groups(
     ]
 
 
+class _SSLStepWrapper(nn.Module):
+    """Thin torch.compile-friendly wrapper for Stage-1 SSL without mutating ``model`` submodules."""
+
+    def __init__(self, student: LagNet, teacher: LagNet, mask_ratio: float, num_ticks: int) -> None:
+        super().__init__()
+        self.student = student
+        self.teacher = teacher
+        self.mask_ratio = float(mask_ratio)
+        self.num_ticks = int(num_ticks)
+
+    def forward(self, images: torch.Tensor) -> Dict[str, torch.Tensor]:
+        return self.student.forward_ssl(
+            images,
+            ema_model=self.teacher,
+            mask_ratio=self.mask_ratio,
+            num_ticks=self.num_ticks,
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train LagNet v7.0 (16-Column Synchronized Organism) on ImageNet-1K.")
     parser.add_argument("--stage", type=str, choices=["pretrain", "train"], default="train", help="pretrain (Stage-1 SSL) or train (Stage-2 CE/KD)")
@@ -479,7 +498,28 @@ def main() -> None:
         _append_log(msg)
 
     use_compile = args.compile and device.type == "cuda"
-    if use_compile:
+    ssl_runner: Optional[nn.Module] = None
+    if is_pretrain:
+        assert ema is not None
+        ssl_base: nn.Module = _SSLStepWrapper(
+            student=model,
+            teacher=ema.ema,
+            mask_ratio=args.mask_ratio,
+            num_ticks=cfg.num_ticks,
+        )
+        if use_compile:
+            try:
+                import torch._inductor.config as inductor_cfg
+
+                if hasattr(inductor_cfg, "triton") and hasattr(inductor_cfg.triton, "mix_order_reduction"):
+                    inductor_cfg.triton.mix_order_reduction = False
+            except Exception:
+                pass
+            ssl_runner = torch.compile(ssl_base, mode="default")
+        else:
+            ssl_runner = ssl_base
+        train_model: nn.Module = model
+    elif use_compile:
         try:
             import torch._inductor.config as inductor_cfg
 
@@ -487,12 +527,7 @@ def main() -> None:
                 inductor_cfg.triton.mix_order_reduction = False
         except Exception:
             pass
-        if is_pretrain:
-            model.field = torch.compile(model.field, mode="default")  # type: ignore[assignment]
-            model.core = torch.compile(model.core, mode="default")  # type: ignore[assignment]
-            train_model: nn.Module = model
-        else:
-            train_model = torch.compile(model, mode="default")
+        train_model = torch.compile(model, mode="default")
     else:
         train_model = model
 
@@ -564,14 +599,9 @@ def main() -> None:
                 images = images.to(memory_format=torch.channels_last)
 
             if is_pretrain:
-                assert ema is not None and ssl_criterion is not None
+                assert ema is not None and ssl_criterion is not None and ssl_runner is not None
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    ssl_out = model.forward_ssl(
-                        images,
-                        ema_model=ema.ema,
-                        mask_ratio=args.mask_ratio,
-                        num_ticks=cfg.num_ticks,
-                    )
+                    ssl_out = ssl_runner(images)
                     loss_total, loss_parts = ssl_criterion(ssl_out)
                     loss_scaled = loss_total / float(grad_accum)
                 aux_metric = loss_parts["loss_pred"]
