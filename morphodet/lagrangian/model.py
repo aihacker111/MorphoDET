@@ -1,8 +1,8 @@
-"""Complete 16-Column Synchronized Sensorimotor Organism (LagNet v7.1):
-  - LagNet         : Organ 1 (1-Pass Biological Retina with Fast Free-Form Foveal Aperture)
-                     + Organ 2 (16 Living Cortical Columns + Nonlinear Superior Colliculus +
-                     Native-BF16 Neuron-Level Temporal Cells + Cross-Column Hebbian Sync S^(t))
-                     + Certainty-Driven Classification & Zero-Param Early Halting
+"""Complete 16-Column Synchronized Sensorimotor Organism (LagNet v7.2):
+  - LagNet         : Organ 1 (1-Pass Biological Retina w/ 4x V4 + Crisp Strided V2 + Dual-Aperture Zoom)
+                     + Organ 2 (16 Living Cortical Columns + Decoupled Nonlinear Superior Colliculus +
+                     Native-BF16 H=4 Temporal Cells + Cross-Column Hebbian Sync S^(t))
+                     + Dual-Order 512-d Percept Readout [LN(pop_z) || LN(S)] -> 1000 & Zero-Param Halting
                      + Lifelong Streaming Continuity (sync_state carried across frames)
   - LagNetDetector : 1:1 ImageNet -> COCO Object Detector via Differentiable Cortical
                      Column Splatting into CompetitiveHunterAgents
@@ -24,7 +24,7 @@ from morphodet.models.agents import CompetitiveHunterAgents
 
 
 class LagNet(nn.Module):
-    """16-Column Synchronized Sensorimotor Visual Organism (LagNet v7.1)."""
+    """16-Column Synchronized Sensorimotor Visual Organism (LagNet v7.2)."""
 
     def __init__(
         self,
@@ -47,15 +47,16 @@ class LagNet(nn.Module):
         )
         self.core = LagrangianBlock(cfg)
 
-        # Direct high-width shared Percept Readout (embed_dim -> num_classes)
-        self.readout_norm = nn.LayerNorm(cfg.embed_dim)
+        # Dual-Order wide shared Percept Readout: [LN(pop_z) (D) || sync_mix*LN(S) (S)] -> num_classes!
+        readout_dim = cfg.embed_dim + cfg.sync_dim
+        self.readout_norm = nn.LayerNorm(readout_dim)
         self.head_drop = nn.Dropout(p=cfg.drop_rate) if cfg.drop_rate > 0.0 else nn.Identity()
-        self.classifier = nn.Linear(cfg.embed_dim, num_classes)
+        self.classifier = nn.Linear(readout_dim, num_classes)
         nn.init.trunc_normal_(self.classifier.weight, std=0.02)
         nn.init.zeros_(self.classifier.bias)
 
     def _classify_percept(self, percept: torch.Tensor, apply_drop: bool = True) -> torch.Tensor:
-        """Decode unified percept [B, D] -> class logits [B, K]."""
+        """Decode dual-order unified percept [B, D + S] -> class logits [B, K]."""
         feat = self.readout_norm(percept)
         if apply_drop:
             feat = self.head_drop(feat)
@@ -294,7 +295,7 @@ class LagNet(nn.Module):
 
 
 class LagNetDetector(nn.Module):
-    """End-to-End NMS-Free Object Detector built 1:1 on the 16-Column LagNet v7.1 Backbone.
+    """End-to-End NMS-Free Object Detector built 1:1 on the 16-Column LagNet v7.2 Backbone.
 
     Differentiably splats the C=16 living cortical columns (gaze, state, learned weights)
     onto the 14x14 map, fuses with sharp V2/V4 retinal fields and coarse foreground salience,

@@ -188,7 +188,7 @@ class ImageFieldEncoder(nn.Module):
         )
         v4_layers = [_ConvBNAct(v2_dim, v4_dim, kernel_size=3, stride=2)]
         for i in range(max(1, v4_blocks)):
-            v4_layers.append(_InvertedResSE(v4_dim, expand=1.75, kernel_size=(3 if i == 0 else 5)))
+            v4_layers.append(_InvertedResSE(v4_dim, expand=1.5, kernel_size=(3 if i == 0 else 5)))
         self.v4_stage = nn.Sequential(*v4_layers)
 
         v5_layers = [_SepDownsample(v4_dim, v5_dim, kernel_size=3)]
@@ -204,6 +204,11 @@ class ImageFieldEncoder(nn.Module):
                 RMSNorm2d(embed_dim),
             )
 
+        self.v2_to_fine = nn.Sequential(
+            nn.Conv2d(v2_dim, v2_dim, kernel_size=3, stride=2, padding=1, groups=v2_dim, bias=False),
+            nn.BatchNorm2d(v2_dim),
+            nn.SiLU(inplace=True),
+        )
         self.v2_norm = RMSNorm2d(v2_dim)
         self.v4_norm = RMSNorm2d(v4_dim)
         self.fine_proj = nn.Sequential(
@@ -232,10 +237,11 @@ class ImageFieldEncoder(nn.Module):
 
         coarse_tokens = coarse_map.flatten(2).transpose(1, 2).contiguous()  # [B, N_c, D]
         v4_normed = self.v4_norm(v4)
-        v2_normed = self.v2_norm(v2)
-
-        # Pre-align sharp V2 detail onto the 14x14 foveal lattice ONCE -> fast gather, zero grid_sample!
-        v2_aligned = F.adaptive_avg_pool2d(v2_normed, (hf, wf))
+        # Edge-preserving learned stride-2 DWConv maps sharp 28x28 V2 onto 14x14 lattice ONCE (zero blur, zero grid_sample!)
+        v2_sharp = self.v2_to_fine(v2)
+        if v2_sharp.shape[-2:] != (hf, wf):
+            v2_sharp = F.adaptive_avg_pool2d(v2_sharp, (hf, wf))
+        v2_aligned = self.v2_norm(v2_sharp)
         fine_raw = torch.cat([v4_normed, v2_aligned], dim=1).flatten(2).transpose(1, 2).contiguous()  # [B, N_f, C4+C2]
 
         return {
@@ -257,17 +263,37 @@ class ImageFieldEncoder(nn.Module):
         fine_coords: torch.Tensor,
         zoom_scores: torch.Tensor,
         topk: int,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Select Top-M free-form (non-box, non-polygon, multi-cluster) foveal cells via fast gather."""
+        visited: Optional[torch.Tensor] = None,
+        ior_weight: float = 0.30,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Select Top-M Dual-Aperture free-form foveal cells via fast gather.
+
+        When ``visited`` is provided (active multi-tick loop):
+          - First ``M // 2`` cells (**Anchor Lock**, 0 IOR): always stay locked on the sharpest
+            core object features so later ticks NEVER drift off the object onto background!
+          - Remaining ``M - M // 2`` cells (**IOR Explorer**): mask out anchor cells and subtract
+            ``ior_weight * visited`` so consecutive ticks sweep across complementary object parts!
+        """
         b, n_fine, c_fine = fine_raw.shape
         m = min(int(topk), n_fine)
+        scores_f = zoom_scores.float()
 
-        top_vals, top_idx = torch.topk(zoom_scores.float(), k=m, dim=1, largest=True, sorted=False)
+        if visited is not None and m >= 4:
+            m_anchor = m // 2
+            m_explore = m - m_anchor
+            _, anchor_idx = torch.topk(scores_f, k=m_anchor, dim=1, largest=True, sorted=False)
+            explore_scores = (scores_f - float(ior_weight) * visited.float()).scatter(1, anchor_idx, -1e4)
+            _, explore_idx = torch.topk(explore_scores, k=m_explore, dim=1, largest=True, sorted=False)
+            top_idx = torch.cat([anchor_idx, explore_idx], dim=1)
+        else:
+            _, top_idx = torch.topk(scores_f, k=m, dim=1, largest=True, sorted=False)
+            explore_idx = top_idx
 
-        # Relative per-sample salience gate in [0.55, 1.0]: fixes constant-saturation on small softmax probs!
-        v_min = top_vals.amin(dim=1, keepdim=True)
-        v_span = (top_vals.amax(dim=1, keepdim=True) - v_min).clamp(min=1e-5)
-        gates = 0.55 + 0.45 * ((top_vals - v_min) / v_span)
+        # Relative per-sample salience gate from UN-PENALIZED base scores in [0.60, 1.0]
+        sal_sel = torch.gather(scores_f, dim=1, index=top_idx)
+        v_min = sal_sel.amin(dim=1, keepdim=True)
+        v_span = (sal_sel.amax(dim=1, keepdim=True) - v_min).clamp(min=1e-5)
+        gates = 0.60 + 0.40 * ((sal_sel - v_min) / v_span)
 
         idx_f = top_idx.unsqueeze(-1).expand(-1, -1, c_fine)
         raw_sel = torch.gather(fine_raw, dim=1, index=idx_f)
@@ -277,7 +303,7 @@ class ImageFieldEncoder(nn.Module):
         zoom_coords = torch.gather(coords_exp, dim=1, index=idx_2)
 
         zoom_tokens = self.fine_proj(raw_sel) * gates.unsqueeze(-1).to(dtype=raw_sel.dtype)
-        return zoom_tokens, zoom_coords, top_idx
+        return zoom_tokens, zoom_coords, top_idx, explore_idx
 
     @staticmethod
     def splat_particles(

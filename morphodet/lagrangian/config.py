@@ -1,30 +1,30 @@
-"""Configuration & Pure Power-of-2 Presets for LagNet v7.1 (16-Column Synchronized Organism).
+"""Configuration & Pure Power-of-2 Presets for LagNet v7.2 (16-Column Synchronized Organism).
 
 Two biological organs governed by ONE unified temporal binding representation —
 the Cross-Column Hebbian Synchronization Vector S^(t):
 
-  Organ 1 — 1-Pass Biological Retina (32/64/128/256):
+  Organ 1 — 1-Pass Biological Retina (32/64/128/256, 4x V4 blocks):
     * Peripheral Vision (7x7 = 49 tokens, 100% pixel coverage)
-    * Fast Free-Form Foveal Aperture (Top-32 non-box, non-polygon 14x14 V4 + pooled V2 cells,
-      zero grid_sample overhead, relative-normalized salience gating)
+    * Crisp Strided V2 Detail (learned DWConv3x3 stride-2, zero blur, zero grid_sample!)
+    * Dual-Aperture Free-Form Foveal Zoom: 16 Anchor Lock (0 IOR) + 16 IOR Explorer
 
   Organ 2 — 16 Living Cortical Columns (Thousand Brains x CTM Temporal Sync):
     * Fovea-Centered Grid Cells: 2D-RoPE on (p_j - g_c^(t)) + Efference Copy dg_c^(t)
-    * Nonlinear Spatial Superior Colliculus: multiplicative (Content x Gaze/Motor) expectation
-      o_hat & scale-invariant surprise u^(t) in [0, 2] (trained strictly on true saccades t >= 1)
-    * Horizontal 16-Column Cortical Voting + Private Neuron-Level Temporal Cells (native BF16)
-    * Learned Semantic Column Pooling + Inhibition-of-Return (IOR) Curiosity Zoom
-    * Norepinephrine-Modulated Cross-Column Hebbian Synchronization S^(t) along Connectome
+    * Decoupled Nonlinear Superior Colliculus: pure trans-saccadic world-model predictor
+      (zero L_task gradient hijacking) -> true monotonic surprise u^(t) & NE arousal
+    * Horizontal 16-Column Cortical Voting + Private Neuron-Level Temporal Cells (BF16, H=4)
+    * Semantic-Weighted Pure Coarse Salience + Cross-Column Hebbian Sync S^(t)
+    * Dual-Order 512-d Readout: [LN(pop_z) || sync_mix * LN(S)] -> 1000 classes!
 
   Two-Timescale Living Learning & Evolution:
     * Within-Lifetime: Calibrated Certainty-Driven Self-Paced Loss (CE + Offline Top-K KD)
-    * Generational: Population-Based Baldwin Connectome Evolution (P=16, 512-img survival eval,
+    * Generational: Population-Based Baldwin Connectome Evolution (P=16, 512-img EMA eval,
       annealed rewiring, strict min-gain acceptance, full Model+EMA sync)
 
 Strict parameter targets (pure powers of 2 / clean multiples):
-  - ``pico``  : ~2.45M params (strictly 2.0M - 2.5M), ~0.48 GFLOPs @ 224x224
-  - ``nano``  : ~3.64M params, ~0.66 GFLOPs @ 224x224
-  - ``small`` : ~5.23M params, ~1.22 GFLOPs @ 224x224
+  - ``pico``  : ~2.49M params (strictly 2.0M - 2.5M), ~0.48 GFLOPs @ 224x224
+  - ``nano``  : ~3.75M params, ~0.66 GFLOPs @ 224x224
+  - ``small`` : ~5.40M params, ~1.22 GFLOPs @ 224x224
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ class LagNetConfig:
     v2_dim: int = 64
     v4_dim: int = 128
     v5_dim: int = 256
-    v4_blocks: int = 3
+    v4_blocks: int = 4
     v5_blocks: int = 2
 
     # 2. Organ 2: 16 Living Cortical Columns + Temporal Synchronization S^(t)
@@ -54,16 +54,16 @@ class LagNetConfig:
     ffn_dim: int = 256  # Pure power-of-2 SwiGLU hidden dim
     num_columns: int = 16  # C cortical columns (Thousand Brains voting!)
     sync_dim: int = 256  # Number of Hebbian synchronization connectome pairs (i_m, j_m)
-    history_len: int = 6  # Per-neuron temporal trace window H
+    history_len: int = 4  # Per-neuron temporal trace window H (matches T=4 -> 0 dead slots!)
     cell_hidden: int = 8  # Private neuron-level temporal cell hidden width
-    zoom_topk: int = 32  # Free-form foveal cells gathered per active tick
+    zoom_topk: int = 32  # Free-form foveal cells (16 Anchor Lock + 16 IOR Explorer)
     num_ticks: int = 4  # Default internal biological ticks (scales freely to T=1..16)
     min_halt_ticks: int = 2  # Earliest tick for certainty-driven halting
     cert_halt_thresh: float = 0.78  # Default biological certainty threshold tau_cert
 
     # 3. Regularization
     drop_rate: float = 0.05
-    drop_path: float = 0.05
+    drop_path: float = 0.03
 
     # 4. Downstream COCO Object Detection Head (LagNetDetector)
     det_channels: int = 128
@@ -95,28 +95,28 @@ class LagNetConfig:
         """Return calibrated pure-power-of-2 / clean-multiple presets (pico / nano / small)."""
         t = tier.lower().strip()
         if t == "pico":
-            # 100% pure powers of 2: 32/64/128/256, D=256, H=4x64, SwiGLU=256, C=16, Sync=256, Zoom=32, T=4
+            # 100% pure powers of 2: 32/64/128/256, 4x V4, D=256, H=4x64, C=16, Sync=256 (512 Readout), Trace=4, Zoom=32, T=4
             return cls(
                 tier="pico",
                 v1_dim=32,
                 v2_dim=64,
                 v4_dim=128,
                 v5_dim=256,
-                v4_blocks=3,
+                v4_blocks=4,
                 v5_blocks=2,
                 embed_dim=256,
                 num_heads=4,
                 ffn_dim=256,
                 num_columns=16,
                 sync_dim=256,
-                history_len=6,
+                history_len=4,
                 cell_hidden=8,
                 zoom_topk=32,
                 num_ticks=4,
                 min_halt_ticks=2,
                 cert_halt_thresh=0.78,
                 drop_rate=0.05,
-                drop_path=0.05,
+                drop_path=0.03,
                 det_channels=128,
                 num_agents=100,
                 agent_steps=3,
@@ -129,21 +129,21 @@ class LagNetConfig:
                 v2_dim=64,
                 v4_dim=160,
                 v5_dim=320,
-                v4_blocks=3,
+                v4_blocks=4,
                 v5_blocks=2,
                 embed_dim=320,
                 num_heads=5,
                 ffn_dim=320,
                 num_columns=16,
                 sync_dim=320,
-                history_len=6,
+                history_len=4,
                 cell_hidden=8,
                 zoom_topk=32,
                 num_ticks=4,
                 min_halt_ticks=2,
                 cert_halt_thresh=0.78,
                 drop_rate=0.08,
-                drop_path=0.07,
+                drop_path=0.06,
                 det_channels=160,
                 num_agents=150,
                 agent_steps=3,
@@ -156,21 +156,21 @@ class LagNetConfig:
                 v2_dim=96,
                 v4_dim=192,
                 v5_dim=384,
-                v4_blocks=3,
+                v4_blocks=4,
                 v5_blocks=2,
                 embed_dim=384,
                 num_heads=6,
                 ffn_dim=384,
                 num_columns=24,
                 sync_dim=384,
-                history_len=6,
+                history_len=4,
                 cell_hidden=8,
                 zoom_topk=48,
                 num_ticks=4,
                 min_halt_ticks=2,
                 cert_halt_thresh=0.78,
                 drop_rate=0.10,
-                drop_path=0.09,
+                drop_path=0.08,
                 det_channels=192,
                 num_agents=200,
                 agent_steps=3,
@@ -195,7 +195,7 @@ class LagNetConfig:
 
     def summary(self) -> str:
         return (
-            f"BioSync-v7.1-{self.tier} Retina=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}/{self.v5_dim}) "
+            f"BioSync-v7.2-{self.tier} Retina=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}x{self.v4_blocks}/{self.v5_dim}) "
             f"Cols={self.num_columns}x{self.embed_dim} H={self.num_heads} "
-            f"Sync={self.sync_dim} Trace={self.history_len} Zoom={self.zoom_topk} T={self.num_ticks}"
+            f"Sync={self.sync_dim}(Readout={self.embed_dim + self.sync_dim}) Trace={self.history_len} Zoom={self.zoom_topk} T={self.num_ticks}"
         )

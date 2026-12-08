@@ -1,4 +1,4 @@
-"""LagNet v7.1 (16-Column Synchronized Sensorimotor Organism) core package."""
+"""LagNet v7.2 (16-Column Synchronized Sensorimotor Organism) core package."""
 
 from morphodet.lagrangian.config import LagNetConfig
 from morphodet.lagrangian.evolution import BaldwinConnectomeEvolver, ConnectomeGenome

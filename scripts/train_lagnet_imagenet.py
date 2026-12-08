@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Train LagNet v7.1 (16-Column Synchronized Sensorimotor Organism) on ImageNet-1K.
+"""Train LagNet v7.2 (16-Column Synchronized Sensorimotor Organism) on ImageNet-1K.
 
 Clean Two-Timescale Living Learning & Evolution:
   1. Within-Lifetime Maturation (300 epochs):
      - Calibrated Certainty-Driven Self-Paced Loss (0.50*L(T) + 0.20*L(t_best) + 0.20*L(t_cert) + 0.10*L_anytime)
-       with CE + Offline Top-100 KD + true-saccade (t >= 1) Superior Colliculus loss.
+       with CE + Offline Top-100 KD + decoupled true-saccade (t >= 1) Superior Colliculus loss.
      - NHWC ``channels_last`` + Flash SDPA + ``torch.compile`` + synchronized ``ModelEMA``.
-     - RepNeXt sqrt-scaled AdamW (lr=2e-3, wd=0.025, CoreLR=0.80x) + 15ep clean consolidation.
+     - RepNeXt sqrt-scaled AdamW (lr=2e-3, wd=0.025, CoreLR=1.00x) + 15ep clean consolidation.
   2. Generational Population-Based Baldwin Connectome Evolution (every 15 epochs <= Ep 180):
      - Samples a diverse 512-image pool across validation batches (low-variance 1000-class selection).
      - Evaluates P=16 non-differentiable Connectome genomes on cached 1-pass Retina features (<3s),
@@ -144,7 +144,7 @@ def build_param_groups(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train LagNet v7.1 (16-Column Synchronized Organism) on ImageNet-1K.")
+    parser = argparse.ArgumentParser(description="Train LagNet v7.2 (16-Column Synchronized Organism) on ImageNet-1K.")
     parser.add_argument("--tier", type=str, choices=["pico", "nano", "small"], default="pico")
     parser.add_argument("--config-json", type=str, default="", help="Optional LagNetConfig JSON")
     parser.add_argument("--num-ticks", type=int, default=0, help="Override biological ticks T (0 = preset)")
@@ -160,7 +160,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-3)
-    parser.add_argument("--core-lr-scale", type=float, default=0.80, help="Weight-shared core.* LR mult (-1 = 1/sqrt(T))")
+    parser.add_argument("--core-lr-scale", type=float, default=1.00, help="Weight-shared core.* LR mult (-1 = 1/sqrt(T))")
     parser.add_argument("--warmup-epochs", type=int, default=3)
     parser.add_argument("--warmup-lr", type=float, default=1e-6)
     parser.add_argument("--min-lr", type=float, default=1e-5)
@@ -171,7 +171,7 @@ def main() -> None:
     parser.add_argument("--label-smoothing", type=float, default=-1.0, help="Label smoothing (-1 = 0.0 w/ KD else 0.1)")
 
     # Certainty-Driven Objective, Halting & Population-Based Baldwin Evolution
-    parser.add_argument("--ts-weight", type=float, default=0.02, help="Superior Colliculus trans-saccadic expectation weight")
+    parser.add_argument("--ts-weight", type=float, default=0.10, help="Decoupled Superior Colliculus trans-saccadic expectation weight")
     parser.add_argument("--val-cert-thresh", type=float, default=0.0, help="Certainty early-halt threshold at val (0 = full T)")
     parser.add_argument("--baldwin-interval", type=int, default=15, help="Baldwin Connectome Evolution interval in epochs (0 = off)")
     parser.add_argument("--baldwin-pop", type=int, default=16, help="Baldwin Connectome population size P")
@@ -183,7 +183,7 @@ def main() -> None:
     parser.add_argument("--mixup-alpha", type=float, default=0.2)
     parser.add_argument("--cutmix-alpha", type=float, default=1.0)
     parser.add_argument("--mixup-prob", type=float, default=-1.0, help="MixUp/CutMix prob (-1 = 0.0 w/ OfflineKD else 0.5)")
-    parser.add_argument("--crop-min-scale", type=float, default=0.25)
+    parser.add_argument("--crop-min-scale", type=float, default=0.35)
     parser.add_argument("--color-jitter", type=float, default=0.0)
     parser.add_argument("--three-aug-prob", type=float, default=0.0)
     parser.add_argument("--random-erase", type=float, default=0.0)
@@ -206,7 +206,7 @@ def main() -> None:
     parser.add_argument("--plot-interval", type=int, default=10)
     parser.add_argument("--resume", type=str, default="")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v71_pico")
+    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v72_pico")
     args = parser.parse_args()
 
     device = select_device(args.device)
@@ -422,7 +422,7 @@ def main() -> None:
             ema.updates = int(resume_ckpt.get("ema_updates", global_step))
         best_top1 = max(float(resume_ckpt.get("best_top1", -1.0)), float(resume_ckpt.get("val_top1", -1.0)))
         msg = (
-            f"Resumed LagNet v7.1 from {args.resume} at epoch {start_epoch} "
+            f"Resumed LagNet v7.2 from {args.resume} at epoch {start_epoch} "
             f"(step={global_step:,d}, best_top1={best_top1*100:.2f}%)"
         )
         print(msg, flush=True)
@@ -450,7 +450,7 @@ def main() -> None:
         else "OFF"
     )
     hdr_msg = (
-        f"Training LagNet v7.1 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"Training LagNet v7.2 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| total={model.total_parameter_count():,d} | GFLOPs={init_gflops:.3f} "
         f"| img={args.img_size} | bs={eff_bs} | classes={num_classes} "
         f"| CoreLR={core_lr_scale:.2f}x | NHWC={'ON' if use_channels_last else 'OFF'} "

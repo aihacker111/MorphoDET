@@ -1,4 +1,4 @@
-"""Calibrated Certainty-Driven Self-Paced Objective for LagNet v7.1 (CE + Optional Top-K KD).
+"""Calibrated Certainty-Driven Self-Paced Objective for LagNet v7.2 (CE + Optional Top-K KD).
 
 Key v7.1 upgrades over v7.0:
   1. Calibrated for short biological horizons (T = 4):
@@ -61,7 +61,7 @@ class LagNetLoss(nn.Module):
 
     def __init__(
         self,
-        ts_weight: float = 0.02,
+        ts_weight: float = 0.10,
         label_smoothing: float = 0.1,
         distill_alpha: float = 0.0,
         distill_temp: float = 1.0,

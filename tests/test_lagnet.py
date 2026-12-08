@@ -1,4 +1,4 @@
-"""Comprehensive unit & property tests for LagNet v7.1 (16-Column Synchronized Organism)."""
+"""Comprehensive unit & property tests for LagNet v7.2 (16-Column Synchronized Organism)."""
 
 from __future__ import annotations
 
@@ -89,11 +89,11 @@ def test_2d_rope_norm_preservation_and_translation_equivariance():
 
 
 def test_gradients_reach_100_percent_of_parameters():
-    """100% of EVERY parameter in LagNet v7.1 (zero dead modules!) gets finite non-zero grad."""
+    """100% of EVERY parameter (and ALL H=4 temporal cell slots!) in LagNet v7.2 gets finite non-zero grad."""
     torch.manual_seed(42)
     cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10)
-    criterion = LagNetLoss(ts_weight=0.02)
+    criterion = LagNetLoss(ts_weight=0.10)
 
     x = torch.randn(4, 3, 128, 128)
     y = torch.tensor([1, 2, 5, 7], dtype=torch.long)
@@ -101,6 +101,7 @@ def test_gradients_reach_100_percent_of_parameters():
     loss, parts = criterion(out, y)
     assert torch.isfinite(loss)
     assert all(torch.isfinite(v) for v in parts.values())
+    assert out["percept"].shape == (4, cfg.embed_dim + cfg.sync_dim)
     assert 0.0 <= float(out["certainty_seq"].min().item()) <= float(out["certainty_seq"].max().item()) <= 1.0
     assert 0.0 <= float(out["surprise_seq"].min().item()) <= float(out["surprise_seq"].max().item()) <= 2.0
     # Verify loss_ts uses strictly t >= 1 (true saccades), never tick 0!
@@ -114,6 +115,20 @@ def test_gradients_reach_100_percent_of_parameters():
         if p.grad.abs().max().item() == 0.0:
             zero_grad_names.append(name)
     assert not zero_grad_names, f"Dead zero-gradient parameters: {zero_grad_names}"
+
+    # Verify ZERO dead history slots inside NeuronLevelTemporalCells.w1 (H == T == 4)!
+    w1_grad = model.core.temporal_cells.w1.grad
+    assert w1_grad is not None
+    for h_idx in range(cfg.history_len):
+        assert w1_grad[:, h_idx, :].abs().max().item() > 0.0, f"Dead temporal trace slot {h_idx}!"
+
+    # Verify Superior Colliculus decoupling: L_task alone produces ZERO gradient on sc_expect!
+    model.zero_grad(set_to_none=True)
+    out2 = model.forward_lagrangian(x)
+    loss_task_only, _ = LagNetLoss(ts_weight=0.0)(out2, y)
+    loss_task_only.backward()
+    for name, p in model.core.sc_expect.named_parameters():
+        assert p.grad is None or p.grad.abs().max().item() == 0.0, f"L_task hijacked sc_expect.{name}!"
 
 
 def test_curiosity_ior_free_form_zoom_and_cross_column_sync_causality():
@@ -250,10 +265,10 @@ def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
     assert torch.isfinite(det_out["pred_logits"]).all()
 
 
-def test_train_lagnet_v71_synthetic_cli_smoke(tmp_path: Path):
+def test_train_lagnet_v72_synthetic_cli_smoke(tmp_path: Path):
     """End-to-end CLI smoke test of train_lagnet_imagenet.py with Baldwin Evolution + plots."""
     repo_root = Path(__file__).resolve().parents[1]
-    save_dir = tmp_path / "lagnet_v71_smoke"
+    save_dir = tmp_path / "lagnet_v72_smoke"
     cfg_path = tmp_path / "tiny_cfg.json"
     cfg_path.write_text(_tiny_cfg(num_ticks=3).to_json(), encoding="utf-8")
 
