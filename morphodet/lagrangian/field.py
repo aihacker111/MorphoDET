@@ -91,7 +91,7 @@ class _RMSNorm1dField(nn.Module):
 
 
 class _SEBlock(nn.Module):
-    """Lightweight Squeeze-and-Excitation channel recalibration."""
+    """Lightweight RMS-Energy Squeeze-and-Excitation channel recalibration (safe for zero-mean Star products!)."""
 
     def __init__(self, channels: int, reduction: int = 8) -> None:
         super().__init__()
@@ -100,7 +100,7 @@ class _SEBlock(nn.Module):
         self.fc2 = nn.Conv2d(mid, channels, kernel_size=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        s = x.mean(dim=(-2, -1), keepdim=True)
+        s = (x.float().pow(2).mean(dim=(-2, -1), keepdim=True) + 1e-6).sqrt().to(dtype=x.dtype)
         s = torch.sigmoid(self.fc2(F.silu(self.fc1(s), inplace=True)))
         return x * s
 
@@ -202,7 +202,7 @@ class _DendriticStarBlock(nn.Module):
         self.se = _SEBlock(hidden, reduction=se_reduction)
         self.pw_out = nn.Conv2d(hidden, channels, kernel_size=1, bias=False)
         self.bn3 = nn.BatchNorm2d(channels)
-        self.gamma = nn.Parameter(torch.ones(1, channels, 1, 1))
+        self.gamma = nn.Parameter(torch.full((1, channels, 1, 1), 0.15))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.bn1(self.dw(x))
@@ -238,12 +238,12 @@ class _GlobalPeripheralMixer(nn.Module):
         self.q_norm = _RMSNorm1dField(self.head_dim)
         self.k_norm = _RMSNorm1dField(self.head_dim)
         self.proj = nn.Linear(a_dim, dim, bias=True)
-        self.gamma1 = nn.Parameter(torch.ones(dim))
+        self.gamma1 = nn.Parameter(torch.full((dim,), 0.25))
 
         self.norm2 = nn.LayerNorm(dim)
         self.w_gate_up = nn.Linear(dim, f_dim * 2, bias=True)
         self.w_down = nn.Linear(f_dim, dim, bias=True)
-        self.gamma2 = nn.Parameter(torch.ones(dim))
+        self.gamma2 = nn.Parameter(torch.full((dim,), 0.25))
 
         self.register_buffer("rope_freqs", build_2d_rope_freqs(self.head_dim), persistent=False)
 
