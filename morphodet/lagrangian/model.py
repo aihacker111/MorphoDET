@@ -1,12 +1,14 @@
-"""Complete LagNet v9.0 Organism
-(Dendritic Star-Retina x Hyper-Synaptic Neuromodulation x Gershgorin Delta-Hebb x Thousand Brains Voting):
-  - LagNet         : Organ 1 (1-Pass Dendritic Star-Retina + 2D-RoPE Global V5 + Cross-Scale Gated Fovea)
-                     + Organ 2 (Hyper-Synaptic Low-Rank Neuromodulation + Top-Down Foveal Magnifier +
-                     16 Living Cortical Columns + Gershgorin-Contractive Delta-Hebbian Matrix M^(t) + BF16 H=4 Cells)
-                     + True Thousand Brains Multi-Column Logit Evidence Voting (Mean + LogSumExp, 0 extra head params!)
+"""Complete LagNet v10.0 Organism
+(Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain x Truncation-Free Sparse DKD):
+
+  - LagNet         : Organ 1 (Fast 1-Pass Overview Stream: V1 -> V2_sub -> V4_base -> V5_overview)
+                     + Organ 2 (Deep Reverse-Hierarchy Top-Down Dynamic Focus Cortex @ 14x14 -> 7x7)
+                     + Organ 3 (Lean Executive Brain: 16 Grid-Cell Columns + Foreground-Gershgorin
+                     Delta-Hebbian Fast-Weight Matrix M^(t) + BF16 Temporal Cells)
+                     + Wide Dual-Stream Readout (512/640/768 -> 1000) & Zero-Param Early Halting
                      + Lifelong Video Streaming & 0-Backprop Episodic Memory via M^(t)
   - LagNetDetector : 1:1 ImageNet -> COCO Object Detector via Differentiable Cortical
-                     Column Splatting into CompetitiveHunterAgents
+                     Column Splatting onto Top-Down-Refined V4_focus + CompetitiveHunterAgents
 """
 
 from __future__ import annotations
@@ -19,13 +21,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from morphodet.lagrangian.config import LagNetConfig
-from morphodet.lagrangian.field import ImageFieldEncoder, RMSNorm2d
+from morphodet.lagrangian.field import ImageFieldEncoder, RMSNorm2d, TopDownFocusCortex
 from morphodet.lagrangian.particles import LagrangianBlock
 from morphodet.models.agents import CompetitiveHunterAgents
 
 
 class LagNet(nn.Module):
-    """Dendritic Star-Retina x Hyper-Synaptic Neuromodulation x Gershgorin Delta-Hebb Organism (LagNet v9.0)."""
+    """Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain Organism (LagNet v10.0)."""
+
+    _READOUT_PREFIXES = ("classifier.", "readout_norm.")
 
     def __init__(
         self,
@@ -37,52 +41,45 @@ class LagNet(nn.Module):
         self.num_classes = num_classes
         cfg = self.config
 
+        # Organ 1: Fast 1-Pass Peripheral Overview Stream (cached across ticks & Baldwin Evolution!)
         self.field = ImageFieldEncoder(
             v1_dim=cfg.v1_dim,
             v2_dim=cfg.v2_dim,
             v4_dim=cfg.v4_dim,
             v5_dim=cfg.v5_dim,
             embed_dim=cfg.embed_dim,
-            num_heads=cfg.num_heads,
             v4_blocks=cfg.v4_blocks,
             v5_blocks=cfg.v5_blocks,
         )
+
+        # Organ 2: Deep Reverse-Hierarchy Top-Down Dynamic Focus Cortex (V4_focus @ 14x14 -> V5_focus @ 7x7)
+        self.focus_cortex = TopDownFocusCortex(
+            v2_dim=cfg.v2_dim,
+            v4_dim=cfg.v4_dim,
+            v5_dim=cfg.v5_dim,
+            embed_dim=cfg.embed_dim,
+            td_dim=cfg.readout_dim,
+            focus_v4_blocks=cfg.focus_v4_blocks,
+            focus_v5_blocks=cfg.focus_v5_blocks,
+        )
+
+        # Organ 3: Lean Executive Brain (16 Grid-Cell Columns + Foreground-Gershgorin Delta-Hebb M^(t))
         self.core = LagrangianBlock(cfg)
 
-        # True Thousand Brains Multi-Column Logit Evidence Voting (0 extra classifier params!):
-        #   Each column c casts its own class evidence l_c = W_cls [LN(z_c) || sync_mix * LN(s_c)],
-        #   combined via Weighted Mean + Temperature-Scaled LogSumExp (breaks rank-(D+S) collapse!).
-        readout_dim = cfg.embed_dim + cfg.sync_dim
+        # Wide Dual-Stream Readout: [LN(GAP(V5_active)) || LN(pop_z_cols) || sync_mix * LN(M_recall)] -> K
+        readout_dim = cfg.readout_dim
         self.readout_norm = nn.LayerNorm(readout_dim)
         self.head_drop = nn.Dropout(p=cfg.drop_rate) if cfg.drop_rate > 0.0 else nn.Identity()
         self.classifier = nn.Linear(readout_dim, num_classes)
         nn.init.trunc_normal_(self.classifier.weight, std=0.02)
         nn.init.zeros_(self.classifier.bias)
 
-        self.raw_mil_mix = nn.Parameter(torch.tensor(-0.6, dtype=torch.float32))  # sigmoid(-0.6) ~= 0.35
-        self.raw_vote_tau = nn.Parameter(torch.tensor(math.log(math.expm1(1.5)), dtype=torch.float32))
-
-    def _classify_columns(
-        self,
-        col_percept: torch.Tensor,
-        col_weights: torch.Tensor,
-        apply_drop: bool = True,
-    ) -> torch.Tensor:
-        """Thousand Brains Multi-Column Logit Evidence Voting: [B, C, D+S] -> [B, K]."""
-        feat = self.readout_norm(col_percept)
+    def _classify_percept(self, percept: torch.Tensor, apply_drop: bool = True) -> torch.Tensor:
+        """Decode wide dual-stream percept [B, v5_dim + D_col + S] -> class logits [B, K]."""
+        feat = self.readout_norm(percept)
         if apply_drop:
             feat = self.head_drop(feat)
-        col_logits = self.classifier(feat)  # [B, C, K]
-
-        w = col_weights.float().clamp(min=1e-6)
-        w = w / w.sum(dim=-1, keepdim=True)
-        l_f = col_logits.float()
-
-        l_mean = (w.unsqueeze(-1) * l_f).sum(dim=1)  # [B, K]
-        tau = F.softplus(self.raw_vote_tau.float()).clamp(min=0.5, max=4.0)
-        l_lse = tau * torch.logsumexp(l_f / tau + torch.log(w).unsqueeze(-1), dim=1)  # [B, K]
-        mil_mix = torch.sigmoid(self.raw_mil_mix.float())
-        return ((1.0 - mil_mix) * l_mean + mil_mix * l_lse).to(dtype=col_logits.dtype)
+        return self.classifier(feat)
 
     def forward_from_field(
         self,
@@ -97,22 +94,33 @@ class LagNet(nn.Module):
         lesion_frac: float = 0.0,
         morph_override: Optional[Dict[str, torch.Tensor]] = None,
     ) -> Dict[str, Any]:
-        """Run T sensorimotor ticks starting from cached Retina features ``fdict``.
+        """Run T Reverse-Hierarchy sensorimotor cycles starting from cached Overview ``fdict``.
 
-        Reused directly by both ``forward_lagrangian`` and ``BaldwinConnectomeEvolver``
-        so P=16 evolutionary morphology genomes evaluate in <3s without re-running the Retina!
+        Tick 0: Fast Overview glance over ``v5_overview`` -> instant belief P^(0) & spatial salience.
+        Tick 1: Triggers ``focus_cortex`` ONCE using Top-Down P^(0) & salience -> deep refined
+                ``v4_focus (14x14)`` & ``v5_focus (7x7)``, followed by Dual-Aperture foveal integration.
+        Ticks >= 2: Iterative foveal saccades & Foreground-Gershgorin Delta-Hebb consolidation!
         """
-        coarse_tokens = fdict["coarse_tokens"]
-        b = coarse_tokens.shape[0]
-        device = coarse_tokens.device
+        coarse_overview = fdict["coarse_tokens"]
+        b = coarse_overview.shape[0]
+        device = coarse_overview.device
+        hc, wc = fdict["coarse_hw"]
         hf, wf = fdict["fine_hw"]
         t_total = max(1, int(num_ticks) if num_ticks is not None else int(self.config.num_ticks))
         min_h = int(self.config.min_halt_ticks if min_halt_ticks is None else min_halt_ticks)
         log_k = math.log(float(max(2, self.num_classes)))
 
-        state = self.core.init_state(coarse_tokens, num_fine=hf * wf, sync_state=sync_state)
+        state = self.core.init_state(coarse_overview, num_fine=hf * wf, sync_state=sync_state)
         coarse_salience: Optional[torch.Tensor] = None
         col_err_prev: Optional[torch.Tensor] = None
+        percept_prev: Optional[torch.Tensor] = None
+
+        # Active visual world starts at Overview (t=0) and upgrades to Top-Down Focus on t=1!
+        v4_active = fdict["v4_base"]
+        v5_active = fdict["v5_overview"]
+        coarse_active = coarse_overview
+        fine_raw_active: Optional[torch.Tensor] = None
+        focus_ran = False
 
         logits_list: List[torch.Tensor] = []
         certainty_list: List[torch.Tensor] = []
@@ -135,12 +143,34 @@ class LagNet(nn.Module):
                 state = dict(state)
                 state["columns"] = cols * mask
 
+            # Reverse-Hierarchy Top-Down Dynamic Focus Sweep ONCE on Tick 1!
+            if (t == 1) and (not focus_ran) and (percept_prev is not None) and (coarse_salience is not None):
+                sal_2d = coarse_salience.view(b, 1, hc, wc)
+                focus_out = self.focus_cortex(
+                    v4_base=fdict["v4_base"],
+                    v2_sub=fdict["v2_sub"],
+                    v5_overview=fdict["v5_overview"],
+                    td_percept=percept_prev,
+                    td_salience_2d=sal_2d,
+                )
+                v4_active = focus_out["v4_focus"]
+                v5_active = focus_out["v5_focus"]
+                coarse_active = focus_out["coarse_focus_tokens"]
+                fine_raw_active = focus_out["fine_raw_focus"]
+                focus_ran = True
+
             step_out = self.core(
                 tick_idx=t,
                 state=state,
                 coarse_salience_prev=coarse_salience,
                 col_err_prev=col_err_prev,
-                field_out=fdict,
+                v5_active=v5_active,
+                coarse_tokens=coarse_active,
+                coarse_coords=fdict["coarse_coords"],
+                coarse_hw=(hc, wc),
+                fine_raw=fine_raw_active,
+                fine_coords=fdict["fine_coords"],
+                fine_hw=(hf, wf),
                 field_encoder=self.field,
                 disable_zoom=disable_zoom,
                 disable_sync=disable_sync,
@@ -150,9 +180,10 @@ class LagNet(nn.Module):
             state = step_out["state"]
             coarse_salience = step_out["coarse_salience"]
             col_err_prev = step_out["col_err"]
+            percept_prev = step_out["percept"]
             last_step = step_out
 
-            logits_t = self._classify_columns(step_out["col_percept"], step_out["col_weights"], apply_drop=True)
+            logits_t = self._classify_percept(step_out["percept"], apply_drop=True)
             logits_list.append(logits_t)
             surprise_list.append(step_out["surprise"])
             ts_err_list.append(step_out["ts_cos_err"])
@@ -196,11 +227,11 @@ class LagNet(nn.Module):
             "certainty_seq": torch.stack(certainty_list, dim=1),  # [B, T_exec]
             "surprise_seq": torch.stack(surprise_list, dim=1),  # [B, T_exec]
             "ts_cos_err_seq": torch.stack(ts_err_list, dim=1),  # [B, T_exec]
-            "percept": last_step["percept"],  # [B, D + S]
+            "percept": last_step["percept"],  # [B, readout_dim]
             "sync_vec": last_step["sync_vec"],  # [B, S]
             "m_mem": last_step["m_mem"],  # [B, H, d_m, d_m]
             "sync_state": (state["m_mem"],),  # Carry live Delta-Hebbian matrix M^(t) across video frames!
-            "columns": last_step["columns"],  # [B, C, D]
+            "columns": last_step["columns"],  # [B, C, D_col]
             "gaze": last_step["gaze"],  # [B, C, 2]
             "col_weights": last_step["col_weights"],  # [B, C]
             "visited": state["visited"],  # [B, N_f] IOR visitation map
@@ -211,9 +242,9 @@ class LagNet(nn.Module):
             "ticks_used": ticks_used,
             "v1": fdict["v1"],
             "v2": fdict["v2"],
-            "v4": fdict["v4"],
-            "v5": fdict["v5"],
-            "coarse_tokens": fdict["coarse_tokens"],
+            "v4": v4_active,  # Deep Top-Down-refined V4_focus!
+            "v5": v5_active,  # Deep Top-Down-refined V5_focus!
+            "coarse_tokens": coarse_active,
             "coarse_coords": fdict["coarse_coords"],
             "coarse_hw": fdict["coarse_hw"],
         }
@@ -230,7 +261,7 @@ class LagNet(nn.Module):
         lesion_tick: int = -1,
         lesion_frac: float = 0.0,
     ) -> Dict[str, Any]:
-        """Run 1-pass Biological Retina encoding + T Active Cortical Magnification ticks."""
+        """Run 1-pass Overview Stream + Top-Down Dynamic Focus Cortex + T Executive Brain cycles."""
         fdict = self.field(images)
         return self.forward_from_field(
             fdict=fdict,
@@ -264,8 +295,6 @@ class LagNet(nn.Module):
         )
         return out if return_all else out["logits"]
 
-    _READOUT_PREFIXES = ("classifier.", "readout_norm.", "raw_mil_mix", "raw_vote_tau")
-
     def backbone_state_dict(self) -> Dict[str, torch.Tensor]:
         return {
             k: v
@@ -298,12 +327,11 @@ class LagNet(nn.Module):
 
     def parameter_breakdown(self) -> Dict[str, int]:
         return {
-            "retina": sum(p.numel() for p in self.field.parameters()),
-            "cortical_core": sum(p.numel() for p in self.core.parameters()),
+            "overview_retina": sum(p.numel() for p in self.field.parameters()),
+            "focus_cortex": sum(p.numel() for p in self.focus_cortex.parameters()),
+            "executive_core": sum(p.numel() for p in self.core.parameters()),
             "readout": sum(p.numel() for p in self.classifier.parameters())
-            + sum(p.numel() for p in self.readout_norm.parameters())
-            + self.raw_mil_mix.numel()
-            + self.raw_vote_tau.numel(),
+            + sum(p.numel() for p in self.readout_norm.parameters()),
             "total": self.total_parameter_count(),
         }
 
@@ -318,7 +346,7 @@ class LagNet(nn.Module):
 
 
 class LagNetDetector(nn.Module):
-    """End-to-End NMS-Free Object Detector built 1:1 on the LagNet v9.0 Backbone."""
+    """End-to-End NMS-Free Object Detector built 1:1 on the LagNet v10.0 Backbone."""
 
     def __init__(
         self,

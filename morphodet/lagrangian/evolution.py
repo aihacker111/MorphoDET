@@ -1,4 +1,4 @@
-"""Population-Based Baldwin Sensory-Morphology & Survival Evolution (P=16 Genomes, LagNet v9.0).
+"""Population-Based Baldwin Sensory-Morphology & Survival Evolution (P=16 Genomes, LagNet v10.0).
 
 Evolves strictly NON-DIFFERENTIABLE sensory morphology, discrete attention routing, and
 neuromodulatory survival traits that backpropagation literally CANNOT differentiate:

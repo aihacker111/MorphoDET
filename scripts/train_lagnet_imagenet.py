@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train LagNet v9.0 (Dendritic Star-Retina x Hyper-Synaptic Neuromodulation x Gershgorin Delta-Hebb) on ImageNet-1K.
+"""Train LagNet v10.0 (Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain) on ImageNet-1K.
 
 Clean Two-Timescale Living Learning & Evolution:
   1. Within-Lifetime Maturation (300 epochs):
@@ -144,7 +144,7 @@ def build_param_groups(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train LagNet v9.0 (Star-Retina x Neuromod x Gershgorin Delta-Hebb) on ImageNet-1K.")
+    parser = argparse.ArgumentParser(description="Train LagNet v10.0 (Reverse-Hierarchy Dynamic Cortex) on ImageNet-1K.")
     parser.add_argument("--tier", type=str, choices=["pico", "nano", "small"], default="pico")
     parser.add_argument("--config-json", type=str, default="", help="Optional LagNetConfig JSON")
     parser.add_argument("--num-ticks", type=int, default=0, help="Override biological ticks T (0 = preset)")
@@ -193,7 +193,9 @@ def main() -> None:
     parser.add_argument("--ra-mstd", type=float, default=0.5)
     parser.add_argument("--ra-no-geo", action="store_true", help="Disable geometric Rotate/Shear/Translate inside RandAugment")
     parser.add_argument("--distill-alpha", type=float, default=0.0, help="Offline Top-K KD weight (0 = pure labels)")
-    parser.add_argument("--distill-temp", type=float, default=1.0)
+    parser.add_argument("--distill-temp", type=float, default=1.0, help="Exact full-support Top-K KD temperature (keep 1.0 for Top-100 shards!)")
+    parser.add_argument("--nckd-weight", type=float, default=0.25, help="Truncation-free Non-Target Dark Knowledge weight inside Top-2..K")
+    parser.add_argument("--nckd-temp", type=float, default=2.0, help="Temperature strictly inside Top-2..K sibling classes (0 truncation error!)")
 
     # Systems & Resume
     parser.add_argument("--ema-decay", type=float, default=0.999)
@@ -206,7 +208,7 @@ def main() -> None:
     parser.add_argument("--plot-interval", type=int, default=10)
     parser.add_argument("--resume", type=str, default="")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v90_pico")
+    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v100_pico")
     args = parser.parse_args()
 
     device = select_device(args.device)
@@ -326,6 +328,8 @@ def main() -> None:
         label_smoothing=eff_label_smoothing,
         distill_alpha=args.distill_alpha if has_offline_kd else 0.0,
         distill_temp=args.distill_temp,
+        nckd_weight=args.nckd_weight if has_offline_kd else 0.0,
+        nckd_temp=args.nckd_temp,
     ).to(device)
 
     baldwin_evolver = BaldwinConnectomeEvolver(pop_size=args.baldwin_pop) if args.baldwin_interval > 0 else None
@@ -422,7 +426,7 @@ def main() -> None:
             ema.updates = int(resume_ckpt.get("ema_updates", global_step))
         best_top1 = max(float(resume_ckpt.get("best_top1", -1.0)), float(resume_ckpt.get("val_top1", -1.0)))
         msg = (
-            f"Resumed LagNet v9.0 from {args.resume} at epoch {start_epoch} "
+            f"Resumed LagNet v10.0 from {args.resume} at epoch {start_epoch} "
             f"(step={global_step:,d}, best_top1={best_top1*100:.2f}%)"
         )
         print(msg, flush=True)
@@ -450,11 +454,11 @@ def main() -> None:
         else "OFF"
     )
     hdr_msg = (
-        f"Training LagNet v9.0 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"Training LagNet v10.0 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| total={model.total_parameter_count():,d} | GFLOPs={init_gflops:.3f} "
         f"| img={args.img_size} | bs={eff_bs} | classes={num_classes} "
         f"| CoreLR={core_lr_scale:.2f}x | NHWC={'ON' if use_channels_last else 'OFF'} "
-        f"| OfflineKD={'ON:' + str(args.distill_alpha) if has_offline_kd else 'OFF'} "
+        f"| OfflineKD={'ON:' + str(args.distill_alpha) + (f'+NCKD:{args.nckd_weight}' if args.nckd_weight > 0 else '') if has_offline_kd else 'OFF'} "
         f"| RandAug={ra_tag} | Baldwin={ev_tag} "
         f"| Compile={'ON' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
         f"| {cfg.summary()}"

@@ -1,5 +1,5 @@
-"""Comprehensive unit & property tests for LagNet v9.0
-(Dendritic Star-Retina x Hyper-Synaptic Neuromodulation x Gershgorin Delta-Hebb x Thousand Brains Voting).
+"""Comprehensive unit & property tests for LagNet v10.0
+(Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain x Truncation-Free Sparse DKD).
 """
 
 from __future__ import annotations
@@ -22,10 +22,11 @@ from morphodet.lagrangian import (
     build_2d_rope_freqs,
     sparse_kd_loss,
     sparse_kd_loss_per_sample,
+    sparse_nckd_loss_per_sample,
 )
 
 
-def _tiny_cfg(num_ticks: int = 4) -> LagNetConfig:
+def _tiny_cfg(num_ticks: int = 3) -> LagNetConfig:
     return LagNetConfig(
         tier="tiny",
         v1_dim=16,
@@ -34,14 +35,14 @@ def _tiny_cfg(num_ticks: int = 4) -> LagNetConfig:
         v5_dim=64,
         v4_blocks=1,
         v5_blocks=1,
+        focus_v4_blocks=2,
+        focus_v5_blocks=1,
         embed_dim=64,
         num_heads=4,
         ffn_dim=64,
-        fovea_ffn_dim=32,
-        mod_rank=8,
         num_columns=8,
         sync_dim=32,
-        history_len=4,
+        history_len=3,
         cell_hidden=4,
         zoom_topk=12,
         num_ticks=num_ticks,
@@ -52,11 +53,11 @@ def _tiny_cfg(num_ticks: int = 4) -> LagNetConfig:
 
 
 def test_presets_strict_budget_and_json_roundtrip():
-    """Verify pico is strictly 2.0M - 2.5M params & <= 0.58G, zero dead params, and zero BN in core."""
+    """Verify pico is strictly 2.0M - 2.50M params & <= 0.50G, zero BN in recurrent executive core."""
     bounds = {
-        "pico": (2_000_000, 2_500_000, 0.58),
-        "nano": (3_200_000, 4_100_000, 0.90),
-        "small": (4_700_000, 5_800_000, 1.45),
+        "pico": (2_000_000, 2_500_000, 0.50),
+        "nano": (3_200_000, 4_100_000, 0.72),
+        "small": (4_700_000, 5_800_000, 1.25),
     }
     for tier, (p_min, p_max, g_max) in bounds.items():
         cfg = LagNetConfig.preset(tier)
@@ -93,9 +94,9 @@ def test_2d_rope_norm_preservation_and_translation_equivariance():
 
 
 def test_gradients_reach_100_percent_of_parameters():
-    """100% of EVERY parameter (and ALL H=4 temporal cell slots!) in LagNet v9.0 gets finite non-zero grad."""
+    """100% of EVERY parameter (and ALL H=3 temporal cell slots!) in LagNet v10.0 gets finite non-zero grad."""
     torch.manual_seed(42)
-    cfg = _tiny_cfg(num_ticks=4)
+    cfg = _tiny_cfg(num_ticks=3)
     model = LagNet(config=cfg, num_classes=10)
     criterion = LagNetLoss(ts_weight=0.10)
 
@@ -105,7 +106,7 @@ def test_gradients_reach_100_percent_of_parameters():
     loss, parts = criterion(out, y)
     assert torch.isfinite(loss)
     assert all(torch.isfinite(v) for v in parts.values())
-    assert out["percept"].shape == (4, cfg.embed_dim + cfg.sync_dim)
+    assert out["percept"].shape == (4, cfg.readout_dim)
     d_m = cfg.sync_dim // cfg.num_heads
     assert out["m_mem"].shape == (4, cfg.num_heads, d_m, d_m)
     assert 0.0 <= float(out["certainty_seq"].min().item()) <= float(out["certainty_seq"].max().item()) <= 1.0
@@ -121,17 +122,17 @@ def test_gradients_reach_100_percent_of_parameters():
             zero_grad_names.append(name)
     assert not zero_grad_names, f"Dead zero-gradient parameters: {zero_grad_names}"
 
-    # Verify ZERO dead history slots inside NeuronLevelTemporalCells.w1 (H == T == 4)!
+    # Verify ZERO dead history slots inside NeuronLevelTemporalCells.w1 (H == T == 3)!
     w1_grad = model.core.temporal_cells.w1.grad
     assert w1_grad is not None
     for h_idx in range(cfg.history_len):
         assert w1_grad[:, h_idx, :].abs().max().item() > 0.0, f"Dead temporal trace slot {h_idx}!"
 
 
-def test_cortical_magnification_and_delta_hebbian_causality():
-    """Top-Down Foveal Magnification (w/ Dual-Aperture IOR) & Delta-Hebbian Matrix M^(t) must causally affect logits."""
+def test_topdown_focus_cortex_and_delta_hebbian_causality():
+    """Top-Down Dynamic Focus Cortex, Dual-Aperture IOR Zoom & Delta-Hebbian M^(t) must causally affect outputs."""
     torch.manual_seed(7)
-    cfg = _tiny_cfg(num_ticks=4)
+    cfg = _tiny_cfg(num_ticks=3)
     model = LagNet(config=cfg, num_classes=10).eval()
     x = torch.randn(2, 3, 128, 128)
 
@@ -140,21 +141,33 @@ def test_cortical_magnification_and_delta_hebbian_causality():
         out_no_zoom = model.forward_lagrangian(x, disable_zoom=True, disable_sync=False)
         out_no_sync = model.forward_lagrangian(x, disable_zoom=False, disable_sync=True)
 
-    assert len(out_full["zoom_traj"]) == 3
+        # Direct causality of Top-Down belief td_percept & spatial salience inside TopDownFocusCortex!
+        fdict = model.field(x)
+        sal_a = torch.ones(2, 1, fdict["coarse_hw"][0], fdict["coarse_hw"][1])
+        sal_b = torch.zeros_like(sal_a)
+        sal_b[..., 0, 0] = 1.0
+        p_a = torch.randn(2, cfg.readout_dim)
+        p_b = torch.randn(2, cfg.readout_dim)
+        fc_a = model.focus_cortex(fdict["v4_base"], fdict["v2_sub"], fdict["v5_overview"], p_a, sal_a)
+        fc_b = model.focus_cortex(fdict["v4_base"], fdict["v2_sub"], fdict["v5_overview"], p_b, sal_a)
+        fc_c = model.focus_cortex(fdict["v4_base"], fdict["v2_sub"], fdict["v5_overview"], p_a, sal_b)
+        assert (fc_a["v5_focus"] - fc_b["v5_focus"]).abs().max().item() > 1e-4
+        assert (fc_a["v5_focus"] - fc_c["v5_focus"]).abs().max().item() > 1e-2
+
+    assert len(out_full["zoom_traj"]) == 2
     assert len(out_no_zoom["zoom_traj"]) == 0
     assert out_full["visited"].sum().item() > 0.0
     assert out_no_zoom["visited"].sum().item() == 0.0
     assert out_full["m_mem"].abs().max().item() > 1e-3
-    # Dual-Aperture IOR explores distinct explorer cells across ticks!
     assert not torch.allclose(out_full["zoom_traj"][0], out_full["zoom_traj"][1])
     assert (out_full["logits"] - out_no_zoom["logits"]).abs().max().item() > 1e-3
     assert (out_full["logits"] - out_no_sync["logits"]).abs().max().item() > 1e-3
 
 
 def test_lifelong_streaming_delta_memory_contraction():
-    """Carrying live Delta-Hebbian Matrix M^(t) across 20 video frames stays strictly contractive & alters predictions."""
+    """Carrying live Foreground-Gershgorin Matrix M^(t) across 20 video frames stays strictly contractive."""
     torch.manual_seed(11)
-    cfg = _tiny_cfg(num_ticks=4)
+    cfg = _tiny_cfg(num_ticks=3)
     model = LagNet(config=cfg, num_classes=10).eval()
     x1 = torch.randn(2, 3, 128, 128)
     x2 = torch.randn(2, 3, 128, 128)
@@ -178,28 +191,25 @@ def test_lifelong_streaming_delta_memory_contraction():
 def test_certainty_halting_and_baldwin_morphology_evolution_with_ema_sync():
     """Verify certainty early halting & Baldwin Sensory-Morphology Evolution with full Model/EMA sync."""
     torch.manual_seed(13)
-    cfg = _tiny_cfg(num_ticks=6)
+    cfg = _tiny_cfg(num_ticks=5)
     model = LagNet(config=cfg, num_classes=10).eval()
     ema_model = copy.deepcopy(model).eval()
     x = torch.randn(8, 3, 96, 96)
     y = torch.randint(0, 10, (8,), dtype=torch.long)
 
-    # 1. Certainty-Driven Early Halting
     with torch.no_grad():
-        out_full = model.forward_lagrangian(x, num_ticks=6, cert_halt_thresh=0.0)
-        assert out_full["ticks_used"] == 6
-        out_early = model.forward_lagrangian(x, num_ticks=6, cert_halt_thresh=1e-6, min_halt_ticks=2)
+        out_full = model.forward_lagrangian(x, num_ticks=5, cert_halt_thresh=0.0)
+        assert out_full["ticks_used"] == 5
+        out_early = model.forward_lagrangian(x, num_ticks=5, cert_halt_thresh=1e-6, min_halt_ticks=2)
         assert out_early["ticks_used"] == 2
         assert torch.allclose(out_early["sample_ticks"], torch.full((8,), 2.0))
 
-    # 2. Population-Based Baldwin Sensory-Morphology Evolution with EMA scorer & min_gain=-1.0 (verify sync)
     evolver = BaldwinConnectomeEvolver(pop_size=6, elite_count=2, min_gain=-1.0)
-    stats1 = evolver.evolve_generation(model, val_images=x, val_targets=y, num_ticks=4, eval_model=ema_model, progress=0.2)
-    stats2 = evolver.evolve_generation(model, val_images=x, val_targets=y, num_ticks=4, eval_model=ema_model, progress=0.8)
+    stats1 = evolver.evolve_generation(model, val_images=x, val_targets=y, num_ticks=3, eval_model=ema_model, progress=0.2)
+    stats2 = evolver.evolve_generation(model, val_images=x, val_targets=y, num_ticks=3, eval_model=ema_model, progress=0.8)
     assert stats1["generation"] == 1
     assert stats2["generation"] == 2
     assert len(evolver.population) == 6
-    # Model & EMA remain 100% synchronized across ALL evolved sensory morphology + neuromodulatory genes!
     assert torch.allclose(model.core.morph_ior_weight, ema_model.core.morph_ior_weight)
     assert torch.allclose(model.core.morph_ior_decay, ema_model.core.morph_ior_decay)
     assert torch.allclose(model.core.morph_curiosity, ema_model.core.morph_curiosity)
@@ -210,9 +220,9 @@ def test_certainty_halting_and_baldwin_morphology_evolution_with_ema_sync():
 
 
 def test_long_horizon_stability_and_column_lesion_recovery():
-    """Rolling out to T=16 (4x training horizon) & mid-thought 50% cortical column lesion stay strictly bounded."""
+    """Rolling out to T=16 (5x training horizon) & mid-thought 50% cortical column lesion stay strictly bounded."""
     torch.manual_seed(19)
-    cfg = _tiny_cfg(num_ticks=4)
+    cfg = _tiny_cfg(num_ticks=3)
     model = LagNet(config=cfg, num_classes=10).eval()
     x = torch.randn(2, 3, 128, 128)
 
@@ -228,11 +238,11 @@ def test_long_horizon_stability_and_column_lesion_recovery():
         assert torch.isfinite(out_lesion["logits"]).all()
 
 
-def test_gershgorin_contraction_and_thousand_brains_logit_voting():
-    """Verify Gershgorin spectral contraction theorem (0 <= eig(I-A) <= 1) & nonlinear multi-column voting."""
+def test_foreground_gershgorin_contraction_and_truncation_free_sparse_dkd():
+    """Verify Foreground-Weighted Gershgorin contraction (0 <= eig(I-A) <= 1) & exact Sparse NCKD isolation."""
     torch.manual_seed(29)
-    # 1. Gershgorin contraction theorem across random, partially correlated, and fully collapsed keys!
-    b, h, c, dm = 4, 4, 16, 32
+    # 1. Foreground-Weighted Gershgorin contraction across random, correlated, and collapsed keys!
+    b, h, c, dm = 4, 4, 16, 24
     for mode in ("random", "correlated", "collapsed"):
         if mode == "random":
             k = torch.nn.functional.normalize(torch.randn(b, h, c, dm), dim=-1)
@@ -241,44 +251,51 @@ def test_gershgorin_contraction_and_thousand_brains_logit_voting():
             k = torch.nn.functional.normalize(base + 0.1 * torch.randn(b, h, c, dm), dim=-1)
         else:
             k = torch.nn.functional.normalize(torch.randn(b, h, 1, dm), dim=-1).expand(b, h, c, dm).clone()
+        cw = torch.softmax(torch.randn(b, c) * 2.0, dim=-1)
+        w_fg = cw / cw.amax(dim=-1, keepdim=True).clamp(min=1e-6)
         beta = torch.rand(b, h, c) * 0.90
         gram_abs = torch.matmul(k, k.transpose(-2, -1)).abs().sum(dim=-1, keepdim=True).clamp(min=1.0)
-        eta = beta.unsqueeze(-1) / gram_abs
-        a_mat = torch.matmul((eta * k).transpose(-2, -1), k)  # [B, H, dm, dm]
+        eta = (w_fg.unsqueeze(1) * beta).unsqueeze(-1) / gram_abs
+        a_mat = torch.matmul((eta * k).transpose(-2, -1), k)
         eye = torch.eye(dm).view(1, 1, dm, dm)
         eigs = torch.linalg.eigvalsh(eye - a_mat)
-        assert float(eigs.min().item()) >= 0.099, f"Violated PSD lower bound ({mode}): min eig={eigs.min().item()}"
-        assert float(eigs.max().item()) <= 1.0 + 1e-5, f"Violated contraction upper bound ({mode}): max eig={eigs.max().item()}"
+        assert float(eigs.min().item()) >= 0.099, f"Violated PSD lower bound ({mode}): {eigs.min().item()}"
+        assert float(eigs.max().item()) <= 1.0 + 1e-5, f"Violated contraction upper bound ({mode}): {eigs.max().item()}"
 
-    # 2. Thousand Brains Multi-Column Logit Voting breaks single-column dilution via LogSumExp!
-    cfg = _tiny_cfg(num_ticks=4)
-    model = LagNet(config=cfg, num_classes=10).eval()
-    with torch.no_grad():
-        model.classifier.weight.mul_(10.0)  # Realistic trained logit scale (~3-5)
-        col_p = torch.zeros(1, cfg.num_columns, cfg.embed_dim + cfg.sync_dim)
-        col_p[0, 0] = torch.randn(cfg.embed_dim + cfg.sync_dim)
-        w_unif = torch.full((1, cfg.num_columns), 1.0 / cfg.num_columns)
-        l_vote = model._classify_columns(col_p, w_unif, apply_drop=False)
-        l_single_avg = model.classifier(model.readout_norm(col_p)).mean(dim=1)
-        assert (l_vote >= l_single_avg - 1e-5).all()  # Exact Jensen inequality for LogSumExp!
-        assert (l_vote - l_single_avg).abs().max().item() > 5e-2
-
-        # 3. Hyper-Synaptic Neuromodulation produces distinct continuous synaptic gates across ticks & beliefs!
-        p_a = torch.randn(2, cfg.embed_dim + cfg.sync_dim)
-        p_b = torch.randn(2, cfg.embed_dim + cfg.sync_dim)
-        g_t0 = model.core.neuromod(0, p_a)
-        g_t3 = model.core.neuromod(3, p_a)
-        g_t0_b = model.core.neuromod(0, p_b)
-        assert (g_t0 - g_t3).abs().max().item() > 1e-3
-        assert (g_t0 - g_t0_b).abs().max().item() > 1e-3
+    # 2. Truncation-Free Sparse NCKD must have EXACT ZERO gradient on Top-1 class AND on bottom truncated classes!
+    logits = torch.randn(3, 50, requires_grad=True)
+    t_idx = torch.tensor([
+        [0, 1, 2, 3, 4],
+        [10, 11, 12, 13, 14],
+        [20, 21, 22, 23, 24],
+    ])
+    t_val = torch.tensor([
+        [8.5, 2.5, 1.8, 1.0, 0.2],
+        [8.0, 2.1, 1.4, 0.8, 0.0],
+        [9.0, 3.0, 2.0, 1.0, 0.5],
+    ])
+    nckd = sparse_nckd_loss_per_sample(logits, t_idx, t_val, temp=2.0)
+    assert nckd.shape == (3,)
+    assert torch.isfinite(nckd).all() and (nckd > 0).all()
+    nckd.mean().backward()
+    g = logits.grad
+    assert g is not None
+    # Zero gradient on Top-1 target class idx[:, 0] (NEVER steals Top-1 mass!) and zero on non-Top-K tail!
+    for i in range(3):
+        top1_c = int(t_idx[i, 0].item())
+        assert g[i, top1_c].abs().item() == 0.0, "NCKD leaked gradient onto Top-1 class!"
+        nc_set = set(t_idx[i, 1:].tolist())
+        assert g[i, list(nc_set)].abs().sum().item() > 1e-4
+        outside = [j for j in range(50) if j not in nc_set]
+        assert g[i, outside].abs().max().item() == 0.0
 
 
 def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
-    """Verify per-sample KD exactness, BF16 Certainty-Driven KD step, and 1:1 ImageNet -> COCO transfer."""
+    """Verify per-sample Sparse DKD exactness, BF16 training step, and 1:1 ImageNet -> COCO transfer."""
     torch.manual_seed(23)
-    cfg = _tiny_cfg(num_ticks=4)
+    cfg = _tiny_cfg(num_ticks=3)
     clf = LagNet(config=cfg, num_classes=12)
-    criterion = LagNetLoss(ts_weight=0.10, distill_alpha=0.85, distill_temp=1.0)
+    criterion = LagNetLoss(ts_weight=0.10, distill_alpha=0.85, distill_temp=1.0, nckd_weight=0.25, nckd_temp=2.0)
     opt = torch.optim.AdamW(clf.parameters(), lr=2e-3)
 
     x = torch.randn(4, 3, 128, 128)
@@ -287,8 +304,8 @@ def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
     t_val = torch.randn(4, 5)
 
     dummy_logits = torch.randn(4, 12)
-    kd_ps = sparse_kd_loss_per_sample(dummy_logits, t_idx, t_val, temp=1.5)
-    kd_sc = sparse_kd_loss(dummy_logits, t_idx, t_val, temp=1.5)
+    kd_ps = sparse_kd_loss_per_sample(dummy_logits, t_idx, t_val, temp=1.0)
+    kd_sc = sparse_kd_loss(dummy_logits, t_idx, t_val, temp=1.0)
     assert kd_ps.shape == (4,)
     assert torch.allclose(kd_ps.mean(), kd_sc, atol=1e-6)
 
@@ -311,10 +328,10 @@ def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
     assert torch.isfinite(det_out["pred_logits"]).all()
 
 
-def test_train_lagnet_v90_synthetic_cli_smoke(tmp_path: Path):
-    """End-to-end CLI smoke test of train_lagnet_imagenet.py (LagNet v9.0) with Baldwin Evolution + plots."""
+def test_train_lagnet_v100_synthetic_cli_smoke(tmp_path: Path):
+    """End-to-end CLI smoke test of train_lagnet_imagenet.py (LagNet v10.0) with Baldwin Evolution + plots."""
     repo_root = Path(__file__).resolve().parents[1]
-    save_dir = tmp_path / "lagnet_v90_smoke"
+    save_dir = tmp_path / "lagnet_v100_smoke"
     cfg_path = tmp_path / "tiny_cfg.json"
     cfg_path.write_text(_tiny_cfg(num_ticks=3).to_json(), encoding="utf-8")
 

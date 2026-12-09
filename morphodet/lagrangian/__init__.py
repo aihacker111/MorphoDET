@@ -1,13 +1,14 @@
-"""LagNet v9.0 (Dendritic Star-Retina x Hyper-Synaptic Neuromodulation x Gershgorin Delta-Hebb) core package."""
+"""LagNet v10.0 (Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain) core package."""
 
 from morphodet.lagrangian.config import LagNetConfig
 from morphodet.lagrangian.evolution import BaldwinConnectomeEvolver, ConnectomeGenome
-from morphodet.lagrangian.field import ImageFieldEncoder, RMSNorm2d
+from morphodet.lagrangian.field import ImageFieldEncoder, RMSNorm2d, TopDownFocusCortex
 from morphodet.lagrangian.losses import (
     LagNetLoss,
     soft_cross_entropy,
     sparse_kd_loss,
     sparse_kd_loss_per_sample,
+    sparse_nckd_loss_per_sample,
 )
 from morphodet.lagrangian.model import LagNet, LagNetDetector
 from morphodet.lagrangian.particles import (
@@ -22,6 +23,7 @@ __all__ = [
     "LagNetConfig",
     "RMSNorm2d",
     "ImageFieldEncoder",
+    "TopDownFocusCortex",
     "build_2d_rope_freqs",
     "apply_2d_rope",
     "SinusoidalTimeFiLM",
@@ -35,4 +37,5 @@ __all__ = [
     "soft_cross_entropy",
     "sparse_kd_loss",
     "sparse_kd_loss_per_sample",
+    "sparse_nckd_loss_per_sample",
 ]
