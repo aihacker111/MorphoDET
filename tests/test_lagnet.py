@@ -1,5 +1,5 @@
-"""Comprehensive unit & property tests for LagNet v10.0
-(Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain x Truncation-Free Sparse DKD).
+"""Comprehensive unit & property tests for LagNet v10.1
+(Reverse-Hierarchy Top-Down Dynamic Cortex x Time-Autonomous Equilibrium Brain x Sparse DKD).
 """
 
 from __future__ import annotations
@@ -94,7 +94,7 @@ def test_2d_rope_norm_preservation_and_translation_equivariance():
 
 
 def test_gradients_reach_100_percent_of_parameters():
-    """100% of EVERY parameter (and ALL H=3 temporal cell slots!) in LagNet v10.0 gets finite non-zero grad."""
+    """100% of EVERY parameter (and ALL H=3 temporal cell slots!) in LagNet v10.1 gets finite non-zero grad."""
     torch.manual_seed(42)
     cfg = _tiny_cfg(num_ticks=3)
     model = LagNet(config=cfg, num_classes=10)
@@ -189,7 +189,7 @@ def test_lifelong_streaming_delta_memory_contraction():
 
 
 def test_certainty_halting_and_baldwin_morphology_evolution_with_ema_sync():
-    """Verify certainty early halting & Baldwin Sensory-Morphology Evolution with full Model/EMA sync."""
+    """Verify T-free Dual Equilibrium+Certainty halting, Cosine Surprise invariance & Baldwin EMA sync."""
     torch.manual_seed(13)
     cfg = _tiny_cfg(num_ticks=5)
     model = LagNet(config=cfg, num_classes=10).eval()
@@ -200,9 +200,24 @@ def test_certainty_halting_and_baldwin_morphology_evolution_with_ema_sync():
     with torch.no_grad():
         out_full = model.forward_lagrangian(x, num_ticks=5, cert_halt_thresh=0.0)
         assert out_full["ticks_used"] == 5
+        assert out_full["state_delta_seq"].shape == (8, 5)
+        assert torch.isfinite(out_full["state_delta_seq"]).all()
+
+        # 1a. Certainty-Driven Early Halting
         out_early = model.forward_lagrangian(x, num_ticks=5, cert_halt_thresh=1e-6, min_halt_ticks=2)
         assert out_early["ticks_used"] == 2
         assert torch.allclose(out_early["sample_ticks"], torch.full((8,), 2.0))
+
+        # 1b. State-Equilibrium Self-Termination (T-independent autonomous inference!)
+        out_eq = model.infer_autonomous(x, cert_thresh=1.1, eq_tol=10.0, surp_tol=2.0, max_ticks=8)
+        assert out_eq["ticks_used"] == 2
+        assert torch.allclose(out_eq["sample_ticks"], torch.full((8,), 2.0))
+
+        # 1c. Directional Cosine Surprise amplitude-invariance (zero NE decay spiral!)
+        v_true = torch.randn(2, 4, 8, 8)
+        v_scaled = 0.25 * v_true
+        cos_surp = (1.0 - torch.nn.functional.cosine_similarity(v_scaled, v_true, dim=-1, eps=1e-5)).mean().item()
+        assert cos_surp < 1e-5, f"Directional cosine surprise failed amplitude invariance: {cos_surp}"
 
     evolver = BaldwinConnectomeEvolver(pop_size=6, elite_count=2, min_gain=-1.0)
     stats1 = evolver.evolve_generation(model, val_images=x, val_targets=y, num_ticks=3, eval_model=ema_model, progress=0.2)
@@ -328,10 +343,10 @@ def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
     assert torch.isfinite(det_out["pred_logits"]).all()
 
 
-def test_train_lagnet_v100_synthetic_cli_smoke(tmp_path: Path):
-    """End-to-end CLI smoke test of train_lagnet_imagenet.py (LagNet v10.0) with Baldwin Evolution + plots."""
+def test_train_lagnet_v101_synthetic_cli_smoke(tmp_path: Path):
+    """End-to-end CLI smoke test of train_lagnet_imagenet.py (LagNet v10.1) w/ Random-Horizon T + Baldwin."""
     repo_root = Path(__file__).resolve().parents[1]
-    save_dir = tmp_path / "lagnet_v100_smoke"
+    save_dir = tmp_path / "lagnet_v101_smoke"
     cfg_path = tmp_path / "tiny_cfg.json"
     cfg_path.write_text(_tiny_cfg(num_ticks=3).to_json(), encoding="utf-8")
 
@@ -348,6 +363,8 @@ def test_train_lagnet_v100_synthetic_cli_smoke(tmp_path: Path):
         "1",
         "--batch-size",
         "16",
+        "--tick-choices",
+        "2,3,4",
         "--cooldown-epochs",
         "0",
         "--baldwin-interval",

@@ -1,11 +1,11 @@
-"""Complete LagNet v10.0 Organism
-(Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain x Truncation-Free Sparse DKD):
+"""Complete LagNet v10.1 Organism
+(Reverse-Hierarchy Top-Down Dynamic Cortex x Time-Autonomous Equilibrium Brain x Sparse DKD):
 
   - LagNet         : Organ 1 (Fast 1-Pass Overview Stream: V1 -> V2_sub -> V4_base -> V5_overview)
                      + Organ 2 (Deep Reverse-Hierarchy Top-Down Dynamic Focus Cortex @ 14x14 -> 7x7)
-                     + Organ 3 (Lean Executive Brain: 16 Grid-Cell Columns + Foreground-Gershgorin
-                     Delta-Hebbian Fast-Weight Matrix M^(t) + BF16 Temporal Cells)
-                     + Wide Dual-Stream Readout (512/640/768 -> 1000) & Zero-Param Early Halting
+                     + Organ 3 (Time-Autonomous Executive Brain: 16 Grid-Cell Columns + Cosine-Surprise
+                     Foreground-Gershgorin Delta-Hebbian Matrix M^(t) + BF16 Temporal Cells)
+                     + Wide Dual-Stream Readout (512/640/768 -> 1000) & T-Free Equilibrium-Certainty Halting
                      + Lifelong Video Streaming & 0-Backprop Episodic Memory via M^(t)
   - LagNetDetector : 1:1 ImageNet -> COCO Object Detector via Differentiable Cortical
                      Column Splatting onto Top-Down-Refined V4_focus + CompetitiveHunterAgents
@@ -87,6 +87,8 @@ class LagNet(nn.Module):
         num_ticks: Optional[int] = None,
         sync_state: Optional[Tuple[torch.Tensor, ...]] = None,
         cert_halt_thresh: float = 0.0,
+        eq_tol: float = 0.0,
+        surp_tol: float = 0.35,
         min_halt_ticks: Optional[int] = None,
         disable_zoom: bool = False,
         disable_sync: bool = False,
@@ -94,12 +96,15 @@ class LagNet(nn.Module):
         lesion_frac: float = 0.0,
         morph_override: Optional[Dict[str, torch.Tensor]] = None,
     ) -> Dict[str, Any]:
-        """Run T Reverse-Hierarchy sensorimotor cycles starting from cached Overview ``fdict``.
+        """Run Time-Autonomous Reverse-Hierarchy cycles starting from cached Overview ``fdict``.
 
         Tick 0: Fast Overview glance over ``v5_overview`` -> instant belief P^(0) & spatial salience.
         Tick 1: Triggers ``focus_cortex`` ONCE using Top-Down P^(0) & salience -> deep refined
                 ``v4_focus (14x14)`` & ``v5_focus (7x7)``, followed by Dual-Aperture foveal integration.
-        Ticks >= 2: Iterative foveal saccades & Foreground-Gershgorin Delta-Hebb consolidation!
+        Ticks >= 1: Time-Autonomous equilibrium loop (NO explicit clock t!). During inference,
+                each sample halts naturally (independent of fixed T!) whenever EITHER
+                certainty ``C^(t) >= cert_halt_thresh`` OR state equilibrium
+                ``state_delta <= eq_tol and surprise <= surp_tol`` is satisfied!
         """
         coarse_overview = fdict["coarse_tokens"]
         b = coarse_overview.shape[0]
@@ -125,6 +130,7 @@ class LagNet(nn.Module):
         logits_list: List[torch.Tensor] = []
         certainty_list: List[torch.Tensor] = []
         surprise_list: List[torch.Tensor] = []
+        state_delta_list: List[torch.Tensor] = []
         ts_err_list: List[torch.Tensor] = []
         gaze_traj: List[torch.Tensor] = [state["gaze"]]
         zoom_traj: List[torch.Tensor] = []
@@ -186,6 +192,7 @@ class LagNet(nn.Module):
             logits_t = self._classify_percept(step_out["percept"], apply_drop=True)
             logits_list.append(logits_t)
             surprise_list.append(step_out["surprise"])
+            state_delta_list.append(step_out["state_delta"])
             ts_err_list.append(step_out["ts_cos_err"])
             gaze_traj.append(step_out["gaze"])
             if step_out["zoom_coords"] is not None:
@@ -198,12 +205,19 @@ class LagNet(nn.Module):
                 cert_t = (1.0 - entropy_t / log_k).clamp(0.0, 1.0)
             certainty_list.append(cert_t)
 
-            # Natural Certainty-Driven Early Halting (inference only, 0 extra halting params!)
-            if (not self.training) and cert_halt_thresh > 0.0 and (t + 1) >= min_h:
+            # T-Free Dual Self-Termination: Certainty OR State-Equilibrium Halting (inference only, 0 extra params!)
+            can_halt = (cert_halt_thresh > 0.0) or (eq_tol > 0.0)
+            if (not self.training) and can_halt and (t + 1) >= min_h:
                 with torch.no_grad():
                     if frozen_logits is None:
                         frozen_logits = logits_t.clone()
-                    settled = (~halted_mask) & (cert_t >= cert_halt_thresh)
+                    cond_cert = (cert_t >= cert_halt_thresh) if cert_halt_thresh > 0.0 else torch.zeros_like(halted_mask)
+                    cond_eq = (
+                        (step_out["state_delta"] <= eq_tol) & (step_out["surprise"] <= surp_tol)
+                        if eq_tol > 0.0
+                        else torch.zeros_like(halted_mask)
+                    )
+                    settled = (~halted_mask) & (cond_cert | cond_eq)
                     if settled.any():
                         frozen_logits[settled] = logits_t[settled]
                         sample_ticks[settled] = float(t + 1)
@@ -226,6 +240,7 @@ class LagNet(nn.Module):
             "logits_seq": torch.stack(logits_list, dim=1),  # [B, T_exec, K]
             "certainty_seq": torch.stack(certainty_list, dim=1),  # [B, T_exec]
             "surprise_seq": torch.stack(surprise_list, dim=1),  # [B, T_exec]
+            "state_delta_seq": torch.stack(state_delta_list, dim=1),  # [B, T_exec]
             "ts_cos_err_seq": torch.stack(ts_err_list, dim=1),  # [B, T_exec]
             "percept": last_step["percept"],  # [B, readout_dim]
             "sync_vec": last_step["sync_vec"],  # [B, S]
@@ -255,19 +270,23 @@ class LagNet(nn.Module):
         num_ticks: Optional[int] = None,
         sync_state: Optional[Tuple[torch.Tensor, ...]] = None,
         cert_halt_thresh: float = 0.0,
+        eq_tol: float = 0.0,
+        surp_tol: float = 0.35,
         min_halt_ticks: Optional[int] = None,
         disable_zoom: bool = False,
         disable_sync: bool = False,
         lesion_tick: int = -1,
         lesion_frac: float = 0.0,
     ) -> Dict[str, Any]:
-        """Run 1-pass Overview Stream + Top-Down Dynamic Focus Cortex + T Executive Brain cycles."""
+        """Run 1-pass Overview Stream + Top-Down Dynamic Focus Cortex + Time-Autonomous Executive cycles."""
         fdict = self.field(images)
         return self.forward_from_field(
             fdict=fdict,
             num_ticks=num_ticks,
             sync_state=sync_state,
             cert_halt_thresh=cert_halt_thresh,
+            eq_tol=eq_tol,
+            surp_tol=surp_tol,
             min_halt_ticks=min_halt_ticks,
             disable_zoom=disable_zoom,
             disable_sync=disable_sync,
@@ -275,12 +294,40 @@ class LagNet(nn.Module):
             lesion_frac=lesion_frac,
         )
 
+    @torch.no_grad()
+    def infer_autonomous(
+        self,
+        images: torch.Tensor,
+        cert_thresh: Optional[float] = None,
+        eq_tol: float = 0.08,
+        surp_tol: float = 0.35,
+        max_ticks: int = 12,
+        sync_state: Optional[Tuple[torch.Tensor, ...]] = None,
+    ) -> Dict[str, Any]:
+        """T-independent autonomous inference: each image self-terminates upon certainty OR equilibrium!"""
+        was_training = self.training
+        self.eval()
+        c_thr = float(self.config.cert_halt_thresh if cert_thresh is None else cert_thresh)
+        out = self.forward_lagrangian(
+            images,
+            num_ticks=max_ticks,
+            sync_state=sync_state,
+            cert_halt_thresh=c_thr,
+            eq_tol=eq_tol,
+            surp_tol=surp_tol,
+        )
+        if was_training:
+            self.train()
+        return out
+
     def forward(
         self,
         images: torch.Tensor,
         num_ticks: Optional[int] = None,
         sync_state: Optional[Tuple[torch.Tensor, ...]] = None,
         cert_halt_thresh: float = 0.0,
+        eq_tol: float = 0.0,
+        surp_tol: float = 0.35,
         disable_zoom: bool = False,
         disable_sync: bool = False,
         return_all: bool = False,
@@ -290,6 +337,8 @@ class LagNet(nn.Module):
             num_ticks=num_ticks,
             sync_state=sync_state,
             cert_halt_thresh=cert_halt_thresh,
+            eq_tol=eq_tol,
+            surp_tol=surp_tol,
             disable_zoom=disable_zoom,
             disable_sync=disable_sync,
         )

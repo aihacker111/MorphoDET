@@ -216,7 +216,7 @@ class LagNetConfig:
         v4_tot = self.v4_blocks + self.focus_v4_blocks
         v5_tot = self.v5_blocks + self.focus_v5_blocks
         return (
-            f"LagNet-v10.0-{self.tier} RH-Cortex=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}x{v4_tot}/{self.v5_dim}x{v5_tot}) "
+            f"LagNet-v10.1-{self.tier} RH-Cortex=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}x{v4_tot}/{self.v5_dim}x{v5_tot}) "
             f"Cols={self.num_columns}x{self.embed_dim} DeltaM={self.num_heads}x{d_m}x{d_m} "
             f"Readout={self.readout_dim} Zoom={self.zoom_topk} T={self.num_ticks}"
         )

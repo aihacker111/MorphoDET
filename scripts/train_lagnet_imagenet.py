@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train LagNet v10.0 (Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain) on ImageNet-1K.
+"""Train LagNet v10.1 (Reverse-Hierarchy Top-Down Dynamic Cortex x Time-Autonomous Equilibrium Brain) on ImageNet-1K.
 
 Clean Two-Timescale Living Learning & Evolution:
   1. Within-Lifetime Maturation (300 epochs):
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import random
 import sys
 import time
 from pathlib import Path
@@ -126,6 +127,7 @@ def build_param_groups(
             or "gamma" in name
             or "raw_" in name
             or "init_" in name
+            or "phase_" in name
             or "err_gate" in name
             or "sync_mix" in name
         )
@@ -144,10 +146,16 @@ def build_param_groups(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train LagNet v10.0 (Reverse-Hierarchy Dynamic Cortex) on ImageNet-1K.")
+    parser = argparse.ArgumentParser(description="Train LagNet v10.1 (Time-Autonomous Reverse-Hierarchy Cortex) on ImageNet-1K.")
     parser.add_argument("--tier", type=str, choices=["pico", "nano", "small"], default="pico")
     parser.add_argument("--config-json", type=str, default="", help="Optional LagNetConfig JSON")
-    parser.add_argument("--num-ticks", type=int, default=0, help="Override biological ticks T (0 = preset)")
+    parser.add_argument("--num-ticks", type=int, default=0, help="Override default biological ticks T (0 = preset)")
+    parser.add_argument(
+        "--tick-choices",
+        type=str,
+        default="2,3,4",
+        help="Comma-separated Random-Horizon train ticks for T-independent equilibrium (empty = fixed num_ticks)",
+    )
     parser.add_argument("--dataset", type=str, choices=["imagenet", "synthetic"], default="imagenet")
     parser.add_argument("--data-dir", type=str, default="data/imagenet")
     parser.add_argument("--shards-dir", type=str, default="", help="Sequential ImageNet .msh shards directory")
@@ -172,7 +180,10 @@ def main() -> None:
 
     # Certainty-Driven Objective, Halting & Population-Based Baldwin Evolution
     parser.add_argument("--ts-weight", type=float, default=0.10, help="Delta-Hebbian trans-saccadic expectation weight")
-    parser.add_argument("--val-cert-thresh", type=float, default=0.0, help="Certainty early-halt threshold at val (0 = full T)")
+    parser.add_argument("--val-cert-thresh", type=float, default=0.0, help="Certainty early-halt threshold at val (0 = off)")
+    parser.add_argument("--val-eq-tol", type=float, default=0.0, help="State-equilibrium residual halt threshold at val (0 = off)")
+    parser.add_argument("--val-surp-tol", type=float, default=0.35, help="Cosine surprise bound for equilibrium halting at val")
+    parser.add_argument("--val-max-ticks", type=int, default=0, help="Safety max ticks at val (0 = cfg.num_ticks)")
     parser.add_argument("--baldwin-interval", type=int, default=15, help="Baldwin Sensory-Morphology Evolution interval in epochs (0 = off)")
     parser.add_argument("--baldwin-pop", type=int, default=16, help="Baldwin Sensory-Morphology population size P")
     parser.add_argument("--baldwin-until-epoch", type=int, default=180, help="Stop Baldwin evolution after this epoch")
@@ -208,7 +219,7 @@ def main() -> None:
     parser.add_argument("--plot-interval", type=int, default=10)
     parser.add_argument("--resume", type=str, default="")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v100_pico")
+    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v101_pico")
     args = parser.parse_args()
 
     device = select_device(args.device)
@@ -426,7 +437,7 @@ def main() -> None:
             ema.updates = int(resume_ckpt.get("ema_updates", global_step))
         best_top1 = max(float(resume_ckpt.get("best_top1", -1.0)), float(resume_ckpt.get("val_top1", -1.0)))
         msg = (
-            f"Resumed LagNet v10.0 from {args.resume} at epoch {start_epoch} "
+            f"Resumed LagNet v10.1 from {args.resume} at epoch {start_epoch} "
             f"(step={global_step:,d}, best_top1={best_top1*100:.2f}%)"
         )
         print(msg, flush=True)
@@ -447,17 +458,29 @@ def main() -> None:
 
     init_gflops = estimate_gflops(model, img_size=args.img_size, device=device)
 
+    # Parse Random-Horizon train tick choices (teaches Time-Autonomous core to converge for ANY T!)
+    tick_choices: List[int] = []
+    if args.tick_choices.strip():
+        tick_choices = [int(tok.strip()) for tok in args.tick_choices.split(",") if tok.strip()]
+        tick_choices = [max(2, t_val) for t_val in tick_choices]
+    if tick_choices == [2, 3, 4]:
+        tick_weights: Optional[List[float]] = [0.20, 0.50, 0.30]
+    else:
+        tick_weights = None
+    tick_rng = random.Random(42)
+
     ra_tag = f"ON:N={ra_ops_active},M={args.ra_magnitude:.1f}" if ra_ops_active > 0 else "OFF"
     ev_tag = (
         f"ON:P={args.baldwin_pop},N={args.baldwin_samples},every={args.baldwin_interval}<=Ep{args.baldwin_until_epoch}"
         if baldwin_evolver is not None
         else "OFF"
     )
+    rh_tag = ",".join(str(x) for x in tick_choices) if tick_choices else f"fixed:{cfg.num_ticks}"
     hdr_msg = (
-        f"Training LagNet v10.0 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"Training LagNet v10.1 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| total={model.total_parameter_count():,d} | GFLOPs={init_gflops:.3f} "
         f"| img={args.img_size} | bs={eff_bs} | classes={num_classes} "
-        f"| CoreLR={core_lr_scale:.2f}x | NHWC={'ON' if use_channels_last else 'OFF'} "
+        f"| CoreLR={core_lr_scale:.2f}x | TrainT={rh_tag} | NHWC={'ON' if use_channels_last else 'OFF'} "
         f"| OfflineKD={'ON:' + str(args.distill_alpha) + (f'+NCKD:{args.nckd_weight}' if args.nckd_weight > 0 else '') if has_offline_kd else 'OFF'} "
         f"| RandAug={ra_tag} | Baldwin={ev_tag} "
         f"| Compile={'ON' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
@@ -532,8 +555,12 @@ def main() -> None:
                 images_in = images_in.to(memory_format=torch.channels_last)
 
             use_kd_step = has_offline_kd and (not used_mix)
+            if tick_choices and step > 1:
+                step_ticks = tick_rng.choices(tick_choices, weights=tick_weights, k=1)[0]
+            else:
+                step_ticks = cfg.num_ticks
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                lag_out = train_model(images_in, num_ticks=cfg.num_ticks, return_all=True)
+                lag_out = train_model(images_in, num_ticks=step_ticks, return_all=True)
                 loss_total, loss_parts = criterion(
                     lag_out,
                     targets_in,
@@ -642,11 +669,14 @@ def main() -> None:
                     evo_tgts_list.append(targets.index_select(0, idx_pick).clone())
                     evo_collected += take
 
+                val_ticks_cap = args.val_max_ticks if args.val_max_ticks > 0 else cfg.num_ticks
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     v_out = eval_model.forward_lagrangian(
                         images,
-                        num_ticks=cfg.num_ticks,
+                        num_ticks=val_ticks_cap,
                         cert_halt_thresh=args.val_cert_thresh,
+                        eq_tol=args.val_eq_tol,
+                        surp_tol=args.val_surp_tol,
                     )
                     logits = v_out["logits"]
                     logits_t1 = v_out["logits_seq"][:, 0, :]

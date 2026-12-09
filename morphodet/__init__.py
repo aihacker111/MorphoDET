@@ -1,4 +1,4 @@
-"""MorphoDet: LagNet v10.0 — Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain."""
+"""MorphoDet: LagNet v10.1 — Reverse-Hierarchy Top-Down Dynamic Cortex x Time-Autonomous Equilibrium Brain."""
 
 from morphodet.lagrangian import (
     BaldwinConnectomeEvolver,
@@ -21,7 +21,7 @@ from morphodet.lagrangian import (
     sparse_nckd_loss_per_sample,
 )
 
-__version__ = "10.0.0"
+__version__ = "10.1.0"
 
 __all__ = [
     "LagNetConfig",

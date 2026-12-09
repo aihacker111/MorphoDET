@@ -1,29 +1,23 @@
-"""Organ 3: Lean Executive Cortical Brain — 16 Living Cortical Columns
-+ Foreground-Weighted Gershgorin Delta-Hebbian Fast-Weight Matrix M^(t) (LagNet v10.0).
+"""Organ 3: Time-Autonomous Lean Executive Brain — 16 Living Cortical Columns
++ Directional-Cosine-Surprise Foreground-Gershgorin Delta-Hebb Matrix M^(t) (LagNet v10.1).
 
 Paired with Organ 1 (Fast Overview Stream) and Organ 2 (Deep Reverse-Hierarchy Top-Down
-Dynamic Focus Cortex), Organ 3 acts as the lean executive brain (~440K in pico):
+Dynamic Focus Cortex), Organ 3 is a 100% Time-Autonomous Dynamical System for all t >= 1:
 
-  1. Fovea-Centered Grid-Cell Eye with Baldwin Scale-Routing:
-       2D-RoPE on (p_j - g_c^(t-1)) + Contrastive Attention (A+ - lambda_d A-) + Anchored V
-       + per-head Baldwin-evolved peripheral-vs-foveal scale specialization.
+  1. Time-Autonomous Phase Modulation (No Explicit Clock t!):
+       Uses a 2-state phase modulator (Phase 0: Overview vs Phase 1: Focused Equilibrium),
+       forcing the core to learn a true contractive fixed-point operator z* = F(z*, M*, V_focus)
+       that generalizes seamlessly to ANY inference depth T without clock dependence!
 
-  2. Foreground-Weighted Gershgorin Delta-Hebbian Fast-Weight Matrix M^(t) in R^{H x d_m x d_m}:
+  2. Amplitude-Invariant Directional Cosine Surprise + Foreground-Gershgorin Delta-Hebb M^(t):
        v_hat     = M^(t-1) k        (||k||_2 = 1)
-       u^(t)     = clamp(||v - v_hat||_RMS / ||sg(v)||_RMS, 0, 2)
+       u^(t)     = clamp(1 - cos(v_hat, v), 0, 2)   (100% invariant to decay*eta amplitude!)
        lambda    = exp(-softplus(gamma) * (1 + softplus(alpha_NE) * u^(t)))
-       w_fg_c    = w_c / max_{c'} w_{c'}   in (0, 1]      (foreground priority, zero clutter!)
-       eta_c     = (w_fg_c * beta_c) / sum_{c'} |<k_c, k_{c'}>|   (Gershgorin coherence bound!)
+       w_fg_c    = w_c / max_{c'} w_{c'}   in (0, 1]
+       eta_c     = (w_fg_c * beta_c) / sum_{c'} |<k_c, k_{c'}>|
        M^(t)     = lambda * M^(t-1) + sum_c eta_c * (v_c - lambda * v_hat_c) k_c^T
-       s_c       = M^(t) q_c
-     Guarantees strict PSD spectral contraction (rho <= lambda <= 1) while writing up to 15x
-     stronger foreground memories and suppressing background clutter!
-
-  3. 16-Column Horizontal Voting + Native-BF16 H=3 Private Neuron-Level Temporal Cells.
-
-  4. Wide Dual-Stream Percept [LN(GAP(V5_active)) || LN(pop_z) || sync_mix * LN(M_recall)]:
-     Fuses the full 2D Top-Down Focus Cortex sheet with foreground-averaged cortical columns
-     (4x SNR noise cancellation before LayerNorm!) and associative Delta-Hebb recall!
+     Eliminates the self-amplifying RMS-decay spiral while guaranteeing strict contraction
+     (rho <= lambda <= 1) and reporting exact state-equilibrium residual ||z^(t)-z^(t-1)||/||z^(t)||!
 """
 
 from __future__ import annotations
@@ -261,7 +255,7 @@ class _CorticalVotingLayer(nn.Module):
 
 
 class LagrangianBlock(nn.Module):
-    """Organ 3: Lean Executive Brain — 16 Living Columns + Foreground-Gershgorin Delta-Hebb M^(t) (v10.0)."""
+    """Organ 3: Time-Autonomous Executive Brain — 16 Living Columns + Cosine-Surprise Gershgorin M^(t) (v10.1)."""
 
     def __init__(self, config: LagNetConfig) -> None:
         super().__init__()
@@ -296,8 +290,9 @@ class LagrangianBlock(nn.Module):
         self.raw_decay = nn.Parameter(torch.log(torch.expm1(init_gamma)))
         self.raw_alpha_ne = nn.Parameter(torch.full((h_cnt,), math.log(math.expm1(0.35))))
 
-        # Continuous bounded time FiLM
-        self.time_film = SinusoidalTimeFiLM(d)
+        # Time-Autonomous 2-Phase Modulator (Phase 0: Overview vs Phase 1: Focused Equilibrium — NO clock t!)
+        self.phase_scale = nn.Parameter(torch.zeros(2, 1, 1, d))
+        self.phase_shift = nn.Parameter(torch.zeros(2, 1, 1, d))
 
         # 1. Foveal Grid-Cell Eye + Nonlinear Motor Steering from Delta-Hebbian Memory Recall
         motor_hid = max(32, d // 4)
@@ -470,11 +465,13 @@ class LagrangianBlock(nn.Module):
             vis_tokens = coarse_tokens
             vis_coords = coarse_coords_exp
 
-        # --- Step 2: Fovea-Centered Grid-Cell Eye with Motor Steering & Baldwin Scale Routing ---
+        # --- Step 2: Time-Autonomous Fovea-Centered Grid-Cell Eye (NO explicit clock t!) ---
         sync_norm_prev = self.sync_norm(sync_vec_prev.to(dtype=dtype))
         motor_bias = self.sync_to_motor(sync_norm_prev).unsqueeze(1)
-        t_scale, t_shift = self.time_film(tick_idx, device=device, dtype=dtype)
-        eye_queries = (columns_prev + 0.5 * motor_bias) * (1.0 + t_scale) + t_shift
+        phase_idx = 0 if tick_idx == 0 else 1
+        p_scale = (0.5 * torch.tanh(self.phase_scale[phase_idx].float())).to(dtype=dtype)
+        p_shift = (0.5 * torch.tanh(self.phase_shift[phase_idx].float())).to(dtype=dtype)
+        eye_queries = (columns_prev + 0.5 * motor_bias) * (1.0 + p_scale) + p_shift
 
         sight, a_pos = self.eye_attn(
             queries=eye_queries,
@@ -502,20 +499,18 @@ class LagrangianBlock(nn.Module):
         v_mem = self.mem_v_proj(self.mem_v_norm(sight)).view(b, c, h_cnt, d_m).transpose(1, 2).float()
         v_hat = torch.matmul(k_mem, m_prev.transpose(-2, -1))
 
-        # Scale-invariant biological surprise u^(t) in [0, 2]
+        # Amplitude-Invariant Directional Cosine Surprise u^(t) in [0, 2]:
+        #   u_{b,c} = 1 - mean_h cos(v_hat_{b,h,c}, v_{b,h,c})
+        #   100% invariant to decay*eta amplitude scaling -> ZERO self-amplifying NE forgetting spiral!
         v_det = v_mem.detach()
-        err_det = v_det - v_hat.detach()
-        col_err_sq = err_det.pow(2).mean(dim=(1, 3))
-        err_sq = col_err_sq.mean(dim=-1)
-        v_sq = v_det.pow(2).mean(dim=(1, 2, 3)).add(1e-4)
-        surprise = (err_sq.add(1e-6).sqrt() / v_sq.sqrt()).clamp(0.0, 2.0)
-        col_err_rel = (col_err_sq.add(1e-6).sqrt() / v_sq.sqrt().unsqueeze(-1)).clamp(0.0, 2.0)
+        v_hat_det = v_hat.detach()
+        cos_det = F.cosine_similarity(v_hat_det, v_det, dim=-1, eps=1e-5)  # [B, H, C] in [-1, 1]
+        col_err_rel = (1.0 - cos_det.mean(dim=1)).clamp(0.0, 2.0)  # [B, C] in [0, 2]
+        surprise = col_err_rel.mean(dim=-1)  # [B] in [0, 2]
 
-        # Auxiliary trans-saccadic world-model sharpness on true saccades (t >= 1)
+        # Auxiliary trans-saccadic world-model directional alignment on true saccades (t >= 1)
         v_hat_sc = torch.matmul(k_mem, m_prev.detach().transpose(-2, -1))
-        cos_err = (1.0 - F.cosine_similarity(v_hat_sc, v_det, dim=-1, eps=1e-5)).mean(dim=(1, 2))
-        rel_mse = ((v_hat_sc - v_det).pow(2).mean(dim=(1, 2, 3)) / v_sq).clamp(max=4.0)
-        ts_cos_err = 0.5 * cos_err + 0.5 * rel_mse
+        ts_cos_err = (1.0 - F.cosine_similarity(v_hat_sc, v_det, dim=-1, eps=1e-5)).mean(dim=(1, 2))
 
         # --- Step 4: 16 Living Cortical Columns (Dendrite -> Horizontal Voting -> BF16 H=3 Temporal Cells) ---
         err_flat = (v_mem - v_hat.detach()).transpose(1, 2).contiguous().view(b, c, s_dim).to(dtype=dtype)
@@ -530,6 +525,12 @@ class LagrangianBlock(nn.Module):
         history = torch.cat([history_prev[..., 1:], pre_act.unsqueeze(-1)], dim=-1)
         cell_delta = self.temporal_cells(history)
         columns = self.cell_norm(pre_act + cell_delta)
+
+        # Relative state-equilibrium residual ||z^(t) - z^(t-1)||_RMS / ||z^(t)||_RMS for T-free halting!
+        with torch.no_grad():
+            dz_rms = (columns.float() - columns_prev.float()).pow(2).mean(dim=(1, 2)).add(1e-8).sqrt()
+            z_rms = columns.float().pow(2).mean(dim=(1, 2)).add(1e-6).sqrt()
+            state_delta = (dz_rms / z_rms).clamp(0.0, 4.0)  # [B]
 
         # --- Step 5: Foreground Consensus + Foreground-Weighted Gershgorin Delta-Hebb M^(t) ---
         col_logits = self.col_pool_gate(columns).squeeze(-1)  # [B, C]
@@ -598,6 +599,7 @@ class LagrangianBlock(nn.Module):
             "col_err": col_err_rel,  # [B, C]
             "coarse_salience": coarse_salience,  # [B, N_c]
             "surprise": surprise,  # [B]
+            "state_delta": state_delta,  # [B] relative equilibrium residual
             "ts_cos_err": ts_cos_err,  # [B]
             "zoom_coords": zoom_coords,  # Optional [B, M, 2]
         }

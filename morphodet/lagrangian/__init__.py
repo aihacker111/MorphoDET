@@ -1,4 +1,4 @@
-"""LagNet v10.0 (Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain) core package."""
+"""LagNet v10.1 (Reverse-Hierarchy Top-Down Dynamic Cortex x Time-Autonomous Equilibrium Brain) core package."""
 
 from morphodet.lagrangian.config import LagNetConfig
 from morphodet.lagrangian.evolution import BaldwinConnectomeEvolver, ConnectomeGenome
