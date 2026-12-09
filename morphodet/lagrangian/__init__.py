@@ -1,4 +1,4 @@
-"""LagNet v8.0 (Active Cortical Magnification x Delta-Hebbian Fast-Weight Brain) core package."""
+"""LagNet v9.0 (Dendritic Star-Retina x Hyper-Synaptic Neuromodulation x Gershgorin Delta-Hebb) core package."""
 
 from morphodet.lagrangian.config import LagNetConfig
 from morphodet.lagrangian.evolution import BaldwinConnectomeEvolver, ConnectomeGenome

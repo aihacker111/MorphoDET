@@ -1,24 +1,62 @@
-"""Organ 1: 1-Pass Biological Retina with Lossless Sub-Pixel V2 Bank & Dual-Aperture Zoom (LagNet v8.0).
+"""Organ 1: 1-Pass Dendritic Star-Retina + Global V5 (7x7) Peripheral Context + Cross-Scale Gated Fovea (LagNet v9.0).
 
 Encodes the input image ONCE into a multi-scale visual world:
   - V1 @ 56x56 (32 ch)  -> sharp edges
-  - V2 @ 28x28 (64 ch)  -> high-res sub-pixel texture preserved LOSSLESSLY via ``PixelUnshuffle(2)``!
-  - V4 @ 14x14 (128 ch) -> mid-level object part shapes
-  - V5 @  7x7  (256 ch) -> 49 peripheral context tokens (100% pixel coverage)
+  - V2 @ 28x28 (64 ch)  -> high-res sub-pixel texture preserved LOSSLESSLY via pure 2x2 sub-pixel fold!
+  - V4 @ 14x14 (128 ch) -> large-kernel (5x5/7x7) Dendritic Star object-part representations
+  - V5 @  7x7  (256 ch) -> 7x7 Dendritic Star + 2D-RoPE Global Peripheral Transformer (49 tokens, 100% global gist!)
 
 During active sensorimotor ticks (t >= 1), ``gather_foveal_zoom`` selects Top-M free-form cells
-using a Dual-Aperture policy (Anchor Lock + Baldwin-evolved IOR Explorer) and projects the
-lossless sub-pixel V2 (4x64=256) + V4 (128) features ONLY on the M=32 selected foveal locations
-(6x cheaper than dense projection, zero grid_sample, zero blur!).
+using a Dual-Aperture policy (Anchor Lock + Baldwin-evolved IOR Explorer) and applies Cross-Scale
+Gated Foveal Injection ONLY on the M=32 selected foveal locations:
+    fov = LN(W_v4(V4) + sigmoid(gate(V4)) * W_v2(V2_sub))
+preserving full D-dim V4 semantics while selectively injecting lossless 2x2 sub-pixel V2 edges!
 """
 
 from __future__ import annotations
 
+import math
 from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def build_2d_rope_freqs(head_dim: int, base: float = 10000.0) -> torch.Tensor:
+    """Create 2D Continuous RoPE angular frequencies for coordinates in [-1, 1]^2."""
+    if head_dim % 4 != 0:
+        raise ValueError(f"2D RoPE requires head_dim divisible by 4, got {head_dim}")
+    quarter = head_dim // 4
+    exp = torch.arange(0, quarter, dtype=torch.float32) / float(quarter)
+    return math.pi * (base ** (-exp))
+
+
+def apply_2d_rope(
+    x: torch.Tensor,
+    coords: torch.Tensor,
+    inv_freq: torch.Tensor,
+) -> torch.Tensor:
+    """Apply exact 2D Continuous Rotary Position Embedding to Q or K tensors.
+
+    Satisfies exact Fovea-Centered Grid-Cell translation equivariance:
+        ``<RoPE(q_c, g_c), RoPE(k_j, p_j)> = <q_c, R(p_j - g_c) k_j>``.
+    """
+    orig_dtype = x.dtype
+    freqs = inv_freq.to(device=x.device, dtype=torch.float32)
+    c = coords.float()
+    ang_x = c[..., 0:1] * freqs
+    ang_y = c[..., 1:2] * freqs
+    angles = torch.cat([ang_x, ang_y], dim=-1)
+
+    cos = torch.cos(angles).unsqueeze(1).to(dtype=orig_dtype)
+    sin = torch.sin(angles).unsqueeze(1).to(dtype=orig_dtype)
+
+    x_even = x[..., 0::2]
+    x_odd = x[..., 1::2]
+    out_even = x_even * cos - x_odd * sin
+    out_odd = x_even * sin + x_odd * cos
+    return torch.stack([out_even, out_odd], dim=-1).flatten(-2)
 
 
 class RMSNorm2d(nn.Module):
@@ -37,10 +75,25 @@ class RMSNorm2d(nn.Module):
         return (xf * rms * w).to(dtype=orig_dtype)
 
 
+class _RMSNorm1dField(nn.Module):
+    """Fast FP32-safe RMSNorm over last dimension for peripheral global tokens."""
+
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        xf = x.float()
+        rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (xf * rms * self.weight.float()).to(dtype=orig_dtype)
+
+
 class _SEBlock(nn.Module):
     """Lightweight Squeeze-and-Excitation channel recalibration."""
 
-    def __init__(self, channels: int, reduction: int = 4) -> None:
+    def __init__(self, channels: int, reduction: int = 8) -> None:
         super().__init__()
         mid = max(16, channels // reduction)
         self.fc1 = nn.Conv2d(channels, mid, kernel_size=1)
@@ -118,36 +171,102 @@ class _SepConvRes(nn.Module):
         return x + self.bn2(self.pw(h))
 
 
-class _InvertedResSE(nn.Module):
-    """Compact inverted residual block with SE & BatchNorm2d."""
+class _DendriticStarBlock(nn.Module):
+    """Large-Kernel Dendritic Star Block: DWConv(k) -> SiLU(W_1 h) * (W_2 h) -> SE -> W_out.
 
-    def __init__(self, channels: int, expand: float = 1.75, kernel_size: int = 3) -> None:
+    The multiplicative Star interaction ``SiLU(W_1 h) * (W_2 h)`` induces an implicit
+    quadratic O(C^2) Hilbert feature space (multiplicative dendritic gating!) while
+    keeping depthwise spatial mixing fast on the compact input channel width C.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        expand: float = 1.25,
+        kernel_size: int = 7,
+        se_reduction: int = 8,
+    ) -> None:
         super().__init__()
-        hidden = int(round(channels * expand))
-        self.pw1 = nn.Conv2d(channels, hidden, kernel_size=1, bias=False)
-        self.bn1 = nn.BatchNorm2d(hidden)
+        hidden = max(channels, int(round(channels * expand)))
         self.dw = nn.Conv2d(
-            hidden,
-            hidden,
+            channels,
+            channels,
             kernel_size=kernel_size,
             padding=kernel_size // 2,
-            groups=hidden,
+            groups=channels,
             bias=False,
         )
-        self.bn2 = nn.BatchNorm2d(hidden)
-        self.se = _SEBlock(hidden, reduction=4)
-        self.pw2 = nn.Conv2d(hidden, channels, kernel_size=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(channels)
+        self.pw_gv = nn.Conv2d(channels, hidden * 2, kernel_size=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(hidden * 2)
+        self.se = _SEBlock(hidden, reduction=se_reduction)
+        self.pw_out = nn.Conv2d(hidden, channels, kernel_size=1, bias=False)
         self.bn3 = nn.BatchNorm2d(channels)
-        self.act = nn.SiLU(inplace=True)
+        self.gamma = nn.Parameter(torch.ones(1, channels, 1, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.act(self.bn1(self.pw1(x)))
-        h = self.se(self.act(self.bn2(self.dw(h))))
-        return x + self.bn3(self.pw2(h))
+        h = self.bn1(self.dw(x))
+        g, v = self.bn2(self.pw_gv(h)).chunk(2, dim=1)
+        z = self.se(F.silu(g) * v)
+        return x + self.gamma.to(dtype=x.dtype) * self.bn3(self.pw_out(z))
+
+
+class _GlobalPeripheralMixer(nn.Module):
+    """Lightweight 2D-RoPE Global Peripheral Transformer on V5 (7x7 = 49 tokens, <0.01G).
+
+    Gives every peripheral V5 token 100% global image context BEFORE Tick 0 so the
+    initial salience map immediately locks the 32 foveal zoom cells onto the true foreground!
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int = 4,
+        attn_dim: Optional[int] = None,
+        ffn_dim: Optional[int] = None,
+    ) -> None:
+        super().__init__()
+        self.dim = dim
+        self.num_heads = num_heads
+        a_dim = (dim // 2) if attn_dim is None else attn_dim
+        self.attn_dim = a_dim
+        self.head_dim = a_dim // num_heads
+        f_dim = (dim // 2) if ffn_dim is None else ffn_dim
+
+        self.norm1 = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, a_dim * 3, bias=True)
+        self.q_norm = _RMSNorm1dField(self.head_dim)
+        self.k_norm = _RMSNorm1dField(self.head_dim)
+        self.proj = nn.Linear(a_dim, dim, bias=True)
+        self.gamma1 = nn.Parameter(torch.ones(dim))
+
+        self.norm2 = nn.LayerNorm(dim)
+        self.w_gate_up = nn.Linear(dim, f_dim * 2, bias=True)
+        self.w_down = nn.Linear(f_dim, dim, bias=True)
+        self.gamma2 = nn.Parameter(torch.ones(dim))
+
+        self.register_buffer("rope_freqs", build_2d_rope_freqs(self.head_dim), persistent=False)
+
+    def forward(self, tokens: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
+        b, n, d = tokens.shape
+        qkv = (
+            self.qkv(self.norm1(tokens))
+            .view(b, n, 3, self.num_heads, self.head_dim)
+            .permute(2, 0, 3, 1, 4)
+        )
+        q, k, v = qkv.unbind(0)
+        q = apply_2d_rope(self.q_norm(q), coords, self.rope_freqs)
+        k = apply_2d_rope(self.k_norm(k), coords, self.rope_freqs)
+        attn_out = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).contiguous().view(b, n, self.attn_dim)
+        x = tokens + self.gamma1.to(dtype=tokens.dtype) * self.proj(attn_out)
+
+        gate, up = self.w_gate_up(self.norm2(x)).chunk(2, dim=-1)
+        x = x + self.gamma2.to(dtype=x.dtype) * self.w_down(F.silu(gate) * up)
+        return x
 
 
 class ImageFieldEncoder(nn.Module):
-    """1-Pass Biological Retina with Lossless Sub-Pixel V2 PixelUnshuffle Bank (v8.0)."""
+    """1-Pass Dendritic Star-Retina with Global V5 Context & Cross-Scale Gated Fovea (v9.0)."""
 
     def __init__(
         self,
@@ -156,8 +275,9 @@ class ImageFieldEncoder(nn.Module):
         v4_dim: int = 128,
         v5_dim: int = 256,
         embed_dim: int = 256,
+        num_heads: int = 4,
         v4_blocks: int = 3,
-        v5_blocks: int = 2,
+        v5_blocks: int = 1,
     ) -> None:
         super().__init__()
         self.v1_dim = v1_dim
@@ -176,17 +296,24 @@ class ImageFieldEncoder(nn.Module):
         )
         self.v2_stage = nn.Sequential(
             _ConvBNAct(v1_dim, v2_dim, kernel_size=3, stride=2),
-            _InvertedResSE(v2_dim, expand=2.0, kernel_size=3),
-            _InvertedResSE(v2_dim, expand=2.0, kernel_size=5),
+            _DendriticStarBlock(v2_dim, expand=1.5, kernel_size=5, se_reduction=8),
+            _DendriticStarBlock(v2_dim, expand=1.5, kernel_size=5, se_reduction=8),
         )
         v4_layers = [_ConvBNAct(v2_dim, v4_dim, kernel_size=3, stride=2)]
         for i in range(max(1, v4_blocks)):
-            v4_layers.append(_InvertedResSE(v4_dim, expand=1.75, kernel_size=(3 if i == 0 else 5)))
+            v4_layers.append(
+                _DendriticStarBlock(
+                    v4_dim,
+                    expand=1.25,
+                    kernel_size=(5 if i == 0 else 7),
+                    se_reduction=8,
+                )
+            )
         self.v4_stage = nn.Sequential(*v4_layers)
 
         v5_layers = [_SepDownsample(v4_dim, v5_dim, kernel_size=3)]
         for _ in range(max(1, v5_blocks)):
-            v5_layers.append(_InvertedResSE(v5_dim, expand=1.5, kernel_size=5))
+            v5_layers.append(_DendriticStarBlock(v5_dim, expand=1.0, kernel_size=7, se_reduction=8))
         self.v5_stage = nn.Sequential(*v5_layers)
 
         if v5_dim == embed_dim:
@@ -197,14 +324,30 @@ class ImageFieldEncoder(nn.Module):
                 RMSNorm2d(embed_dim),
             )
 
+        # Global 2D-RoPE Peripheral Context Mixer over the 7x7 = 49 coarse tokens (<0.01G!)
+        self.v5_global = _GlobalPeripheralMixer(
+            dim=embed_dim,
+            num_heads=num_heads,
+            attn_dim=embed_dim // 2,
+            ffn_dim=embed_dim // 2,
+        )
+
         self.v2_norm = RMSNorm2d(v2_dim)
         self.v4_norm = RMSNorm2d(v4_dim)
 
-        # Compact split projection executed ONLY on the M=32 selected foveal tokens (zero wasted background FLOPs!):
-        #   V4 (128 -> D//2) + Lossless 2x2 V2 sub-pixels (256 -> D//2) -> LayerNorm(D)!
-        half_d = embed_dim // 2
-        self.v4_to_fov = nn.Linear(v4_dim, half_d, bias=False) if v4_dim != half_d else nn.Identity()
-        self.v2_sub_to_fov = nn.Linear(self.v2_subpixel_dim, embed_dim - half_d, bias=False)
+        # Cross-Scale Gated Fovea executed ONLY on the M=32 selected foveal cells (6x cheaper than dense!):
+        #   fov = LN(W_v4(V4) + sigmoid(gate(V4)) * W_v2(V2_sub))
+        # Preserves full D-dim V4 semantics while injecting lossless 2x2 sub-pixel V2 edges where needed!
+        gate_hid = max(32, embed_dim // 4)
+        self.v4_to_fov = nn.Linear(v4_dim, embed_dim, bias=False)
+        self.v4_gate = nn.Sequential(
+            nn.Linear(v4_dim, gate_hid, bias=True),
+            nn.SiLU(inplace=True),
+            nn.Linear(gate_hid, embed_dim, bias=True),
+        )
+        nn.init.normal_(self.v4_gate[-1].weight, std=1e-2)
+        nn.init.constant_(self.v4_gate[-1].bias, -0.5)
+        self.v2_sub_to_fov = nn.Linear(self.v2_subpixel_dim, embed_dim, bias=False)
         self.fine_norm = nn.LayerNorm(embed_dim)
 
     @staticmethod
@@ -216,7 +359,7 @@ class ImageFieldEncoder(nn.Module):
         return torch.stack([gx, gy], dim=-1).view(1, h * w, 2)
 
     def forward(self, images: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Encode image ONCE into peripheral (7x7) and lossless sub-pixel fine foveal (14x14) banks."""
+        """Encode image ONCE into global peripheral (7x7) and lossless sub-pixel fine (14x14) banks."""
         v1 = self.v1_stage(images)
         v2 = self.v2_stage(v1)
         v4 = self.v4_stage(v2)
@@ -226,7 +369,10 @@ class ImageFieldEncoder(nn.Module):
         hc, wc = coarse_map.shape[-2:]
         hf, wf = v4.shape[-2:]
 
+        coarse_coords = self.build_coords(hc, wc, images.device)
         coarse_tokens = coarse_map.flatten(2).transpose(1, 2).contiguous()  # [B, N_c, D]
+        coarse_tokens = self.v5_global(coarse_tokens, coarse_coords)
+
         v4_normed = self.v4_norm(v4)
         v2_normed = self.v2_norm(v2)
 
@@ -251,7 +397,7 @@ class ImageFieldEncoder(nn.Module):
             "v5": v5,
             "fine_raw": fine_raw,
             "coarse_tokens": coarse_tokens,
-            "coarse_coords": self.build_coords(hc, wc, images.device),
+            "coarse_coords": coarse_coords,
             "coarse_hw": (hc, wc),
             "fine_coords": self.build_coords(hf, wf, images.device),
             "fine_hw": (hf, wf),
@@ -266,7 +412,7 @@ class ImageFieldEncoder(nn.Module):
         visited: Optional[torch.Tensor] = None,
         ior_weight: torch.Tensor | float = 0.28,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Select Top-M Dual-Aperture free-form foveal cells & project lossless sub-pixel V2+V4."""
+        """Select Top-M Dual-Aperture free-form foveal cells & apply Cross-Scale Gated V4+V2 fusion."""
         b, n_fine, c_fine = fine_raw.shape
         m = min(int(topk), n_fine)
         scores_f = zoom_scores.float()
@@ -294,7 +440,10 @@ class ImageFieldEncoder(nn.Module):
 
         v4_sel = raw_sel[..., : self.v4_dim]
         v2_sub_sel = raw_sel[..., self.v4_dim :]
-        fov_feat = torch.cat([self.v4_to_fov(v4_sel), self.v2_sub_to_fov(v2_sub_sel)], dim=-1)
+        v4_feat = self.v4_to_fov(v4_sel)
+        v2_feat = self.v2_sub_to_fov(v2_sub_sel)
+        v2_gate = torch.sigmoid(self.v4_gate(v4_sel))
+        fov_feat = v4_feat + v2_gate * v2_feat
         zoom_tokens = self.fine_norm(fov_feat) * gates.unsqueeze(-1).to(dtype=fov_feat.dtype)
 
         coords_exp = fine_coords.expand(b, -1, -1)

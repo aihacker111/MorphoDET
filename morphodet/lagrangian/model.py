@@ -1,8 +1,9 @@
-"""Complete Active Cortical Magnification x Delta-Hebbian Fast-Weight Organism (LagNet v8.0):
-  - LagNet         : Organ 1 (1-Pass Biological Retina w/ Lossless PixelUnshuffle V2 + Dual-Aperture Zoom)
-                     + Organ 2 (Top-Down Foveal Magnifier + 16 Living Cortical Columns +
-                     Unified Contractive Delta-Hebbian Fast-Weight Matrix M^(t) + BF16 H=4 Cells)
-                     + Dual-Order Percept Readout [LN(pop_z) || LN(M_recall)] & Zero-Param Early Halting
+"""Complete LagNet v9.0 Organism
+(Dendritic Star-Retina x Hyper-Synaptic Neuromodulation x Gershgorin Delta-Hebb x Thousand Brains Voting):
+  - LagNet         : Organ 1 (1-Pass Dendritic Star-Retina + 2D-RoPE Global V5 + Cross-Scale Gated Fovea)
+                     + Organ 2 (Hyper-Synaptic Low-Rank Neuromodulation + Top-Down Foveal Magnifier +
+                     16 Living Cortical Columns + Gershgorin-Contractive Delta-Hebbian Matrix M^(t) + BF16 H=4 Cells)
+                     + True Thousand Brains Multi-Column Logit Evidence Voting (Mean + LogSumExp, 0 extra head params!)
                      + Lifelong Video Streaming & 0-Backprop Episodic Memory via M^(t)
   - LagNetDetector : 1:1 ImageNet -> COCO Object Detector via Differentiable Cortical
                      Column Splatting into CompetitiveHunterAgents
@@ -24,7 +25,7 @@ from morphodet.models.agents import CompetitiveHunterAgents
 
 
 class LagNet(nn.Module):
-    """Active Cortical Magnification x Delta-Hebbian Fast-Weight Organism (LagNet v8.0)."""
+    """Dendritic Star-Retina x Hyper-Synaptic Neuromodulation x Gershgorin Delta-Hebb Organism (LagNet v9.0)."""
 
     def __init__(
         self,
@@ -42,12 +43,15 @@ class LagNet(nn.Module):
             v4_dim=cfg.v4_dim,
             v5_dim=cfg.v5_dim,
             embed_dim=cfg.embed_dim,
+            num_heads=cfg.num_heads,
             v4_blocks=cfg.v4_blocks,
             v5_blocks=cfg.v5_blocks,
         )
         self.core = LagrangianBlock(cfg)
 
-        # Dual-Order wide shared Percept Readout: [LN(pop_z: D) || sync_mix*LN(M_recall: S)] -> num_classes!
+        # True Thousand Brains Multi-Column Logit Evidence Voting (0 extra classifier params!):
+        #   Each column c casts its own class evidence l_c = W_cls [LN(z_c) || sync_mix * LN(s_c)],
+        #   combined via Weighted Mean + Temperature-Scaled LogSumExp (breaks rank-(D+S) collapse!).
         readout_dim = cfg.embed_dim + cfg.sync_dim
         self.readout_norm = nn.LayerNorm(readout_dim)
         self.head_drop = nn.Dropout(p=cfg.drop_rate) if cfg.drop_rate > 0.0 else nn.Identity()
@@ -55,12 +59,30 @@ class LagNet(nn.Module):
         nn.init.trunc_normal_(self.classifier.weight, std=0.02)
         nn.init.zeros_(self.classifier.bias)
 
-    def _classify_percept(self, percept: torch.Tensor, apply_drop: bool = True) -> torch.Tensor:
-        """Decode dual-order unified percept [B, D + S] -> class logits [B, K]."""
-        feat = self.readout_norm(percept)
+        self.raw_mil_mix = nn.Parameter(torch.tensor(-0.6, dtype=torch.float32))  # sigmoid(-0.6) ~= 0.35
+        self.raw_vote_tau = nn.Parameter(torch.tensor(math.log(math.expm1(1.5)), dtype=torch.float32))
+
+    def _classify_columns(
+        self,
+        col_percept: torch.Tensor,
+        col_weights: torch.Tensor,
+        apply_drop: bool = True,
+    ) -> torch.Tensor:
+        """Thousand Brains Multi-Column Logit Evidence Voting: [B, C, D+S] -> [B, K]."""
+        feat = self.readout_norm(col_percept)
         if apply_drop:
             feat = self.head_drop(feat)
-        return self.classifier(feat)
+        col_logits = self.classifier(feat)  # [B, C, K]
+
+        w = col_weights.float().clamp(min=1e-6)
+        w = w / w.sum(dim=-1, keepdim=True)
+        l_f = col_logits.float()
+
+        l_mean = (w.unsqueeze(-1) * l_f).sum(dim=1)  # [B, K]
+        tau = F.softplus(self.raw_vote_tau.float()).clamp(min=0.5, max=4.0)
+        l_lse = tau * torch.logsumexp(l_f / tau + torch.log(w).unsqueeze(-1), dim=1)  # [B, K]
+        mil_mix = torch.sigmoid(self.raw_mil_mix.float())
+        return ((1.0 - mil_mix) * l_mean + mil_mix * l_lse).to(dtype=col_logits.dtype)
 
     def forward_from_field(
         self,
@@ -130,7 +152,7 @@ class LagNet(nn.Module):
             col_err_prev = step_out["col_err"]
             last_step = step_out
 
-            logits_t = self._classify_percept(step_out["percept"], apply_drop=True)
+            logits_t = self._classify_columns(step_out["col_percept"], step_out["col_weights"], apply_drop=True)
             logits_list.append(logits_t)
             surprise_list.append(step_out["surprise"])
             ts_err_list.append(step_out["ts_cos_err"])
@@ -242,11 +264,13 @@ class LagNet(nn.Module):
         )
         return out if return_all else out["logits"]
 
+    _READOUT_PREFIXES = ("classifier.", "readout_norm.", "raw_mil_mix", "raw_vote_tau")
+
     def backbone_state_dict(self) -> Dict[str, torch.Tensor]:
         return {
             k: v
             for k, v in self.state_dict().items()
-            if not k.startswith(("classifier.", "readout_norm."))
+            if not k.startswith(self._READOUT_PREFIXES)
         }
 
     def load_backbone_state_dict(
@@ -257,7 +281,7 @@ class LagNet(nn.Module):
         filtered = {
             k.replace("_orig_mod.", ""): v
             for k, v in state_dict.items()
-            if not k.replace("_orig_mod.", "").startswith(("classifier.", "readout_norm."))
+            if not k.replace("_orig_mod.", "").startswith(self._READOUT_PREFIXES)
         }
         res = self.load_state_dict(filtered, strict=strict)
         return list(res.missing_keys), list(res.unexpected_keys)
@@ -269,7 +293,7 @@ class LagNet(nn.Module):
         return sum(
             p.numel()
             for n, p in self.named_parameters()
-            if not n.startswith(("classifier.", "readout_norm."))
+            if not n.startswith(self._READOUT_PREFIXES)
         )
 
     def parameter_breakdown(self) -> Dict[str, int]:
@@ -277,7 +301,9 @@ class LagNet(nn.Module):
             "retina": sum(p.numel() for p in self.field.parameters()),
             "cortical_core": sum(p.numel() for p in self.core.parameters()),
             "readout": sum(p.numel() for p in self.classifier.parameters())
-            + sum(p.numel() for p in self.readout_norm.parameters()),
+            + sum(p.numel() for p in self.readout_norm.parameters())
+            + self.raw_mil_mix.numel()
+            + self.raw_vote_tau.numel(),
             "total": self.total_parameter_count(),
         }
 
@@ -292,7 +318,7 @@ class LagNet(nn.Module):
 
 
 class LagNetDetector(nn.Module):
-    """End-to-End NMS-Free Object Detector built 1:1 on the LagNet v8.0 Backbone."""
+    """End-to-End NMS-Free Object Detector built 1:1 on the LagNet v9.0 Backbone."""
 
     def __init__(
         self,

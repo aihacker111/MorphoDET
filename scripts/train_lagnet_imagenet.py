@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train LagNet v8.0 (Active Cortical Magnification x Delta-Hebbian Brain) on ImageNet-1K.
+"""Train LagNet v9.0 (Dendritic Star-Retina x Hyper-Synaptic Neuromodulation x Gershgorin Delta-Hebb) on ImageNet-1K.
 
 Clean Two-Timescale Living Learning & Evolution:
   1. Within-Lifetime Maturation (300 epochs):
@@ -144,7 +144,7 @@ def build_param_groups(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train LagNet v8.0 (Cortical Magnification x Delta-Hebb) on ImageNet-1K.")
+    parser = argparse.ArgumentParser(description="Train LagNet v9.0 (Star-Retina x Neuromod x Gershgorin Delta-Hebb) on ImageNet-1K.")
     parser.add_argument("--tier", type=str, choices=["pico", "nano", "small"], default="pico")
     parser.add_argument("--config-json", type=str, default="", help="Optional LagNetConfig JSON")
     parser.add_argument("--num-ticks", type=int, default=0, help="Override biological ticks T (0 = preset)")
@@ -206,7 +206,7 @@ def main() -> None:
     parser.add_argument("--plot-interval", type=int, default=10)
     parser.add_argument("--resume", type=str, default="")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v80_pico")
+    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v90_pico")
     args = parser.parse_args()
 
     device = select_device(args.device)
@@ -422,7 +422,7 @@ def main() -> None:
             ema.updates = int(resume_ckpt.get("ema_updates", global_step))
         best_top1 = max(float(resume_ckpt.get("best_top1", -1.0)), float(resume_ckpt.get("val_top1", -1.0)))
         msg = (
-            f"Resumed LagNet v8.0 from {args.resume} at epoch {start_epoch} "
+            f"Resumed LagNet v9.0 from {args.resume} at epoch {start_epoch} "
             f"(step={global_step:,d}, best_top1={best_top1*100:.2f}%)"
         )
         print(msg, flush=True)
@@ -450,7 +450,7 @@ def main() -> None:
         else "OFF"
     )
     hdr_msg = (
-        f"Training LagNet v8.0 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"Training LagNet v9.0 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| total={model.total_parameter_count():,d} | GFLOPs={init_gflops:.3f} "
         f"| img={args.img_size} | bs={eff_bs} | classes={num_classes} "
         f"| CoreLR={core_lr_scale:.2f}x | NHWC={'ON' if use_channels_last else 'OFF'} "

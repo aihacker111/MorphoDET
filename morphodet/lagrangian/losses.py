@@ -1,4 +1,4 @@
-"""Calibrated Certainty-Driven Self-Paced Objective for LagNet v8.0 (CE + Optional Top-K KD).
+"""Calibrated Certainty-Driven Self-Paced Objective for LagNet v9.0 (CE + Optional Top-K KD).
 
 Key v7.1 upgrades over v7.0:
   1. Calibrated for short biological horizons (T = 4):

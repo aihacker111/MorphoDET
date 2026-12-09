@@ -1,5 +1,5 @@
-"""Comprehensive unit & property tests for LagNet v8.0
-(Active Cortical Magnification x Contractive Delta-Hebbian Brain x Baldwin Morphology Evolution).
+"""Comprehensive unit & property tests for LagNet v9.0
+(Dendritic Star-Retina x Hyper-Synaptic Neuromodulation x Gershgorin Delta-Hebb x Thousand Brains Voting).
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ def _tiny_cfg(num_ticks: int = 4) -> LagNetConfig:
         num_heads=4,
         ffn_dim=64,
         fovea_ffn_dim=32,
+        mod_rank=8,
         num_columns=8,
         sync_dim=32,
         history_len=4,
@@ -92,7 +93,7 @@ def test_2d_rope_norm_preservation_and_translation_equivariance():
 
 
 def test_gradients_reach_100_percent_of_parameters():
-    """100% of EVERY parameter (and ALL H=4 temporal cell slots!) in LagNet v8.0 gets finite non-zero grad."""
+    """100% of EVERY parameter (and ALL H=4 temporal cell slots!) in LagNet v9.0 gets finite non-zero grad."""
     torch.manual_seed(42)
     cfg = _tiny_cfg(num_ticks=4)
     model = LagNet(config=cfg, num_classes=10)
@@ -227,6 +228,51 @@ def test_long_horizon_stability_and_column_lesion_recovery():
         assert torch.isfinite(out_lesion["logits"]).all()
 
 
+def test_gershgorin_contraction_and_thousand_brains_logit_voting():
+    """Verify Gershgorin spectral contraction theorem (0 <= eig(I-A) <= 1) & nonlinear multi-column voting."""
+    torch.manual_seed(29)
+    # 1. Gershgorin contraction theorem across random, partially correlated, and fully collapsed keys!
+    b, h, c, dm = 4, 4, 16, 32
+    for mode in ("random", "correlated", "collapsed"):
+        if mode == "random":
+            k = torch.nn.functional.normalize(torch.randn(b, h, c, dm), dim=-1)
+        elif mode == "correlated":
+            base = torch.randn(b, h, 1, dm)
+            k = torch.nn.functional.normalize(base + 0.1 * torch.randn(b, h, c, dm), dim=-1)
+        else:
+            k = torch.nn.functional.normalize(torch.randn(b, h, 1, dm), dim=-1).expand(b, h, c, dm).clone()
+        beta = torch.rand(b, h, c) * 0.90
+        gram_abs = torch.matmul(k, k.transpose(-2, -1)).abs().sum(dim=-1, keepdim=True).clamp(min=1.0)
+        eta = beta.unsqueeze(-1) / gram_abs
+        a_mat = torch.matmul((eta * k).transpose(-2, -1), k)  # [B, H, dm, dm]
+        eye = torch.eye(dm).view(1, 1, dm, dm)
+        eigs = torch.linalg.eigvalsh(eye - a_mat)
+        assert float(eigs.min().item()) >= 0.099, f"Violated PSD lower bound ({mode}): min eig={eigs.min().item()}"
+        assert float(eigs.max().item()) <= 1.0 + 1e-5, f"Violated contraction upper bound ({mode}): max eig={eigs.max().item()}"
+
+    # 2. Thousand Brains Multi-Column Logit Voting breaks single-column dilution via LogSumExp!
+    cfg = _tiny_cfg(num_ticks=4)
+    model = LagNet(config=cfg, num_classes=10).eval()
+    with torch.no_grad():
+        model.classifier.weight.mul_(10.0)  # Realistic trained logit scale (~3-5)
+        col_p = torch.zeros(1, cfg.num_columns, cfg.embed_dim + cfg.sync_dim)
+        col_p[0, 0] = torch.randn(cfg.embed_dim + cfg.sync_dim)
+        w_unif = torch.full((1, cfg.num_columns), 1.0 / cfg.num_columns)
+        l_vote = model._classify_columns(col_p, w_unif, apply_drop=False)
+        l_single_avg = model.classifier(model.readout_norm(col_p)).mean(dim=1)
+        assert (l_vote >= l_single_avg - 1e-5).all()  # Exact Jensen inequality for LogSumExp!
+        assert (l_vote - l_single_avg).abs().max().item() > 5e-2
+
+        # 3. Hyper-Synaptic Neuromodulation produces distinct continuous synaptic gates across ticks & beliefs!
+        p_a = torch.randn(2, cfg.embed_dim + cfg.sync_dim)
+        p_b = torch.randn(2, cfg.embed_dim + cfg.sync_dim)
+        g_t0 = model.core.neuromod(0, p_a)
+        g_t3 = model.core.neuromod(3, p_a)
+        g_t0_b = model.core.neuromod(0, p_b)
+        assert (g_t0 - g_t3).abs().max().item() > 1e-3
+        assert (g_t0 - g_t0_b).abs().max().item() > 1e-3
+
+
 def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
     """Verify per-sample KD exactness, BF16 Certainty-Driven KD step, and 1:1 ImageNet -> COCO transfer."""
     torch.manual_seed(23)
@@ -256,7 +302,7 @@ def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
 
     det = LagNetDetector(config=cfg, num_classes=80)
     miss, unexp = det.backbone.load_backbone_state_dict(clf.backbone_state_dict(), strict=False)
-    assert all(k.startswith(("classifier.", "readout_norm.")) for k in miss), f"Unexpected missing keys: {miss}"
+    assert all(k.startswith(LagNet._READOUT_PREFIXES) for k in miss), f"Unexpected missing keys: {miss}"
     assert len(unexp) == 0, f"Unexpected keys on transfer: {unexp}"
 
     det_out = det(torch.randn(2, 3, 128, 128), use_cdn=False)
@@ -265,10 +311,10 @@ def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
     assert torch.isfinite(det_out["pred_logits"]).all()
 
 
-def test_train_lagnet_v80_synthetic_cli_smoke(tmp_path: Path):
-    """End-to-end CLI smoke test of train_lagnet_imagenet.py (LagNet v8.0) with Baldwin Evolution + plots."""
+def test_train_lagnet_v90_synthetic_cli_smoke(tmp_path: Path):
+    """End-to-end CLI smoke test of train_lagnet_imagenet.py (LagNet v9.0) with Baldwin Evolution + plots."""
     repo_root = Path(__file__).resolve().parents[1]
-    save_dir = tmp_path / "lagnet_v80_smoke"
+    save_dir = tmp_path / "lagnet_v90_smoke"
     cfg_path = tmp_path / "tiny_cfg.json"
     cfg_path.write_text(_tiny_cfg(num_ticks=3).to_json(), encoding="utf-8")
 
