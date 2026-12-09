@@ -172,7 +172,7 @@ class LagNetLoss(nn.Module):
             l_best = mat[batch_idx, t_best].mean()
             l_cert = mat[batch_idx, t_cert].mean()
             l_any = (mat * ramp.unsqueeze(0)).sum(dim=1).mean()
-            return 0.65 * l_last + 0.15 * l_best + 0.15 * l_cert + 0.05 * l_any
+            return 0.55 * l_last + 0.18 * l_best + 0.18 * l_cert + 0.09 * l_any
 
         loss_task = _combine(task_mat)
         loss_cls = _combine(ce_mat)

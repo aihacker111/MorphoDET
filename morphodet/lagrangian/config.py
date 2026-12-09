@@ -218,5 +218,5 @@ class LagNetConfig:
         return (
             f"LagNet-v10.2-{self.tier} RH-Cortex=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}x{v4_tot}/{self.v5_dim}x{v5_tot}+MQA) "
             f"Cols={self.num_columns}x{self.embed_dim} DeltaM={self.num_heads}x{d_m}x{d_m} "
-            f"Readout={self.readout_dim}->{self.v5_dim} Zoom={self.zoom_topk} T={self.num_ticks}"
+            f"Readout={self.readout_dim} Zoom={self.zoom_topk} T={self.num_ticks}"
         )

@@ -262,8 +262,8 @@ class _TopDownGlobalMQABlock(nn.Module):
         super().__init__()
         self.channels = channels
         self.num_heads = num_heads
-        # Keep head_dim divisible by 4 for exact 2D RoPE (pico: 32, nano: 40, small: 48)
-        raw_hd = max(16, (channels // 2) // num_heads)
+        # Keep head_dim divisible by 4 for exact 2D RoPE (pico: 24 -> 87K, nano: 32 -> 141K, small: 36 -> 185K)
+        raw_hd = max(16, int(round((channels * 0.375) / num_heads)))
         self.head_dim = max(16, (raw_hd // 4) * 4)
         self.attn_dim = self.num_heads * self.head_dim
 
@@ -362,7 +362,7 @@ class TopDownFocusCortex(nn.Module):
                 _TopDownDynamicConvBlock(
                     v5_dim,
                     td_code_dim=td_code_dim,
-                    expand=1.45,
+                    expand=1.30,
                     k_fine=3,
                     k_wide=5,
                     se_reduction=8,
@@ -454,7 +454,7 @@ class ImageFieldEncoder(nn.Module):
 
         v5_layers = [_SepDownsample(v4_dim, v5_dim, kernel_size=3)]
         for _ in range(max(1, v5_blocks)):
-            v5_layers.append(_InvertedResSE(v5_dim, expand=1.70, kernel_size=5, se_reduction=8))
+            v5_layers.append(_InvertedResSE(v5_dim, expand=1.50, kernel_size=5, se_reduction=8))
         self.v5_stage = nn.Sequential(*v5_layers)
 
         if v5_dim == embed_dim:

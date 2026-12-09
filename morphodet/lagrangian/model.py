@@ -30,7 +30,7 @@ from morphodet.models.agents import CompetitiveHunterAgents
 class LagNet(nn.Module):
     """Reverse-Hierarchy Top-Down Dynamic Cortex + Mobile-MQA x Time-Autonomous Equilibrium Brain (LagNet v10.2)."""
 
-    _READOUT_PREFIXES = ("classifier.", "readout_norm.", "readout_proj.")
+    _READOUT_PREFIXES = ("classifier.", "readout_norm.")
 
     def __init__(
         self,
@@ -67,21 +67,18 @@ class LagNet(nn.Module):
         # Organ 3: Lean Executive Brain (16 Grid-Cell Columns + Foreground-Gershgorin Delta-Hebb M^(t))
         self.core = LagrangianBlock(cfg)
 
-        # Nonlinear Cross-Stream Readout Bottleneck: fuses [V5_att || Cols || M_recall] nonlinearly
-        # without double LayerNorm AND frees ~126K params for Top-Down Global Mobile-MQA & wider V5!
+        # Full-Rank Wide Dual-Stream Readout: preserves full 512/640/768 linear rank for 1,000 classes!
+        # (Shrinking 512->256 before 1,000 classes halves linear separability on ImageNet-1K!)
         readout_dim = cfg.readout_dim
-        head_dim = cfg.v5_dim
-        self.readout_proj = nn.Linear(readout_dim, head_dim, bias=False)
-        self.readout_norm = nn.LayerNorm(head_dim)
-        self.readout_act = nn.SiLU(inplace=True)
+        self.readout_norm = nn.LayerNorm(readout_dim)
         self.head_drop = nn.Dropout(p=cfg.drop_rate) if cfg.drop_rate > 0.0 else nn.Identity()
-        self.classifier = nn.Linear(head_dim, num_classes)
+        self.classifier = nn.Linear(readout_dim, num_classes)
         nn.init.trunc_normal_(self.classifier.weight, std=0.02)
         nn.init.zeros_(self.classifier.bias)
 
     def _classify_percept(self, percept: torch.Tensor, apply_drop: bool = True) -> torch.Tensor:
-        """Nonlinear cross-stream fusion [B, v5_dim + D_col + S] -> [B, v5_dim] -> class logits [B, K]."""
-        feat = self.readout_act(self.readout_norm(self.readout_proj(percept)))
+        """Decode full-rank wide dual-stream percept [B, v5_dim + D_col + S] -> class logits [B, K]."""
+        feat = self.readout_norm(percept)
         if apply_drop:
             feat = self.head_drop(feat)
         return self.classifier(feat)
@@ -386,8 +383,7 @@ class LagNet(nn.Module):
             "focus_cortex": sum(p.numel() for p in self.focus_cortex.parameters()),
             "executive_core": sum(p.numel() for p in self.core.parameters()),
             "readout": sum(p.numel() for p in self.classifier.parameters())
-            + sum(p.numel() for p in self.readout_norm.parameters())
-            + sum(p.numel() for p in self.readout_proj.parameters()),
+            + sum(p.numel() for p in self.readout_norm.parameters()),
             "total": self.total_parameter_count(),
         }
 

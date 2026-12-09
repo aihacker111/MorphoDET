@@ -342,47 +342,76 @@ def _decode_and_transform_pil(
     return tensor
 
 
-def _decode_jpeg_for_gpu_rrc(jpg_bytes: bytes, target_src_size: int = 256) -> torch.Tensor:
-    """Ultra-fast C++ JPEG decode directly to contiguous uint8 [3, S, S] for GPU RandomResizedCrop.
+def _decode_jpeg_for_gpu_rrc(
+    jpg_bytes: bytes,
+    target_src_size: int = 256,
+    is_train: bool = True,
+) -> torch.Tensor:
+    """Ultra-fast aspect-preserving C++ JPEG decode to contiguous uint8 [3, S, S] for GPU RRC.
 
     Uses ``torchvision.io.decode_jpeg`` (libjpeg-turbo C++, zero PIL/NumPy/transpose) ->
-    OpenCV SIMD -> PIL fallback. When the stored shard image is already ``S x S`` (e.g., 256x256),
-    performs ZERO CPU cropping, resizing, flipping, or layout transposes!
+    OpenCV SIMD -> PIL fallback.
+      - Square ``S x S`` images pass straight through with ZERO CPU crop/resize/flip!
+      - Non-square images ALWAYS preserve exact aspect ratio (resize short side to ``S``, then
+        exact center slice for val or random slice along the long axis for train) -> ZERO
+        aspect-ratio squashing distortion on ImageNet validation or training!
     """
+    t: Optional[torch.Tensor] = None
     if _HAS_TV_JPEG and _tv_decode_jpeg is not None and _TVImageReadMode is not None:
         try:
             buf = torch.from_numpy(np.frombuffer(jpg_bytes, dtype=np.uint8).copy())
             t = _tv_decode_jpeg(buf, mode=_TVImageReadMode.RGB)  # [3, H, W] uint8 contiguous!
-            h, w = int(t.shape[1]), int(t.shape[2])
-            if h == target_src_size and w == target_src_size:
-                return t
-            t_f = F.interpolate(
-                t.unsqueeze(0).float(),
-                size=(target_src_size, target_src_size),
-                mode="bilinear",
-                align_corners=False,
-            )
-            return t_f.squeeze(0).clamp_(0.0, 255.0).to(dtype=torch.uint8).contiguous()
         except Exception:
-            pass
+            t = None
 
-    if _HAS_CV2 and _cv2 is not None:
+    if t is None and _HAS_CV2 and _cv2 is not None:
         try:
             arr = _cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), _cv2.IMREAD_COLOR)
             if arr is not None:
-                if arr.shape[0] != target_src_size or arr.shape[1] != target_src_size:
-                    arr = _cv2.resize(arr, (target_src_size, target_src_size), interpolation=_cv2.INTER_LINEAR)
                 rgb = _cv2.cvtColor(arr, _cv2.COLOR_BGR2RGB)
-                return torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)))
+                t = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)))
         except Exception:
-            pass
+            t = None
 
-    with Image.open(io.BytesIO(jpg_bytes)) as im:
-        img = im if im.mode == "RGB" else im.convert("RGB")
-        if img.size != (target_src_size, target_src_size):
-            img = img.resize((target_src_size, target_src_size), Image.BILINEAR)
-        arr_u8 = np.ascontiguousarray(np.asarray(img, dtype=np.uint8).transpose(2, 0, 1))
-        return torch.from_numpy(arr_u8)
+    if t is None:
+        with Image.open(io.BytesIO(jpg_bytes)) as im:
+            img = im if im.mode == "RGB" else im.convert("RGB")
+            w, h = img.size
+            if h != target_src_size or w != target_src_size:
+                if min(h, w) != target_src_size:
+                    if w <= h:
+                        nw = target_src_size
+                        nh = max(target_src_size, int(round(h * (target_src_size / float(max(w, 1))))))
+                    else:
+                        nh = target_src_size
+                        nw = max(target_src_size, int(round(w * (target_src_size / float(max(h, 1))))))
+                    img = img.resize((nw, nh), Image.BILINEAR)
+                    w, h = nw, nh
+                y0 = random.randint(0, h - target_src_size) if (is_train and h > target_src_size) else (h - target_src_size) // 2
+                x0 = random.randint(0, w - target_src_size) if (is_train and w > target_src_size) else (w - target_src_size) // 2
+                img = img.crop((x0, y0, x0 + target_src_size, y0 + target_src_size))
+            return torch.from_numpy(np.ascontiguousarray(np.asarray(img, dtype=np.uint8).transpose(2, 0, 1)))
+
+    h, w = int(t.shape[1]), int(t.shape[2])
+    if h == target_src_size and w == target_src_size:
+        return t
+    if min(h, w) != target_src_size:
+        if w <= h:
+            nw = target_src_size
+            nh = max(target_src_size, int(round(h * (target_src_size / float(max(w, 1))))))
+        else:
+            nh = target_src_size
+            nw = max(target_src_size, int(round(w * (target_src_size / float(max(h, 1))))))
+        t = (
+            F.interpolate(t.unsqueeze(0).float(), size=(nh, nw), mode="bilinear", align_corners=False)
+            .squeeze(0)
+            .clamp_(0.0, 255.0)
+            .to(dtype=torch.uint8)
+        )
+        h, w = nh, nw
+    y0 = random.randint(0, h - target_src_size) if (is_train and h > target_src_size) else (h - target_src_size) // 2
+    x0 = random.randint(0, w - target_src_size) if (is_train and w > target_src_size) else (w - target_src_size) // 2
+    return t[:, y0 : y0 + target_src_size, x0 : x0 + target_src_size].contiguous()
 
 
 class ShardedImageNetDataset(IterableDataset):
@@ -531,7 +560,11 @@ class ShardedImageNetDataset(IterableDataset):
     def _decode_record(self, rec):
         label, jpg_bytes, t_idx_b, t_val_b = rec
         if self.gpu_rrc:
-            tensor = _decode_jpeg_for_gpu_rrc(jpg_bytes, target_src_size=self.gpu_src_size)
+            tensor = _decode_jpeg_for_gpu_rrc(
+                jpg_bytes,
+                target_src_size=self.gpu_src_size,
+                is_train=self.is_train,
+            )
         else:
             cur_crop = float(self._shared_crop_min_scale.item())
             tensor = _decode_and_transform_pil(
