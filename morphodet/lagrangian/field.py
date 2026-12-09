@@ -1,4 +1,4 @@
-"""Organ 1 & Organ 2: Fast Peripheral Overview Stream + Deep Reverse-Hierarchy Top-Down Dynamic Focus Cortex (LagNet v10.0).
+"""Organ 1 & Organ 2: Fast Peripheral Overview Stream + Deep Reverse-Hierarchy Top-Down Dynamic Focus Cortex (LagNet v10.1).
 
 Biologically grounded in Reverse Hierarchy Theory (Hochstein & Ahissar, 2002) & V4 Dynamic
 Receptive Field Modulation (Moran & Desimone, 1985; Kar & DiCarlo, Science 2019):
@@ -181,7 +181,6 @@ class _InvertedResSE(nn.Module):
         self.se = _SEBlock(hidden, reduction=se_reduction)
         self.pw2 = nn.Conv2d(hidden, channels, kernel_size=1, bias=False)
         self.bn3 = nn.BatchNorm2d(channels)
-        nn.init.constant_(self.bn3.weight, 0.5)
         self.act = nn.SiLU(inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -290,7 +289,7 @@ class TopDownFocusCortex(nn.Module):
                 _TopDownDynamicConvBlock(
                     v4_dim,
                     td_dim=td_dim,
-                    expand=1.5,
+                    expand=1.50,
                     k_fine=3,
                     k_wide=(5 if i == 0 else 7),
                     se_reduction=8,
@@ -308,7 +307,7 @@ class TopDownFocusCortex(nn.Module):
                 _TopDownDynamicConvBlock(
                     v5_dim,
                     td_dim=td_dim,
-                    expand=1.15,
+                    expand=1.35,
                     k_fine=3,
                     k_wide=5,
                     se_reduction=8,
@@ -316,15 +315,6 @@ class TopDownFocusCortex(nn.Module):
                 for _ in range(max(1, focus_v5_blocks))
             ]
         )
-
-        # Project refined V5_focus (v5_dim -> embed_dim) for executive columns on ticks >= 1
-        if v5_dim == embed_dim:
-            self.focus_coarse_proj: nn.Module = RMSNorm2d(embed_dim)
-        else:
-            self.focus_coarse_proj = nn.Sequential(
-                nn.Conv2d(v5_dim, embed_dim, kernel_size=1, bias=False),
-                RMSNorm2d(embed_dim),
-            )
 
     def forward(
         self,
@@ -351,7 +341,6 @@ class TopDownFocusCortex(nn.Module):
         for blk in self.focus_v5:
             v5_f = blk(v5_f, td_percept)
 
-        coarse_focus_tokens = self.focus_coarse_proj(v5_f).flatten(2).transpose(1, 2).contiguous()
         fine_raw_focus = (
             torch.cat([self.v4_focus_norm(v4_f), v2_sub], dim=1)
             .flatten(2)
@@ -361,13 +350,12 @@ class TopDownFocusCortex(nn.Module):
         return {
             "v4_focus": v4_f,
             "v5_focus": v5_f,
-            "coarse_focus_tokens": coarse_focus_tokens,
             "fine_raw_focus": fine_raw_focus,
         }
 
 
 class ImageFieldEncoder(nn.Module):
-    """Organ 1: 1-Pass Fast Peripheral Overview Stream + Dual-Aperture Foveal Gatherer (LagNet v10.0)."""
+    """Organ 1: 1-Pass Fast Peripheral Overview Stream + Dual-Aperture Foveal Gatherer (LagNet v10.1)."""
 
     def __init__(
         self,

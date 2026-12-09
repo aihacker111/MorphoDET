@@ -205,7 +205,7 @@ def main() -> None:
     parser.add_argument("--ra-no-geo", action="store_true", help="Disable geometric Rotate/Shear/Translate inside RandAugment")
     parser.add_argument("--distill-alpha", type=float, default=0.0, help="Offline Top-K KD weight (0 = pure labels)")
     parser.add_argument("--distill-temp", type=float, default=1.0, help="Exact full-support Top-K KD temperature (keep 1.0 for Top-100 shards!)")
-    parser.add_argument("--nckd-weight", type=float, default=0.25, help="Truncation-free Non-Target Dark Knowledge weight inside Top-2..K")
+    parser.add_argument("--nckd-weight", type=float, default=0.15, help="Truncation-free Non-Target Dark Knowledge weight inside Top-2..K")
     parser.add_argument("--nckd-temp", type=float, default=2.0, help="Temperature strictly inside Top-2..K sibling classes (0 truncation error!)")
 
     # Systems & Resume

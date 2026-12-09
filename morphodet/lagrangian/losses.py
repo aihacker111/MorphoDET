@@ -1,4 +1,4 @@
-"""Calibrated Certainty-Driven Self-Paced Objective with Truncation-Free Sparse DKD (LagNet v10.0).
+"""Calibrated Certainty-Driven Self-Paced Objective with Truncation-Free Sparse DKD (LagNet v10.1).
 
 Key mathematical properties:
   1. Calibrated Certainty-Driven Self-Paced Loss across biological ticks:
@@ -92,7 +92,7 @@ class LagNetLoss(nn.Module):
         label_smoothing: float = 0.1,
         distill_alpha: float = 0.0,
         distill_temp: float = 1.0,
-        nckd_weight: float = 0.25,
+        nckd_weight: float = 0.15,
         nckd_temp: float = 2.0,
     ) -> None:
         super().__init__()

@@ -1,4 +1,4 @@
-"""Population-Based Baldwin Sensory-Morphology & Survival Evolution (P=16 Genomes, LagNet v10.0).
+"""Population-Based Baldwin Sensory-Morphology & Survival Evolution (P=16 Genomes, LagNet v10.1).
 
 Evolves strictly NON-DIFFERENTIABLE sensory morphology, discrete attention routing, and
 neuromodulatory survival traits that backpropagation literally CANNOT differentiate:
@@ -82,7 +82,7 @@ def _apply_block_occlusion(images: torch.Tensor, occ_frac: float = 0.40) -> torc
 
 
 def _install_genome(target_model: nn.Module, champ: ConnectomeGenome, device: torch.device) -> None:
-    """Install accepted champion Sensory-Morphology & Survival DNA into a LagNet v8.0 instance."""
+    """Install accepted champion Sensory-Morphology & Survival DNA into a LagNet v10.1 instance."""
     core = target_model.core
     core.morph_ior_weight.copy_(champ.ior_weight.to(device=device, dtype=core.morph_ior_weight.dtype))
     core.morph_ior_decay.copy_(champ.ior_decay.to(device=device, dtype=core.morph_ior_decay.dtype))

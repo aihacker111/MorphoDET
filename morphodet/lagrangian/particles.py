@@ -567,10 +567,14 @@ class LagrangianBlock(nn.Module):
         sync_vec = (cw.unsqueeze(-1) * s_col).sum(dim=1)  # [B, S]
 
         # Wide Dual-Stream Percept [B, v5_dim + col_dim + sync_dim]:
-        #   1) Deep 2D Cortical Sheet (V5_overview on t=0 -> Top-Down Dynamic V5_focus on t>=1)
+        #   1) Attention-Anchored 2D Cortical Sheet (0.5*GAP + 0.5*coarse_salience-weighted V5 -> filters clutter
+        #      AND evolves cleanly across ticks t=1..T with direct classification gradient into coarse_salience!)
         #   2) Foreground-Averaged 16 Cortical Columns
         #   3) Foreground-Gershgorin Delta-Hebb Associative Recall
-        v5_vec = v5_active.float().mean(dim=(-2, -1)).to(dtype=dtype)
+        v5_flat = v5_active.flatten(2).transpose(1, 2)  # [B, N_c, v5_dim]
+        v5_gap = v5_flat.float().mean(dim=1)  # [B, v5_dim]
+        v5_att = torch.bmm(coarse_salience.unsqueeze(1).float(), v5_flat.float()).squeeze(1)  # [B, v5_dim]
+        v5_vec = (0.5 * v5_gap + 0.5 * v5_att).to(dtype=dtype)
         v5_part = self.v5_pool_norm(v5_vec)
         z_part = self.pop_norm(pop_z)
         if disable_sync:

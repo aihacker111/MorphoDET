@@ -27,7 +27,7 @@ from morphodet.models.agents import CompetitiveHunterAgents
 
 
 class LagNet(nn.Module):
-    """Reverse-Hierarchy Top-Down Dynamic Cortex x Lean Executive Brain Organism (LagNet v10.0)."""
+    """Reverse-Hierarchy Top-Down Dynamic Cortex x Time-Autonomous Equilibrium Brain (LagNet v10.1)."""
 
     _READOUT_PREFIXES = ("classifier.", "readout_norm.")
 
@@ -161,7 +161,8 @@ class LagNet(nn.Module):
                 )
                 v4_active = focus_out["v4_focus"]
                 v5_active = focus_out["v5_focus"]
-                coarse_active = focus_out["coarse_focus_tokens"]
+                # Shared field.coarse_proj keeps Tick-0 Overview & Tick-1+ Focus in ONE aligned vector space!
+                coarse_active = self.field.coarse_proj(v5_active).flatten(2).transpose(1, 2).contiguous()
                 fine_raw_active = focus_out["fine_raw_focus"]
                 focus_ran = True
 
@@ -395,7 +396,7 @@ class LagNet(nn.Module):
 
 
 class LagNetDetector(nn.Module):
-    """End-to-End NMS-Free Object Detector built 1:1 on the LagNet v10.0 Backbone."""
+    """End-to-End NMS-Free Object Detector built 1:1 on the LagNet v10.1 Backbone."""
 
     def __init__(
         self,
