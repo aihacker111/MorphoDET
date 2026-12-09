@@ -147,7 +147,7 @@ def build_param_groups(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train LagNet v10.1 (Time-Autonomous Reverse-Hierarchy Cortex) on ImageNet-1K.")
+    parser = argparse.ArgumentParser(description="Train LagNet v10.2 (Reverse-Hierarchy Cortex + Mobile-MQA) on ImageNet-1K.")
     parser.add_argument("--tier", type=str, choices=["pico", "nano", "small"], default="pico")
     parser.add_argument("--config-json", type=str, default="", help="Optional LagNetConfig JSON")
     parser.add_argument("--num-ticks", type=int, default=0, help="Override default biological ticks T (0 = preset)")
@@ -180,7 +180,7 @@ def main() -> None:
     parser.add_argument("--label-smoothing", type=float, default=-1.0, help="Label smoothing (-1 = 0.0 w/ KD else 0.1)")
 
     # Certainty-Driven Objective, Halting & Population-Based Baldwin Evolution
-    parser.add_argument("--ts-weight", type=float, default=0.10, help="Delta-Hebbian trans-saccadic expectation weight")
+    parser.add_argument("--ts-weight", type=float, default=0.05, help="Delta-Hebbian trans-saccadic expectation weight")
     parser.add_argument("--val-cert-thresh", type=float, default=0.0, help="Certainty early-halt threshold at val (0 = off)")
     parser.add_argument("--val-eq-tol", type=float, default=0.0, help="State-equilibrium residual halt threshold at val (0 = off)")
     parser.add_argument("--val-surp-tol", type=float, default=0.35, help="Cosine surprise bound for equilibrium halting at val")
@@ -216,11 +216,14 @@ def main() -> None:
     parser.add_argument("--amp-dtype", type=str, choices=["bf16", "fp16"], default="bf16")
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--fast-io", action="store_true", help="Parallel shard reads + keep 23GB shards hot in Linux RAM page cache (ideal for NVMe/H200!)")
+    parser.add_argument("--gpu-rrc", action="store_true", help="Decode JPEG via C++ libjpeg-turbo with 0 CPU crop/resize and run vectorized RandomResizedCrop+Flip on GPU!")
+    parser.add_argument("--gpu-src-size", type=int, default=256, help="Uniform uint8 tensor size sent from CPU workers when --gpu-rrc is active")
     parser.add_argument("--eval-interval", type=int, default=1)
     parser.add_argument("--plot-interval", type=int, default=10)
     parser.add_argument("--resume", type=str, default="")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v101_pico")
+    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v102_pico")
     args = parser.parse_args()
 
     device = select_device(args.device)
@@ -250,6 +253,10 @@ def main() -> None:
             is_train=True,
             crop_min_scale=args.crop_min_scale,
             return_uint8=True,
+            fast_io=args.fast_io,
+            gpu_rrc=args.gpu_rrc,
+            gpu_src_size=args.gpu_src_size,
+            compact_kd=True,
         )
         val_ds = ShardedImageNetDataset(
             args.shards_dir,
@@ -257,12 +264,17 @@ def main() -> None:
             img_size=args.img_size,
             is_train=False,
             return_uint8=True,
+            fast_io=args.fast_io,
+            gpu_rrc=args.gpu_rrc,
+            gpu_src_size=args.gpu_src_size,
+            compact_kd=True,
         )
         num_classes = train_ds.num_classes
         print(
             f"Loaded sequential shards from {args.shards_dir}: {len(train_ds):,d} train "
             f"({len(train_ds.shards)} shards) + {len(val_ds):,d} val ({len(val_ds.shards)} shards) "
-            f"| classes={num_classes} | top_k={train_ds.top_k}",
+            f"| classes={num_classes} | top_k={train_ds.top_k} | IO={'fast-RAM' if args.fast_io else 'hdd-lock'} "
+            f"| Decode={train_ds.jpeg_backend}",
             flush=True,
         )
     else:
@@ -281,10 +293,11 @@ def main() -> None:
 
     nw = args.num_workers if device.type == "cuda" else 0
     pin = device.type == "cuda"
-    loader_kw = {"persistent_workers": True, "prefetch_factor": 4} if nw > 0 else {}
+    pf = 2 if nw >= 24 else 4
+    loader_kw = {"persistent_workers": True, "prefetch_factor": pf} if nw > 0 else {}
     if use_shards:
         train_loader = DataLoader(train_ds, batch_size=args.batch_size, num_workers=nw, pin_memory=pin, drop_last=True, **loader_kw)
-        val_loader = DataLoader(val_ds, batch_size=args.batch_size, num_workers=min(nw, 4), pin_memory=pin, drop_last=False, **loader_kw)
+        val_loader = DataLoader(val_ds, batch_size=args.batch_size, num_workers=min(nw, 8), pin_memory=pin, drop_last=False, **loader_kw)
         num_batches = max(1, len(train_ds) // args.batch_size)
         num_val_batches = max(1, math.ceil(len(val_ds) / args.batch_size))
     else:
@@ -311,6 +324,8 @@ def main() -> None:
         ra_magnitude=args.ra_magnitude,
         ra_mstd=args.ra_mstd,
         ra_geo=(not args.ra_no_geo),
+        img_size=args.img_size,
+        crop_min_scale=args.crop_min_scale,
     ).to(device)
 
     # Config & Resume
@@ -486,7 +501,7 @@ def main() -> None:
     )
     rh_tag = ",".join(str(x) for x in tick_choices) if tick_choices else f"fixed:{cfg.num_ticks}"
     hdr_msg = (
-        f"Training LagNet v10.1 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"Training LagNet v10.2 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| total={model.total_parameter_count():,d} | GFLOPs={init_gflops:.3f} "
         f"| img={args.img_size} | bs={eff_bs} | classes={num_classes} "
         f"| CoreLR={core_lr_scale:.2f}x | TrainT={rh_tag} | NHWC={'ON' if use_channels_last else 'OFF'} "
@@ -514,7 +529,13 @@ def main() -> None:
         if in_cooldown:
             if hasattr(train_ds, "set_augment"):
                 train_ds.set_augment(color_jitter=0.0, random_erase_prob=0.0, crop_min_scale=0.50)
-            gpu_aug.set_augment(color_jitter=0.0, three_aug_prob=0.0, random_erase_prob=0.0, ra_num_ops=0)
+            gpu_aug.set_augment(
+                color_jitter=0.0,
+                three_aug_prob=0.0,
+                random_erase_prob=0.0,
+                ra_num_ops=0,
+                crop_min_scale=0.50,
+            )
             if not cooldown_announced:
                 cooldown_announced = True
                 p_msg = f"  [CONSOLIDATION @ Ep {epoch:03d}] Clean augmentation enabled, T={cfg.num_ticks}"

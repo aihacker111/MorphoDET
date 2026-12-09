@@ -129,8 +129,8 @@ class LagNetConfig:
                 num_ticks=3,
                 min_halt_ticks=2,
                 cert_halt_thresh=0.78,
-                drop_rate=0.05,
-                drop_path=0.04,
+                drop_rate=0.0,
+                drop_path=0.0,
                 det_channels=128,
                 num_agents=100,
                 agent_steps=3,
@@ -158,8 +158,8 @@ class LagNetConfig:
                 num_ticks=3,
                 min_halt_ticks=2,
                 cert_halt_thresh=0.78,
-                drop_rate=0.08,
-                drop_path=0.06,
+                drop_rate=0.04,
+                drop_path=0.03,
                 det_channels=160,
                 num_agents=150,
                 agent_steps=3,
@@ -187,8 +187,8 @@ class LagNetConfig:
                 num_ticks=3,
                 min_halt_ticks=2,
                 cert_halt_thresh=0.78,
-                drop_rate=0.10,
-                drop_path=0.08,
+                drop_rate=0.06,
+                drop_path=0.05,
                 det_channels=192,
                 num_agents=200,
                 agent_steps=3,
@@ -216,7 +216,7 @@ class LagNetConfig:
         v4_tot = self.v4_blocks + self.focus_v4_blocks
         v5_tot = self.v5_blocks + self.focus_v5_blocks
         return (
-            f"LagNet-v10.1-{self.tier} RH-Cortex=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}x{v4_tot}/{self.v5_dim}x{v5_tot}) "
+            f"LagNet-v10.2-{self.tier} RH-Cortex=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}x{v4_tot}/{self.v5_dim}x{v5_tot}+MQA) "
             f"Cols={self.num_columns}x{self.embed_dim} DeltaM={self.num_heads}x{d_m}x{d_m} "
-            f"Readout={self.readout_dim} Zoom={self.zoom_topk} T={self.num_ticks}"
+            f"Readout={self.readout_dim}->{self.v5_dim} Zoom={self.zoom_topk} T={self.num_ticks}"
         )

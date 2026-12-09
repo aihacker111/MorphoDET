@@ -1,11 +1,12 @@
-"""Complete LagNet v10.1 Organism
-(Reverse-Hierarchy Top-Down Dynamic Cortex x Time-Autonomous Equilibrium Brain x Sparse DKD):
+"""Complete LagNet v10.2 Organism
+(Reverse-Hierarchy Top-Down Dynamic Cortex + Global Mobile-MQA x Time-Autonomous Equilibrium Brain):
 
   - LagNet         : Organ 1 (Fast 1-Pass Overview Stream: V1 -> V2_sub -> V4_base -> V5_overview)
-                     + Organ 2 (Deep Reverse-Hierarchy Top-Down Dynamic Focus Cortex @ 14x14 -> 7x7)
+                     + Organ 2 (Deep Reverse-Hierarchy Top-Down Focus Cortex @ 14x14 -> 7x7 +
+                     Top-Down Gated 2D-RoPE Global Mobile-MQA across all 7x7 = 49 V5 patches)
                      + Organ 3 (Time-Autonomous Executive Brain: 16 Grid-Cell Columns + Cosine-Surprise
                      Foreground-Gershgorin Delta-Hebbian Matrix M^(t) + BF16 Temporal Cells)
-                     + Wide Dual-Stream Readout (512/640/768 -> 1000) & T-Free Equilibrium-Certainty Halting
+                     + Nonlinear Cross-Stream Readout Bottleneck (512->256->1000) & T-Free Halting
                      + Lifelong Video Streaming & 0-Backprop Episodic Memory via M^(t)
   - LagNetDetector : 1:1 ImageNet -> COCO Object Detector via Differentiable Cortical
                      Column Splatting onto Top-Down-Refined V4_focus + CompetitiveHunterAgents
@@ -27,9 +28,9 @@ from morphodet.models.agents import CompetitiveHunterAgents
 
 
 class LagNet(nn.Module):
-    """Reverse-Hierarchy Top-Down Dynamic Cortex x Time-Autonomous Equilibrium Brain (LagNet v10.1)."""
+    """Reverse-Hierarchy Top-Down Dynamic Cortex + Mobile-MQA x Time-Autonomous Equilibrium Brain (LagNet v10.2)."""
 
-    _READOUT_PREFIXES = ("classifier.", "readout_norm.")
+    _READOUT_PREFIXES = ("classifier.", "readout_norm.", "readout_proj.")
 
     def __init__(
         self,
@@ -66,17 +67,21 @@ class LagNet(nn.Module):
         # Organ 3: Lean Executive Brain (16 Grid-Cell Columns + Foreground-Gershgorin Delta-Hebb M^(t))
         self.core = LagrangianBlock(cfg)
 
-        # Wide Dual-Stream Readout: [LN(GAP(V5_active)) || LN(pop_z_cols) || sync_mix * LN(M_recall)] -> K
+        # Nonlinear Cross-Stream Readout Bottleneck: fuses [V5_att || Cols || M_recall] nonlinearly
+        # without double LayerNorm AND frees ~126K params for Top-Down Global Mobile-MQA & wider V5!
         readout_dim = cfg.readout_dim
-        self.readout_norm = nn.LayerNorm(readout_dim)
+        head_dim = cfg.v5_dim
+        self.readout_proj = nn.Linear(readout_dim, head_dim, bias=False)
+        self.readout_norm = nn.LayerNorm(head_dim)
+        self.readout_act = nn.SiLU(inplace=True)
         self.head_drop = nn.Dropout(p=cfg.drop_rate) if cfg.drop_rate > 0.0 else nn.Identity()
-        self.classifier = nn.Linear(readout_dim, num_classes)
+        self.classifier = nn.Linear(head_dim, num_classes)
         nn.init.trunc_normal_(self.classifier.weight, std=0.02)
         nn.init.zeros_(self.classifier.bias)
 
     def _classify_percept(self, percept: torch.Tensor, apply_drop: bool = True) -> torch.Tensor:
-        """Decode wide dual-stream percept [B, v5_dim + D_col + S] -> class logits [B, K]."""
-        feat = self.readout_norm(percept)
+        """Nonlinear cross-stream fusion [B, v5_dim + D_col + S] -> [B, v5_dim] -> class logits [B, K]."""
+        feat = self.readout_act(self.readout_norm(self.readout_proj(percept)))
         if apply_drop:
             feat = self.head_drop(feat)
         return self.classifier(feat)
@@ -381,7 +386,8 @@ class LagNet(nn.Module):
             "focus_cortex": sum(p.numel() for p in self.focus_cortex.parameters()),
             "executive_core": sum(p.numel() for p in self.core.parameters()),
             "readout": sum(p.numel() for p in self.classifier.parameters())
-            + sum(p.numel() for p in self.readout_norm.parameters()),
+            + sum(p.numel() for p in self.readout_norm.parameters())
+            + sum(p.numel() for p in self.readout_proj.parameters()),
             "total": self.total_parameter_count(),
         }
 

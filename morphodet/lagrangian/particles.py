@@ -213,7 +213,9 @@ class _FovealGridCrossAttn(nn.Module):
         a_net = (a_pos - lam_diff * a_neg).to(dtype=v_eff.dtype)
 
         ctx = torch.matmul(a_net, v_eff)
-        ctx = self.head_out_norm(ctx) * (1.0 - lam_diff.to(dtype=ctx.dtype))
+        # Canonical Diff-Transformer fixed amplitude constant (1 - lambda_init = 0.70) so stronger
+        # learned clutter cancellation lam_diff is never penalized by output norm shrinkage!
+        ctx = self.head_out_norm(ctx) * 0.70
         ctx = ctx.transpose(1, 2).contiguous().view(b, c_len, d)
         return self.o_proj(ctx), a_pos
 
@@ -255,7 +257,7 @@ class _CorticalVotingLayer(nn.Module):
 
 
 class LagrangianBlock(nn.Module):
-    """Organ 3: Time-Autonomous Executive Brain — 16 Living Columns + Cosine-Surprise Gershgorin M^(t) (v10.1)."""
+    """Organ 3: Time-Autonomous Executive Brain — 16 Living Columns + Cosine-Surprise Gershgorin M^(t) (v10.2)."""
 
     def __init__(self, config: LagNetConfig) -> None:
         super().__init__()

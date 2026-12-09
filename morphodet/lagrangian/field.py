@@ -1,4 +1,4 @@
-"""Organ 1 & Organ 2: Fast Peripheral Overview Stream + Deep Reverse-Hierarchy Top-Down Dynamic Focus Cortex (LagNet v10.1).
+"""Organ 1 & Organ 2: Fast Peripheral Overview Stream + Deep Reverse-Hierarchy Top-Down Dynamic Focus Cortex (LagNet v10.2).
 
 Biologically grounded in Reverse Hierarchy Theory (Hochstein & Ahissar, 2002) & V4 Dynamic
 Receptive Field Modulation (Moran & Desimone, 1985; Kar & DiCarlo, Science 2019):
@@ -13,9 +13,10 @@ Receptive Field Modulation (Moran & Desimone, 1985; Kar & DiCarlo, Science 2019)
      continuous 14x14 spatial attention map ``td_salience_2d``:
        - Continuous Top-Down Foveal Injection on the ENTIRE 14x14 grid (0% topk context loss!):
            F_14 = V4_base + (0.5 + 0.5 * A_TD) * W_{v2->v4}(V2_sub)
-       - Deep UNIQUE ``_TopDownDynamicConvBlock`` stack at 14x14 (V4_focus) and 7x7 (V5_focus),
-         where Top-Down belief dynamically mixes fine (3x3) vs wide (7x7/5x5) 2D receptive fields
-         and modulates channel gain per image!
+       - Shared Top-Down latent code ``td_code`` driving parallel-BN ``_TopDownDynamicConvBlock``
+         stacks at 14x14 (V4_focus) and 7x7 (V5_focus) with scale-isolated BN before blending.
+       - Top-Down Gated 2D-RoPE Global Mobile-MQA at 7x7 (49 tokens, ~0.006 GFLOPs) providing
+         instant full-image lateral contextual integration across V5_focus!
 """
 
 from __future__ import annotations
@@ -190,18 +191,18 @@ class _InvertedResSE(nn.Module):
 
 
 class _TopDownDynamicConvBlock(nn.Module):
-    """Reverse-Hierarchy Top-Down Dynamic Multi-Scale 2D Cortical Block (V4/V5 Focus).
+    """Reverse-Hierarchy Top-Down Dynamic Multi-Scale 2D Cortical Block (V4/V5 Focus, v10.2).
 
-    Top-Down belief ``td_vec`` from the high-level brain dynamically shifts every channel's
+    Top-Down belief code ``td_code`` from the high-level brain dynamically shifts every channel's
     2D spatial receptive field between fine texture (``k_fine=3``) and holistic part shape
-    (``k_wide=7/5``) while modulating channel gain — preserving full residual optimization
-    conditioning from Step 1!
+    (``k_wide=7/5``) with dedicated per-scale BatchNorm BEFORE convex blending (exact variance
+    alignment!), while modulating channel gain!
     """
 
     def __init__(
         self,
         channels: int,
-        td_dim: int,
+        td_code_dim: int,
         expand: float = 1.75,
         k_fine: int = 3,
         k_wide: int = 7,
@@ -219,6 +220,7 @@ class _TopDownDynamicConvBlock(nn.Module):
             groups=hidden,
             bias=False,
         )
+        self.bn_fine = nn.BatchNorm2d(hidden)
         self.dw_wide = nn.Conv2d(
             hidden,
             hidden,
@@ -227,37 +229,83 @@ class _TopDownDynamicConvBlock(nn.Module):
             groups=hidden,
             bias=False,
         )
-        self.bn2 = nn.BatchNorm2d(hidden)
-        self.td_mod = nn.Sequential(
-            nn.Linear(td_dim, 24, bias=True),
-            nn.SiLU(inplace=True),
-            nn.Linear(24, hidden * 2, bias=True),
-        )
-        nn.init.normal_(self.td_mod[-1].weight, std=1e-2)
-        nn.init.zeros_(self.td_mod[-1].bias)
+        self.bn_wide = nn.BatchNorm2d(hidden)
+        self.td_mod = nn.Linear(td_code_dim, hidden * 2, bias=True)
+        nn.init.normal_(self.td_mod.weight, std=1e-2)
+        nn.init.zeros_(self.td_mod.bias)
         self.se = _SEBlock(hidden, reduction=se_reduction)
         self.pw2 = nn.Conv2d(hidden, channels, kernel_size=1, bias=False)
         self.bn3 = nn.BatchNorm2d(channels)
         nn.init.constant_(self.bn3.weight, 0.5)
         self.act = nn.SiLU(inplace=True)
 
-    def forward(self, x: torch.Tensor, td_vec: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, td_code: torch.Tensor) -> torch.Tensor:
         h = self.act(self.bn1(self.pw1(x)))
-        b_f = self.dw_fine(h)
-        b_w = self.dw_wide(h)
-        r_pi, r_gain = self.td_mod(td_vec.to(dtype=h.dtype)).chunk(2, dim=-1)
+        b_f = self.bn_fine(self.dw_fine(h))
+        b_w = self.bn_wide(self.dw_wide(h))
+        r_pi, r_gain = self.td_mod(td_code.to(dtype=h.dtype)).chunk(2, dim=-1)
         pi = torch.sigmoid(r_pi).unsqueeze(-1).unsqueeze(-1)
         gain = (1.0 + 0.5 * torch.tanh(r_gain.float())).to(dtype=h.dtype).unsqueeze(-1).unsqueeze(-1)
-        h_mix = self.act(self.bn2((1.0 - pi) * b_f + pi * b_w)) * gain
+        h_mix = self.act((1.0 - pi) * b_f + pi * b_w) * gain
         return x + self.bn3(self.pw2(self.se(h_mix)))
 
 
+class _TopDownGlobalMQABlock(nn.Module):
+    """Top-Down Gated 2D-RoPE Global Mobile-MQA on V5_focus (7x7 = 49 tokens, ~0.006 GFLOPs!).
+
+    Gives every spatial patch in V5_focus instant full-image relational context (like MobileNetV4
+    Mobile-MQA / MobileViT) while Top-Down belief ``td_code`` gates lateral V5/IT connections!
+    Uses 4 Query/Value heads sharing 1 Key head + 2D continuous RoPE (resolution-agnostic for COCO!).
+    """
+
+    def __init__(self, channels: int, td_code_dim: int, num_heads: int = 4) -> None:
+        super().__init__()
+        self.channels = channels
+        self.num_heads = num_heads
+        # Keep head_dim divisible by 4 for exact 2D RoPE (pico: 32, nano: 40, small: 48)
+        raw_hd = max(16, (channels // 2) // num_heads)
+        self.head_dim = max(16, (raw_hd // 4) * 4)
+        self.attn_dim = self.num_heads * self.head_dim
+
+        self.norm = nn.LayerNorm(channels)
+        self.q_proj = nn.Linear(channels, self.attn_dim, bias=False)
+        self.k_proj = nn.Linear(channels, self.head_dim, bias=False)  # Shared MQA key head!
+        self.v_proj = nn.Linear(channels, self.attn_dim, bias=False)
+        self.q_norm = nn.LayerNorm(self.head_dim)
+        self.k_norm = nn.LayerNorm(self.head_dim)
+        self.o_proj = nn.Linear(self.attn_dim, channels, bias=True)
+        self.td_gate = nn.Linear(td_code_dim, channels, bias=True)
+        nn.init.normal_(self.td_gate.weight, std=1e-2)
+        nn.init.zeros_(self.td_gate.bias)
+        self.gamma = nn.Parameter(torch.full((1, channels, 1, 1), 0.5))
+        self.register_buffer("rope_freqs", build_2d_rope_freqs(self.head_dim), persistent=False)
+
+    def forward(self, x: torch.Tensor, td_code: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        n = h * w
+        tokens = self.norm(x.flatten(2).transpose(1, 2))  # [B, N, C]
+        coords = ImageFieldEncoder.build_coords(h, w, x.device).expand(b, -1, -1)
+
+        q = self.q_proj(tokens).view(b, n, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(tokens).view(b, n, 1, self.head_dim).transpose(1, 2)
+        v = self.v_proj(tokens).view(b, n, self.num_heads, self.head_dim).transpose(1, 2)
+
+        q = apply_2d_rope(self.q_norm(q), coords, self.rope_freqs)
+        k = apply_2d_rope(self.k_norm(k), coords, self.rope_freqs).expand(-1, self.num_heads, -1, -1)
+
+        attn_out = F.scaled_dot_product_attention(q, k, v)  # Flash SDPA on H200!
+        out = self.o_proj(attn_out.transpose(1, 2).contiguous().view(b, n, self.attn_dim))
+        gate = (1.0 + 0.5 * torch.tanh(self.td_gate(td_code.to(dtype=out.dtype)).float())).to(dtype=out.dtype)
+        out_2d = (out * gate.unsqueeze(1)).transpose(1, 2).contiguous().view(b, c, h, w)
+        return x + self.gamma.to(dtype=x.dtype) * out_2d
+
+
 class TopDownFocusCortex(nn.Module):
-    """Organ 2: Deep Reverse-Hierarchy Top-Down Dynamic Focus Cortex (V4_focus @ 14x14 -> V5_focus @ 7x7).
+    """Organ 2: Deep Reverse-Hierarchy Top-Down Dynamic Focus Cortex (V4_focus @ 14x14 -> V5_focus @ 7x7, v10.2).
 
     Triggered ONCE on Tick 1 by the brain's Overview belief ``td_percept`` and spatial
     salience map ``td_salience_2d``, upgrading BOTH the 14x14 fine visual world AND the 7x7
-    high-level cortical map with deep unique Top-Down-modulated 2D layers!
+    high-level cortical map with shared-code Top-Down dynamic convs + Global Mobile-MQA!
     """
 
     def __init__(
@@ -275,6 +323,13 @@ class TopDownFocusCortex(nn.Module):
         self.v4_dim = v4_dim
         self.v5_dim = v5_dim
         self.embed_dim = embed_dim
+        td_code_dim = 24
+
+        # ONE shared Top-Down semantic compressor for the entire Focus Cortex (saves ~62K params!)
+        self.td_compress = nn.Sequential(
+            nn.Linear(td_dim, td_code_dim, bias=True),
+            nn.SiLU(inplace=True),
+        )
 
         # Continuous Top-Down Foveal Injection on the ENTIRE 14x14 2D grid (zero topk context loss!)
         self.v2_sub_to_v4 = nn.Sequential(
@@ -288,7 +343,7 @@ class TopDownFocusCortex(nn.Module):
             [
                 _TopDownDynamicConvBlock(
                     v4_dim,
-                    td_dim=td_dim,
+                    td_code_dim=td_code_dim,
                     expand=1.50,
                     k_fine=3,
                     k_wide=(5 if i == 0 else 7),
@@ -306,8 +361,8 @@ class TopDownFocusCortex(nn.Module):
             [
                 _TopDownDynamicConvBlock(
                     v5_dim,
-                    td_dim=td_dim,
-                    expand=1.35,
+                    td_code_dim=td_code_dim,
+                    expand=1.45,
                     k_fine=3,
                     k_wide=5,
                     se_reduction=8,
@@ -315,6 +370,8 @@ class TopDownFocusCortex(nn.Module):
                 for _ in range(max(1, focus_v5_blocks))
             ]
         )
+        # Global 2D-RoPE Mobile-MQA across all 7x7 = 49 V5_focus patches (~0.006 GFLOPs!)
+        self.v5_global_attn = _TopDownGlobalMQABlock(v5_dim, td_code_dim=td_code_dim, num_heads=4)
 
     def forward(
         self,
@@ -325,6 +382,8 @@ class TopDownFocusCortex(nn.Module):
         td_salience_2d: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
         """Run ONE Top-Down Dynamic Cortical Focus sweep at 14x14 -> 7x7."""
+        td_code = self.td_compress(td_percept.to(dtype=v4_base.dtype))
+
         # 1. Continuous Top-Down Foveal Magnification across the full 14x14 grid
         hf, wf = v4_base.shape[-2:]
         sal_up = F.interpolate(td_salience_2d.float(), size=(hf, wf), mode="bilinear", align_corners=False)
@@ -334,12 +393,13 @@ class TopDownFocusCortex(nn.Module):
 
         # 2. Deep UNIQUE Top-Down Dynamic V4 blocks @ 14x14
         for blk in self.focus_v4:
-            v4_f = blk(v4_f, td_percept)
+            v4_f = blk(v4_f, td_code)
 
-        # 3. Deep UNIQUE Top-Down Dynamic V5 blocks @ 7x7 (anchored cleanly to V5_overview!)
+        # 3. Deep UNIQUE Top-Down Dynamic V5 blocks + Global 2D-RoPE Mobile-MQA @ 7x7
         v5_f = self.v5_in_norm(self.v5_ds(v4_f) + 0.50 * v5_overview)
         for blk in self.focus_v5:
-            v5_f = blk(v5_f, td_percept)
+            v5_f = blk(v5_f, td_code)
+        v5_f = self.v5_global_attn(v5_f, td_code)
 
         fine_raw_focus = (
             torch.cat([self.v4_focus_norm(v4_f), v2_sub], dim=1)
@@ -355,7 +415,7 @@ class TopDownFocusCortex(nn.Module):
 
 
 class ImageFieldEncoder(nn.Module):
-    """Organ 1: 1-Pass Fast Peripheral Overview Stream + Dual-Aperture Foveal Gatherer (LagNet v10.1)."""
+    """Organ 1: 1-Pass Fast Peripheral Overview Stream + Dual-Aperture Foveal Gatherer (LagNet v10.2)."""
 
     def __init__(
         self,
@@ -394,7 +454,7 @@ class ImageFieldEncoder(nn.Module):
 
         v5_layers = [_SepDownsample(v4_dim, v5_dim, kernel_size=3)]
         for _ in range(max(1, v5_blocks)):
-            v5_layers.append(_InvertedResSE(v5_dim, expand=1.5, kernel_size=5, se_reduction=8))
+            v5_layers.append(_InvertedResSE(v5_dim, expand=1.70, kernel_size=5, se_reduction=8))
         self.v5_stage = nn.Sequential(*v5_layers)
 
         if v5_dim == embed_dim:

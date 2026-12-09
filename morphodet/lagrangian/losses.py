@@ -1,9 +1,9 @@
-"""Calibrated Certainty-Driven Self-Paced Objective with Truncation-Free Sparse DKD (LagNet v10.1).
+"""Calibrated Certainty-Driven Self-Paced Objective with Vectorized Truncation-Free Sparse DKD (LagNet v10.2).
 
 Key mathematical properties:
-  1. Calibrated Certainty-Driven Self-Paced Loss across biological ticks:
-       L_task = 0.50*L(T) + 0.20*L(t_best) + 0.20*L(t_cert) + 0.10*L_anytime
-  2. Truncation-Free Sparse Decoupled Knowledge Distillation (Sparse DKD) for Top-K offline shards:
+  1. Final-Focused Certainty-Driven Self-Paced Loss across biological ticks:
+       L_task = 0.65*L(T) + 0.15*L(t_best) + 0.15*L(t_cert) + 0.05*L_anytime
+  2. Vectorized Truncation-Free Sparse Decoupled Knowledge Distillation (Sparse DKD) over [B, T, K]:
        - Exact Full-Support Top-K KL at T = 1.0: preserves exact 96%+ Top-1 sharpness with
          ZERO 900-class truncation distortion (eliminates the T=2.0 Ep-1 drop!).
        - Decoupled Non-Target Dark Knowledge (NCKD) strictly inside Top-2..K at T_nc = 2.0:
@@ -88,7 +88,7 @@ class LagNetLoss(nn.Module):
 
     def __init__(
         self,
-        ts_weight: float = 0.10,
+        ts_weight: float = 0.05,
         label_smoothing: float = 0.1,
         distill_alpha: float = 0.0,
         distill_temp: float = 1.0,
@@ -122,42 +122,38 @@ class LagNetLoss(nn.Module):
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         logits_seq = outputs["logits_seq"]  # [B, T, K]
         certainty_seq = outputs["certainty_seq"].float()  # [B, T]
-        b, t_steps, _ = logits_seq.shape
+        b, t_steps, k_cls = logits_seq.shape
         device = logits_seq.device
 
-        ce_mat = torch.stack(
-            [self._per_sample_ce(logits_seq[:, t, :], targets) for t in range(t_steps)],
-            dim=1,
-        )  # [B, T]
+        # Vectorized batched CE over all T ticks in ONE fused GPU pass (3x fewer kernel launches!)
+        logits_bt = logits_seq.reshape(b * t_steps, k_cls).float()
+        if targets.ndim == 2:
+            tgt_bt = targets.unsqueeze(1).expand(-1, t_steps, -1).reshape(b * t_steps, -1)
+        else:
+            tgt_bt = targets.unsqueeze(1).expand(-1, t_steps).reshape(b * t_steps)
+        ce_mat = self._per_sample_ce(logits_bt, tgt_bt).view(b, t_steps)
 
         use_kd = self.distill_alpha > 0.0 and teacher_idx is not None and teacher_val is not None
         if use_kd:
-            kd_mat = torch.stack(
-                [
-                    sparse_kd_loss_per_sample(
-                        logits_seq[:, t, :],
-                        teacher_idx,
-                        teacher_val,
-                        temp=self.distill_temp,
-                    )
-                    for t in range(t_steps)
-                ],
-                dim=1,
-            )  # [B, T]
+            t_kd = max(float(self.distill_temp), 1e-3)
+            t_idx_l = teacher_idx.long()  # [B, K_t] (accepts compact int16 directly on GPU!)
+            t_val_f = teacher_val.float()  # [B, K_t] (accepts compact fp16 directly on GPU!)
+            p_t = F.softmax(t_val_f / t_kd, dim=-1)
+            log_p_t = torch.log(p_t.clamp(min=1e-8))
+            log_p_s_full = F.log_softmax(logits_bt / t_kd, dim=-1).view(b, t_steps, k_cls)
+            idx_exp = t_idx_l.unsqueeze(1).expand(-1, t_steps, -1)  # [B, T, K_t]
+            log_p_s = torch.gather(log_p_s_full, dim=-1, index=idx_exp)
+            kd_mat = (p_t.unsqueeze(1) * (log_p_t.unsqueeze(1) - log_p_s)).sum(dim=-1) * (t_kd * t_kd)
+            kd_mat = kd_mat.clamp(min=0.0)
+
             if self.nckd_weight > 0.0 and teacher_idx.shape[1] >= 3:
-                nckd_mat = torch.stack(
-                    [
-                        sparse_nckd_loss_per_sample(
-                            logits_seq[:, t, :],
-                            teacher_idx,
-                            teacher_val,
-                            temp=self.nckd_temp,
-                        )
-                        for t in range(t_steps)
-                    ],
-                    dim=1,
-                )
-                kd_eff = kd_mat + self.nckd_weight * nckd_mat
+                t_nc = max(float(self.nckd_temp), 1e-3)
+                p_t_nc = F.softmax(t_val_f[:, 1:] / t_nc, dim=-1)
+                log_p_t_nc = torch.log(p_t_nc.clamp(min=1e-8))
+                s_nc = torch.gather(logits_seq.float(), dim=-1, index=idx_exp[:, :, 1:]) / t_nc
+                log_p_s_nc = F.log_softmax(s_nc, dim=-1)
+                nckd_mat = (p_t_nc.unsqueeze(1) * (log_p_t_nc.unsqueeze(1) - log_p_s_nc)).sum(dim=-1) * (t_nc * t_nc)
+                kd_eff = kd_mat + self.nckd_weight * nckd_mat.clamp(min=0.0)
             else:
                 kd_eff = kd_mat
             task_mat = (1.0 - self.distill_alpha) * ce_mat + self.distill_alpha * kd_eff
@@ -176,7 +172,7 @@ class LagNetLoss(nn.Module):
             l_best = mat[batch_idx, t_best].mean()
             l_cert = mat[batch_idx, t_cert].mean()
             l_any = (mat * ramp.unsqueeze(0)).sum(dim=1).mean()
-            return 0.50 * l_last + 0.20 * l_best + 0.20 * l_cert + 0.10 * l_any
+            return 0.65 * l_last + 0.15 * l_best + 0.15 * l_cert + 0.05 * l_any
 
         loss_task = _combine(task_mat)
         loss_cls = _combine(ce_mat)
