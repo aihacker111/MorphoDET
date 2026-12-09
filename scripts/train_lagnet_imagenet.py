@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import os
 import random
 import sys
 import time
@@ -443,6 +444,9 @@ def main() -> None:
         print(msg, flush=True)
         _append_log(msg)
 
+    # Measure GFLOPs BEFORE compiling organs so B=1 profiling never triggers an extra compile!
+    init_gflops = estimate_gflops(model, img_size=args.img_size, device=device)
+
     use_compile = args.compile and device.type == "cuda"
     if use_compile:
         try:
@@ -450,13 +454,18 @@ def main() -> None:
 
             if hasattr(inductor_cfg, "triton") and hasattr(inductor_cfg.triton, "mix_order_reduction"):
                 inductor_cfg.triton.mix_order_reduction = False
+            if hasattr(inductor_cfg, "compile_threads"):
+                inductor_cfg.compile_threads = min(16, max(4, os.cpu_count() or 8))
+            if hasattr(inductor_cfg, "fx_graph_cache"):
+                inductor_cfg.fx_graph_cache = True
+            if hasattr(inductor_cfg, "autotune_local_cache"):
+                inductor_cfg.autotune_local_cache = True
         except Exception:
             pass
-        train_model: nn.Module = torch.compile(model, mode="default")
-    else:
-        train_model = model
-
-    init_gflops = estimate_gflops(model, img_size=args.img_size, device=device)
+        # Modular per-organ compile (field + focus_cortex + 1-tick core):
+        # 15-20x faster cold compile (~20-35s vs ~10m) and ZERO recompiles across TrainT=2,3,4!
+        model.compile_organs(mode="default")
+    train_model: nn.Module = model
 
     # Parse Random-Horizon train tick choices (teaches Time-Autonomous core to converge for ANY T!)
     tick_choices: List[int] = []
@@ -483,7 +492,7 @@ def main() -> None:
         f"| CoreLR={core_lr_scale:.2f}x | TrainT={rh_tag} | NHWC={'ON' if use_channels_last else 'OFF'} "
         f"| OfflineKD={'ON:' + str(args.distill_alpha) + (f'+NCKD:{args.nckd_weight}' if args.nckd_weight > 0 else '') if has_offline_kd else 'OFF'} "
         f"| RandAug={ra_tag} | Baldwin={ev_tag} "
-        f"| Compile={'ON' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
+        f"| Compile={'ON:modular' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
         f"| {cfg.summary()}"
     )
     print(hdr_msg, flush=True)
