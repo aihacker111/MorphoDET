@@ -897,9 +897,11 @@ def main() -> None:
         data_ms_sum, gpu_ms_sum = 0.0, 0.0
         actual_steps = 0
         accum_count = 0
+        opt_steps_epoch = 0
+        opt_steps_total = max(1, math.ceil(num_batches / grad_accum))
 
         def _flush_optimizer_step(micro_count: int) -> None:
-            nonlocal global_step
+            nonlocal global_step, opt_steps_epoch
             if micro_count <= 0:
                 return
             if use_scaler:
@@ -922,6 +924,7 @@ def main() -> None:
                 optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             global_step += 1
+            opt_steps_epoch += 1
             if ema is not None:
                 ema.update(model)
 
@@ -996,10 +999,11 @@ def main() -> None:
                 d_ms = data_ms_sum / step
                 g_ms = gpu_ms_sum / step
                 cur_lr = optimizer.param_groups[0]["lr"]
+                opt_tag = f" opt={opt_steps_epoch}/{opt_steps_total}" if grad_accum > 1 else ""
                 if is_tty:
                     bar = render_bar(step, num_batches, width=20)
                     print(
-                        f"\rEpoch {epoch:03d}/{total_epochs:03d} {bar} {rate:.1f}it/s "
+                        f"\rEpoch {epoch:03d}/{total_epochs:03d} {bar}{opt_tag} {rate:.1f}it/s "
                         f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
                         f"lr={cur_lr:.3e} loss={avg_l:.4f} ts={avg_ts:.3f} cert={avg_c:.2f}\033[K",
                         end="",
@@ -1007,7 +1011,7 @@ def main() -> None:
                     )
                 elif step == 1 or step % max(100, log_interval * 5) == 0 or step == num_batches:
                     print(
-                        f"Epoch {epoch:03d}/{total_epochs:03d} [{step}/{num_batches}] {rate:.1f}it/s "
+                        f"Epoch {epoch:03d}/{total_epochs:03d} [{step}/{num_batches}]{opt_tag} {rate:.1f}it/s "
                         f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
                         f"loss={avg_l:.4f} ts={avg_ts:.3f} cert={avg_c:.2f}",
                         flush=True,
