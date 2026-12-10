@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
-"""Train LagNet v10.2 with the full RepNeXt (StarNet/MogaNet) Training Framework on ImageNet-1K.
+"""Train LagNet v10.2 (Reverse-Hierarchy Top-Down Dynamic Cortex x Time-Autonomous Equilibrium Brain) on ImageNet-1K.
 
-1:1 Adaptation of ``suous/RepNeXt`` (``moganet_train.py`` + ``repnext_m0/m1_distill_args.yaml``):
-  1. RepNeXt Dual-Head Distillation (``RepNeXtClassifier``: ``NormLinear`` ``head`` + ``head_dist``):
+Unified Training Framework:
+  1. LagNet Dual-Head Distillation (``LagNetClassifier``: ``NormLinear`` ``head`` + ``head_dist``):
        - ``head`` learns supervised MixUp/CutMix SoftTargetCE (smoothing=0.1).
        - ``head_dist`` learns sharp teacher supervision (``hard`` or ``soft``), compatible with BOTH:
            * Live Online Teacher (``--teacher-model regnety_160 --teacher-path ...``)
            * Fast Offline Top-K Shards (0% GPU teacher overhead, exact linear MixUp/CutMix blending!)
        - At eval returns ``0.5 * (head + head_dist)`` and ``.reparameterize()`` algebraically fuses
          both heads + BatchNorm1d into ONE single ``nn.Linear`` (strictly <= 2.50M params for pico!).
-  2. RepNeXt Augmentation & Eval Recipe:
-       - RandomResizedCrop ``scale=(0.08, 1.0)``, HFlip 0.5, ColorJitter 0.0
-       - RandAugment ``rand-m1-mstd0.5-inc1`` (``N=2, M=1.0, mstd=0.5``, geo ON)
+  2. timm ImageNet Augmentation & Eval Pipeline:
+       - RandomResizedCrop ``scale=(0.08, 1.0)``, HFlip 0.5, ColorJitter 0.4
+       - timm RandAugment ``--aa rand-m9-mstd0.5-inc1`` (or custom policy / ``--ThreeAugment``)
        - RandomErasing ``reprob=0.25, remode=pixel, recount=1``
-       - MixUp ``0.8`` + CutMix ``0.2`` (``prob=1.0, switch_prob=0.5, smoothing=0.1``)
-       - Validation ``crop_pct=0.9`` (resize short side to ``248``, center crop ``224``)
-  3. RepNeXt Optimizer & LR Schedule:
+       - timm MixUp ``0.8`` + CutMix ``1.0`` (``prob=1.0, switch_prob=0.5, mode=batch, smoothing=0.1``)
+       - Validation ``crop_pct=0.90`` + ``bicubic`` interpolation (248 -> 224)
+  3. Optimizer & LR Schedule:
        - AdamW (``lr=3e-3 @ bs=1024, wd=0.025, betas=(0.9, 0.999)``), optional Norm or AGC clipping
        - Linear Warmup (5ep from ``1e-5``) -> Cosine Decay (300ep to ``1e-6``) -> Cooldown (+10ep at ``1e-6``)
-  4. Preserves LagNet v10.2 Superpowers:
+  4. Biological LagNet v10.2 Dynamics:
        - Time-Autonomous Random-Horizon ``TrainT=2,3,4``, Baldwin Sensory-Morphology Evolution,
-         Modular Per-Organ ``torch.compile``, and ``--fast-io --gpu-rrc`` high-throughput pipeline.
+         Modular Per-Organ ``torch.compile``, and ``--fast-io`` RAM-cached shard streaming.
 """
 
 from __future__ import annotations
@@ -48,11 +48,11 @@ if str(ROOT) not in sys.path:
 from morphodet.data.imagenet import (
     GPUImageNetAugmenter,
     ImageFolderDataset,
-    RepNeXtMixup,
+    LagNetMixup,
     ShardedImageNetDataset,
     SyntheticImageNetDataset,
     _parse_timm_rand_augment_str,
-    build_repnext_transform,
+    build_imagenet_transform,
 )
 from morphodet.lagrangian import (
     BaldwinConnectomeEvolver,
@@ -98,7 +98,7 @@ def build_lr_lambda(
     warmup_lr: float = 1e-5,
     min_lr: float = 1e-6,
 ):
-    """Exact timm/RepNeXt schedule: Linear warmup -> Cosine decay over ``cosine_steps`` -> flat ``min_lr`` cooldown."""
+    """Exact timm cosine schedule: Linear warmup -> Cosine decay over ``cosine_steps`` -> flat ``min_lr`` cooldown."""
     lr_safe = max(base_lr, 1e-12)
     w_ratio = max(0.0, min(1.0, warmup_lr / lr_safe))
     min_ratio = max(0.0, min(1.0, min_lr / lr_safe))
@@ -125,7 +125,7 @@ def adaptive_clip_grad_(
     eps: float = 1e-3,
     exclude_head: bool = True,
 ) -> None:
-    """Exact timm/RepNeXt Adaptive Gradient Clipping (Brock et al., NFNets)."""
+    """Adaptive Gradient Clipping (Brock et al., NFNets)."""
     for name, p in model.named_parameters():
         if p.grad is None:
             continue
@@ -155,7 +155,7 @@ def load_online_teacher(
     device: torch.device,
     use_channels_last: bool,
 ) -> nn.Module:
-    """Load a live RepNeXt/DeiT teacher (e.g. ``regnety_160``) via timm."""
+    """Load a live online distillation teacher (e.g. ``regnety_160``) via timm."""
     try:
         from timm.models import create_model
     except Exception as exc:
@@ -227,7 +227,7 @@ def build_param_groups(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Train LagNet v10.2 with the RepNeXt (StarNet/MogaNet) Training Framework on ImageNet-1K."
+        description="Train LagNet v10.2 (Reverse-Hierarchy Top-Down Cortex + Dual-Head Distillation) on ImageNet-1K."
     )
     parser.add_argument("--tier", type=str, choices=["pico", "nano", "small"], default="pico")
     parser.add_argument("--config-json", type=str, default="", help="Optional LagNetConfig JSON")
@@ -242,13 +242,13 @@ def main() -> None:
     parser.add_argument("--data-dir", type=str, default="data/imagenet")
     parser.add_argument("--shards-dir", type=str, default="", help="Sequential ImageNet .msh shards directory")
     parser.add_argument("--img-size", type=int, default=224)
-    parser.add_argument("--crop-pct", "--eval-crop-pct", dest="crop_pct", type=float, default=0.90, help="Validation center crop_pct (RepNeXt=0.90 -> 248->224)")
+    parser.add_argument("--crop-pct", "--eval-crop-pct", dest="crop_pct", type=float, default=0.90, help="Validation center crop_pct (0.90 -> 248->224)")
     parser.add_argument("--num-classes", type=int, default=1000)
 
-    # Optimization & Schedule (Exact RepNeXt AdamW + Cosine 300ep + 5ep warmup + 10ep cooldown)
+    # Optimization & Schedule (AdamW + Cosine 300ep + 5ep warmup + 10ep cooldown)
     parser.add_argument("--epochs", type=int, default=300, help="Cosine schedule epochs (total run = epochs + lr_cooldown_epochs)")
-    parser.add_argument("--lr-cooldown-epochs", type=int, default=10, help="Extra RepNeXt cooldown epochs held at min_lr=1e-6")
-    parser.add_argument("--cooldown-epochs", type=int, default=0, help="Optional legacy final clean-aug epochs (0 = exact RepNeXt)")
+    parser.add_argument("--lr-cooldown-epochs", type=int, default=10, help="Extra cooldown epochs held at min_lr=1e-6")
+    parser.add_argument("--cooldown-epochs", type=int, default=0, help="Optional legacy final clean-aug epochs (0 = off)")
     parser.add_argument("--batch-size", type=int, default=1024)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=3e-3)
@@ -259,8 +259,8 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=0.025)
     parser.add_argument("--drop-rate", type=float, default=-1.0, help="Classifier dropout (-1 = preset)")
     parser.add_argument("--clip-mode", type=str, choices=["norm", "agc"], default="norm", help="Gradient clipping mode (norm | agc)")
-    parser.add_argument("--grad-clip", type=float, default=0.0, help="Grad clip threshold (0 = off like RepNeXt moganet; e.g. 5.0 norm or 0.02 agc)")
-    parser.add_argument("--smoothing", "--label-smoothing", dest="smoothing", type=float, default=0.1, help="Label smoothing (RepNeXt default=0.1)")
+    parser.add_argument("--grad-clip", type=float, default=0.0, help="Grad clip threshold (0 = off; e.g. 5.0 norm or 0.02 agc)")
+    parser.add_argument("--smoothing", "--label-smoothing", dest="smoothing", type=float, default=0.1, help="Label smoothing (default=0.1)")
 
     # Certainty-Driven Objective, Halting & Population-Based Baldwin Evolution
     parser.add_argument("--ts-weight", type=float, default=0.05, help="Delta-Hebbian trans-saccadic expectation weight")
@@ -273,41 +273,41 @@ def main() -> None:
     parser.add_argument("--baldwin-until-epoch", type=int, default=180, help="Stop Baldwin evolution after this epoch")
     parser.add_argument("--baldwin-samples", type=int, default=1024, help="Diverse validation images pooled per Baldwin generation")
 
-    # EXACT RepNeXt / timm Augmentation Parameters (1:1 with suous/RepNeXt moganet_train.py & main.py!)
+    # timm ImageNet Augmentation Parameters
     parser.add_argument("--no-channels-last", action="store_true", help="Disable NHWC channels_last layout")
     parser.add_argument("--no-aug", action="store_true", default=False, help="Disable all training augmentation")
-    parser.add_argument("--scale", type=float, nargs=2, default=[0.08, 1.0], metavar=("MIN", "MAX"), help="RRC area scale range (RepNeXt=[0.08, 1.0])")
-    parser.add_argument("--ratio", type=float, nargs=2, default=[3.0 / 4.0, 4.0 / 3.0], metavar=("MIN", "MAX"), help="RRC aspect ratio range (RepNeXt=[0.75, 1.3333])")
-    parser.add_argument("--hflip", type=float, default=0.5, help="Horizontal flip probability (RepNeXt=0.5)")
-    parser.add_argument("--vflip", type=float, default=0.0, help="Vertical flip probability (RepNeXt=0.0)")
-    parser.add_argument("--color-jitter", type=float, default=0.4, help="Color jitter factor (RepNeXt=0.4; disabled by timm when --aa active)")
-    parser.add_argument("--aa", type=str, default="rand-m9-mstd0.5-inc1", help="Exact timm AutoAugment/RandAugment policy string (RepNeXt default: rand-m9-mstd0.5-inc1)")
-    parser.add_argument("--ThreeAugment", "--three-augment", dest="three_augment", action="store_true", default=False, help="Enable DeiT-III/RepNeXt ThreeAugment (Grayscale/Solarize/Blur)")
-    parser.add_argument("--train-interpolation", type=str, default="random", help="Training resize interpolation: random | bilinear | bicubic (RepNeXt moganet=random, main=bicubic)")
-    parser.add_argument("--eval-interpolation", type=str, default="bicubic", help="Validation resize interpolation: bicubic | bilinear (RepNeXt=bicubic)")
-    parser.add_argument("--reprob", "--random-erase", dest="reprob", type=float, default=0.25, help="RandomErasing probability (RepNeXt=0.25)")
-    parser.add_argument("--remode", "--re-mode", dest="remode", type=str, choices=["pixel", "rand", "const"], default="pixel", help="RandomErasing mode (RepNeXt=pixel)")
-    parser.add_argument("--recount", "--re-count", dest="recount", type=int, default=1, help="RandomErasing count (RepNeXt=1)")
-    parser.add_argument("--mixup", "--mixup-alpha", dest="mixup", type=float, default=0.8, help="MixUp alpha (RepNeXt=0.8)")
-    parser.add_argument("--cutmix", "--cutmix-alpha", dest="cutmix", type=float, default=1.0, help="CutMix alpha (RepNeXt default=1.0; M0/M1 YAML=0.2)")
+    parser.add_argument("--scale", type=float, nargs=2, default=[0.08, 1.0], metavar=("MIN", "MAX"), help="RRC area scale range (default=[0.08, 1.0])")
+    parser.add_argument("--ratio", type=float, nargs=2, default=[3.0 / 4.0, 4.0 / 3.0], metavar=("MIN", "MAX"), help="RRC aspect ratio range (default=[0.75, 1.3333])")
+    parser.add_argument("--hflip", type=float, default=0.5, help="Horizontal flip probability (default=0.5)")
+    parser.add_argument("--vflip", type=float, default=0.0, help="Vertical flip probability (default=0.0)")
+    parser.add_argument("--color-jitter", type=float, default=0.4, help="Color jitter factor (default=0.4; disabled by timm when --aa active)")
+    parser.add_argument("--aa", type=str, default="rand-m9-mstd0.5-inc1", help="Exact timm AutoAugment/RandAugment policy string (default: rand-m9-mstd0.5-inc1)")
+    parser.add_argument("--ThreeAugment", "--three-augment", dest="three_augment", action="store_true", default=False, help="Enable ThreeAugment (Grayscale/Solarize/Blur)")
+    parser.add_argument("--train-interpolation", type=str, default="random", help="Training resize interpolation: random | bilinear | bicubic")
+    parser.add_argument("--eval-interpolation", type=str, default="bicubic", help="Validation resize interpolation: bicubic | bilinear")
+    parser.add_argument("--reprob", "--random-erase", dest="reprob", type=float, default=0.25, help="RandomErasing probability (default=0.25)")
+    parser.add_argument("--remode", "--re-mode", dest="remode", type=str, choices=["pixel", "rand", "const"], default="pixel", help="RandomErasing mode (default=pixel)")
+    parser.add_argument("--recount", "--re-count", dest="recount", type=int, default=1, help="RandomErasing count (default=1)")
+    parser.add_argument("--mixup", "--mixup-alpha", dest="mixup", type=float, default=0.8, help="MixUp alpha (default=0.8)")
+    parser.add_argument("--cutmix", "--cutmix-alpha", dest="cutmix", type=float, default=1.0, help="CutMix alpha (default=1.0)")
     parser.add_argument("--cutmix-minmax", type=float, nargs=2, default=None, metavar=("MIN", "MAX"), help="Optional CutMix min/max bbox ratio")
-    parser.add_argument("--mixup-prob", type=float, default=1.0, help="MixUp/CutMix probability (RepNeXt=1.0)")
-    parser.add_argument("--mixup-switch-prob", type=float, default=0.5, help="Prob of switching from MixUp to CutMix (RepNeXt=0.5)")
-    parser.add_argument("--mixup-mode", type=str, choices=["batch", "pair", "elem"], default="batch", help="Exact timm Mixup mode (RepNeXt=batch)")
-    parser.add_argument("--mixup-off-epoch", type=int, default=0, help="Disable MixUp/CutMix starting at this epoch (0 = never, RepNeXt default)")
+    parser.add_argument("--mixup-prob", type=float, default=1.0, help="MixUp/CutMix probability (default=1.0)")
+    parser.add_argument("--mixup-switch-prob", type=float, default=0.5, help="Prob of switching from MixUp to CutMix (default=0.5)")
+    parser.add_argument("--mixup-mode", type=str, choices=["batch", "pair", "elem"], default="batch", help="Exact timm Mixup mode (default=batch)")
+    parser.add_argument("--mixup-off-epoch", type=int, default=0, help="Disable MixUp/CutMix starting at this epoch (0 = never)")
 
-    # RepNeXt Dual-Head Distillation (Online Teacher OR Fast Offline Shards)
-    parser.add_argument("--distillation-type", type=str, choices=["hard", "soft", "none"], default="hard", help="RepNeXt distillation type (hard | soft | none)")
-    parser.add_argument("--distill-alpha", "--distillation-alpha", dest="distill_alpha", type=float, default=0.5, help="RepNeXt distillation weight alpha (default=0.5)")
+    # Dual-Head Distillation (Online Teacher OR Fast Offline Shards)
+    parser.add_argument("--distillation-type", type=str, choices=["hard", "soft", "none"], default="hard", help="Distillation type (hard | soft | none)")
+    parser.add_argument("--distill-alpha", "--distillation-alpha", dest="distill_alpha", type=float, default=0.5, help="Distillation weight alpha (default=0.5)")
     parser.add_argument("--distill-temp", "--distillation-tau", dest="distill_temp", type=float, default=1.0, help="Soft distillation temperature tau (default=1.0)")
     parser.add_argument("--nckd-weight", type=float, default=0.0, help="Optional Sparse NCKD weight (only used when --distillation-type soft)")
     parser.add_argument("--nckd-temp", type=float, default=2.0, help="Temperature strictly inside Top-2..K sibling classes")
-    parser.add_argument("--single-head", action="store_true", help="Disable RepNeXt dual distillation head (use single head only)")
+    parser.add_argument("--single-head", action="store_true", help="Disable LagNet dual distillation head (use single head only)")
     parser.add_argument("--teacher-model", type=str, default="", help="Optional online timm teacher (e.g. regnety_160); empty = fast offline shards")
     parser.add_argument("--teacher-path", type=str, default="", help="Teacher checkpoint URL/path (e.g. https://dl.fbaipublicfiles.com/deit/regnety_160-a5fe301d.pth)")
 
-    # Systems & Resume (RepNeXt StarNet/MogaNet uses model_ema=False by default; pass --model-ema to enable!)
-    parser.add_argument("--model-ema", action="store_true", help="Enable ModelEMA (RepNeXt StarNet default=False; RepViT=True)")
+    # Systems & Resume
+    parser.add_argument("--model-ema", action="store_true", help="Enable ModelEMA (default=False)")
     parser.add_argument("--ema-decay", type=float, default=0.9999)
     parser.add_argument("--no-ema", action="store_true", help="Explicitly disable ModelEMA (default)")
     parser.add_argument("--amp", action="store_true")
@@ -321,7 +321,7 @@ def main() -> None:
     parser.add_argument("--plot-interval", type=int, default=10)
     parser.add_argument("--resume", type=str, default="")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v102_repnext_pico")
+    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v102_pico")
     args = parser.parse_args()
 
     device = select_device(args.device)
@@ -337,7 +337,7 @@ def main() -> None:
     grad_accum = max(1, args.grad_accum)
     eff_bs = args.batch_size * grad_accum
 
-    # Dataset & Exact RepNeXt / timm Augmentation Pipeline
+    # Dataset & timm ImageNet Augmentation Pipeline
     use_shards = bool(args.shards_dir) and args.dataset == "imagenet"
     use_timm_aug = (args.dataset == "imagenet") and (not args.gpu_rrc)
     train_tf = None
@@ -345,7 +345,7 @@ def main() -> None:
     train_tf_name = "synthetic"
     val_tf_name = "synthetic"
     if use_timm_aug:
-        train_tf, train_tf_name = build_repnext_transform(
+        train_tf, train_tf_name = build_imagenet_transform(
             img_size=args.img_size,
             is_train=True,
             no_aug=args.no_aug,
@@ -363,7 +363,7 @@ def main() -> None:
             crop_pct=args.crop_pct,
             three_augment=args.three_augment,
         )
-        val_tf, val_tf_name = build_repnext_transform(
+        val_tf, val_tf_name = build_imagenet_transform(
             img_size=args.img_size,
             is_train=False,
             eval_interpolation=args.eval_interpolation,
@@ -492,7 +492,7 @@ def main() -> None:
 
     use_channels_last = (not args.no_channels_last) and device.type == "cuda"
 
-    # Resolve RepNeXt Distillation Mode: Online Teacher (e.g. regnety_160) OR Fast Offline Shards!
+    # Resolve Dual-Head Distillation Mode: Online Teacher (e.g. regnety_160) OR Fast Offline Shards!
     has_online_teacher = (
         bool(args.teacher_model.strip())
         and args.distillation_type != "none"
@@ -526,7 +526,7 @@ def main() -> None:
     ema = ModelEMA(model, decay=args.ema_decay) if use_ema else None
 
     eff_label_smoothing = max(0.0, float(args.smoothing))
-    mixup_fn = RepNeXtMixup(
+    mixup_fn = LagNetMixup(
         mixup_alpha=args.mixup,
         cutmix_alpha=args.cutmix,
         cutmix_minmax=tuple(args.cutmix_minmax) if args.cutmix_minmax else None,
@@ -558,7 +558,7 @@ def main() -> None:
         fused=use_fused,
     )
 
-    # Exact timm/RepNeXt schedule: ``args.epochs`` cosine + ``args.lr_cooldown_epochs`` extra flat min_lr epochs!
+    # Cosine schedule: ``args.epochs`` cosine + ``args.lr_cooldown_epochs`` extra flat min_lr epochs!
     total_epochs = args.epochs + max(0, args.lr_cooldown_epochs)
     opt_steps_per_epoch = max(1, num_batches // grad_accum)
     cosine_opt_steps = max(1, args.epochs * opt_steps_per_epoch)
@@ -709,7 +709,7 @@ def main() -> None:
     tot_params = model.total_parameter_count()
     param_tag = f"fused={inf_params:,d}" + (f" (train={tot_params:,d})" if tot_params != inf_params else "")
     hdr_msg = (
-        f"Training LagNet v10.2 x RepNeXt ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"Training LagNet v10.2 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| {param_tag} | GFLOPs={init_gflops:.3f} | img={args.img_size} (crop_pct={args.crop_pct}) "
         f"| bs={eff_bs} | ep={args.epochs}+{args.lr_cooldown_epochs} | lr={args.lr:.2e} (w={args.warmup_epochs},min={args.min_lr:.0e}) "
         f"| wd={args.weight_decay} | clip={clip_tag} | EMA={'ON:' + str(args.ema_decay) if use_ema else 'OFF'} "
@@ -738,9 +738,9 @@ def main() -> None:
         elif in_lr_cooldown:
             phase_name = "LR_COOLDOWN"
         else:
-            phase_name = "REPNEXT_MATURATION"
+            phase_name = "CERTAINTY_MATURATION"
 
-        # Exact RepNeXt mixup_off_epoch mechanism (moganet_train.py:748-752)
+        # Disable MixUp/CutMix after mixup_off_epoch if requested
         mixup_fn.mixup_enabled = not (in_clean_cooldown or (args.mixup_off_epoch > 0 and epoch >= args.mixup_off_epoch))
 
         if in_clean_cooldown:

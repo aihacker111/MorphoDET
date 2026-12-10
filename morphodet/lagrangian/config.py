@@ -67,7 +67,7 @@ class LagNetConfig:
     min_halt_ticks: int = 2  # Earliest tick for certainty-driven halting
     cert_halt_thresh: float = 0.78  # Default biological certainty threshold tau_cert
 
-    # 3. Regularization & RepNeXt Dual-Head Distillation
+    # 3. Regularization & Dual-Head Distillation
     drop_rate: float = 0.05
     drop_path: float = 0.04
     distillation: bool = False

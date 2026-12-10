@@ -479,7 +479,7 @@ class ShardedImageNetDataset(IterableDataset):
         self.fast_io = bool(fast_io)
         self.gpu_rrc = bool(gpu_rrc) and bool(return_uint8) and (self.transform is None)
         if not self.is_train and self.gpu_rrc:
-            # Match exact eval_crop_pct (e.g. RepNeXt crop_pct=0.9 -> 248 -> center crop 224)
+            # Match exact eval_crop_pct (e.g. crop_pct=0.9 -> 248 -> center crop 224)
             eval_scale_sz = int(math.floor(self.img_size / max(self.eval_crop_pct, 0.1)))
             self.gpu_src_size = max(self.img_size, eval_scale_sz)
         else:
@@ -699,7 +699,7 @@ def mixup_cutmix_batch(
 ):
     """GPU-native Mixup / CutMix producing smooth soft targets ``[B, num_classes]``.
 
-    Matches ``timm.data.mixup.Mixup`` used by RepNeXt (default: ``mixup=0.8, cutmix=0.2,
+    Matches ``timm.data.mixup.Mixup`` (default: ``mixup=0.8, cutmix=0.2,
     prob=1.0, switch_prob=0.5, label_smoothing=0.1``). When ``return_mix_params=True``, also
     returns ``(lam, perm)`` so offline Top-K teacher targets can be blended identically!
     """
@@ -1040,7 +1040,7 @@ class GPUImageNetAugmenter(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 1:1 RepNeXt / timm Augmentation & Mixup Pipeline (timm.data.create_transform + Mixup)
+# LagNet / timm ImageNet Augmentation & Mixup Pipeline (timm.data.create_transform + Mixup)
 # ---------------------------------------------------------------------------
 
 _TIMM_RAND_INCREASING_OPS = (
@@ -1093,7 +1093,7 @@ def _pil_interp_from_name(name: str):
 
 
 class _PILSolarize:
-    """Picklable PIL Solarization matching RepNeXt/data/threeaugment.py."""
+    """Picklable PIL Solarization for ThreeAugment."""
 
     def __init__(self, threshold: int = 128) -> None:
         self.threshold = int(threshold)
@@ -1103,7 +1103,7 @@ class _PILSolarize:
 
 
 class _PILGaussianBlur:
-    """Picklable PIL GaussianBlur matching RepNeXt/data/threeaugment.py."""
+    """Picklable PIL GaussianBlur for ThreeAugment."""
 
     def __init__(self, radius_min: float = 0.1, radius_max: float = 2.0) -> None:
         self.radius_min = float(radius_min)
@@ -1114,14 +1114,14 @@ class _PILGaussianBlur:
 
 
 class _PILGrayscale3:
-    """Picklable 3-channel PIL Grayscale matching RepNeXt/data/threeaugment.py."""
+    """Picklable 3-channel PIL Grayscale for ThreeAugment."""
 
     def __call__(self, img: Image.Image) -> Image.Image:
         return img.convert("L").convert("RGB")
 
 
 class _PILThreeAugChoice:
-    """Picklable RandomChoice([Grayscale, Solarize, GaussianBlur]) matching RepNeXt ThreeAugment."""
+    """Picklable RandomChoice([Grayscale, Solarize, GaussianBlur]) for ThreeAugment."""
 
     def __init__(self) -> None:
         self.ops = (_PILGrayscale3(), _PILSolarize(128), _PILGaussianBlur(0.1, 2.0))
@@ -1200,7 +1200,7 @@ class _PILRandAugmentCompat:
         return img
 
 
-class _PILRepNeXtTransform:
+class _PILImageNetTransform:
     """Picklable pure-PIL fallback matching timm.data.create_transform (used ONLY if timm/torchvision unavailable)."""
 
     def __init__(
@@ -1332,7 +1332,7 @@ class _PILRepNeXtTransform:
         return tensor
 
 
-def build_repnext_transform(
+def build_imagenet_transform(
     img_size: int = 224,
     is_train: bool = True,
     no_aug: bool = False,
@@ -1350,7 +1350,7 @@ def build_repnext_transform(
     crop_pct: float = 0.90,
     three_augment: bool = False,
 ) -> Tuple[Callable[[Image.Image], torch.Tensor], str]:
-    """Build EXACT 1:1 RepNeXt/timm train & eval transform pipeline.
+    """Build LagNet / timm train & eval ImageNet transform pipeline.
 
     Calls ``timm.data.create_transform(...)`` directly (exact ``rand-m9-mstd0.5-inc1``,
     ``RandomResizedCropAndInterpolation``, ``RandomErasing(reprob, remode, recount)``,
@@ -1416,7 +1416,7 @@ def build_repnext_transform(
         )
         return tf_val, f"timm.eval(crop_pct={crop_pct:g},{eval_interpolation})"
     except Exception:
-        tf_fb = _PILRepNeXtTransform(
+        tf_fb = _PILImageNetTransform(
             img_size=img_size,
             is_train=is_train,
             no_aug=no_aug,
@@ -1481,8 +1481,8 @@ def _timm_cutmix_bbox_and_lam(
     return (yl, yu, xl, xu), float(lam)
 
 
-class RepNeXtMixup:
-    """Exact 1:1 implementation of ``timm.data.Mixup`` used in ``suous/RepNeXt`` (``batch`` / ``pair`` / ``elem``).
+class LagNetMixup:
+    """Exact ``timm.data.Mixup`` implementation for LagNet (``batch`` / ``pair`` / ``elem``).
 
     Preserves exact ``timm`` pairing (``x.flip(0)`` across all 3 modes!), ``cutmix_minmax``,
     ``correct_lam=True``, and ``mixup_target`` smoothing — while ALSO returning ``(lam, flip_perm)``
@@ -1622,7 +1622,7 @@ class RepNeXtMixup:
             used_mix = bool(np.any(lam_full != 1.0))
             return x_out, self._mix_target(target, lam_t), used_mix, lam_t, (flip_perm if used_mix else None)
 
-        # mode == "batch" (default in RepNeXt!)
+        # mode == "batch" (default)
         lam_b, use_cutmix_b = self._params_per_batch()
         if lam_b == 1.0:
             return x_out, self._mix_target(target, 1.0), False, 1.0, None

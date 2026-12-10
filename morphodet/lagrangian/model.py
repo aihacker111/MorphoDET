@@ -28,7 +28,7 @@ from morphodet.models.agents import CompetitiveHunterAgents
 
 
 class NormLinear(nn.Module):
-    """RepNeXt-style BatchNorm1d + Linear readout head that algebraically fuses into 1 nn.Linear at deploy."""
+    """BatchNorm1d + Linear readout head that algebraically fuses into 1 nn.Linear at deploy."""
 
     def __init__(self, in_channels: int, out_channels: int, bias: bool = True, std: float = 0.02) -> None:
         super().__init__()
@@ -94,8 +94,8 @@ class NormLinear(nn.Module):
         return m
 
 
-class RepNeXtClassifier(nn.Module):
-    """RepNeXt Dual-Head Distillation Classifier (``head`` + ``head_dist`` -> fuses into 1 Linear at deploy).
+class LagNetClassifier(nn.Module):
+    """LagNet Dual-Head Distillation Classifier (``head`` + ``head_dist`` -> fuses into 1 Linear at deploy).
 
     During training with ``distillation=True``:
       - ``head`` learns supervised MixUp/CutMix soft targets (zero conflict with distillation!).
@@ -187,9 +187,9 @@ class LagNet(nn.Module):
         # Organ 3: Lean Executive Brain (16 Grid-Cell Columns + Foreground-Gershgorin Delta-Hebb M^(t))
         self.core = LagrangianBlock(cfg)
 
-        # RepNeXt Full-Rank Dual-Head Classifier (NormLinear head + optional head_dist -> fuses to 1 Linear!)
+        # Full-Rank Dual-Head Classifier (NormLinear head + optional head_dist -> fuses to 1 Linear!)
         readout_dim = cfg.readout_dim
-        self.classifier: nn.Module = RepNeXtClassifier(
+        self.classifier: nn.Module = LagNetClassifier(
             dim=readout_dim,
             num_classes=num_classes,
             distillation=self.distillation,
@@ -202,7 +202,7 @@ class LagNet(nn.Module):
         update_bn: bool = True,
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
         """Decode full-rank wide dual-stream percept [B, v5_dim + D_col + S] -> class logits (or dual logits)."""
-        if isinstance(self.classifier, RepNeXtClassifier):
+        if isinstance(self.classifier, LagNetClassifier):
             return self.classifier(percept, update_bn=update_bn)
         return self.classifier(percept)
 
@@ -507,8 +507,8 @@ class LagNet(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
     def inference_parameter_count(self) -> int:
-        """Exact parameter count after algebraic fusion of RepNeXt NormLinear + Dual-Head -> 1 Linear."""
-        if isinstance(self.classifier, RepNeXtClassifier) and self.num_classes > 0:
+        """Exact parameter count after algebraic fusion of LagNetClassifier (NormLinear + Dual-Head) -> 1 Linear."""
+        if isinstance(self.classifier, LagNetClassifier) and self.num_classes > 0:
             return self.backbone_parameter_count() + self.config.readout_dim * self.num_classes + self.num_classes
         return self.total_parameter_count()
 
@@ -549,8 +549,8 @@ class LagNet(nn.Module):
 
     @torch.no_grad()
     def reparameterize(self) -> None:
-        """Algebraically fuse RepNeXt NormLinear + Dual-Head (head + head_dist) into ONE nn.Linear."""
-        if isinstance(self.classifier, RepNeXtClassifier):
+        """Algebraically fuse LagNetClassifier (NormLinear + Dual-Head) into ONE nn.Linear."""
+        if isinstance(self.classifier, LagNetClassifier):
             self.classifier = self.classifier.fuse()
             self.distillation = False
 
@@ -667,7 +667,5 @@ class LagNetDetector(nn.Module):
 
     @torch.no_grad()
     def reparameterize(self) -> None:
-        """Algebraically fuse RepNeXt NormLinear + Dual-Head (head + head_dist) into ONE nn.Linear."""
-        if isinstance(self.classifier, RepNeXtClassifier):
-            self.classifier = self.classifier.fuse()
-            self.distillation = False
+        """Reparameterize LagNet backbone readout cleanly for deployment."""
+        self.backbone.reparameterize()

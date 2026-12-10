@@ -1,16 +1,16 @@
-"""Calibrated Certainty-Driven Self-Paced Objective with RepNeXt Dual-Head Hard/Soft Distillation (LagNet v10.2).
+"""Calibrated Certainty-Driven Self-Paced Objective with Dual-Head Hard/Soft Distillation (LagNet v10.2).
 
 Key mathematical properties:
   1. Final-Focused Certainty-Driven Self-Paced Loss across biological ticks:
        L_task = 0.55*L(T) + 0.18*L(t_best) + 0.18*L(t_cert) + 0.09*L_anytime
-  2. RepNeXt / DeiT Dual-Head Distillation (``head`` + ``head_dist`` -> fuses into 1 Linear at deploy):
+  2. Dual-Head Distillation (``LagNetClassifier``: ``head`` + ``head_dist`` -> fuses into 1 Linear at deploy):
        - ``head`` learns supervised MixUp/CutMix SoftTargetCE (or LabelSmoothingCE).
        - ``head_dist`` learns teacher supervision via EITHER:
-           * Online teacher (e.g. ``regnety_160``): exact RepNeXt ``hard`` CE(argmax) or ``soft`` KL.
+           * Online teacher (e.g. ``regnety_160``): hard CE(argmax) or soft KL.
            * Fast Offline Top-K Shards (0% GPU teacher compute, 100% MixUp/CutMix compatible!):
              - ``hard``: ``lam * CE(head_dist, idx_a[:, 0]) + (1 - lam) * CE(head_dist, idx_b[:, 0])``
              - ``soft``: exact linear-blended Truncation-Free Sparse DKD (Top-K KL + Non-Target NCKD)
-       - Combined: ``(1 - alpha) * L_base(head) + alpha * L_dist(head_dist)`` (RepNeXt default ``alpha=0.5``).
+       - Combined: ``(1 - alpha) * L_base(head) + alpha * L_dist(head_dist)`` (default ``alpha=0.5``).
   3. Trans-Saccadic Delta-Hebbian expectation loss ``L_ts`` strictly on true saccades (t >= 1).
 """
 
@@ -86,7 +86,7 @@ def sparse_kd_loss(
 
 
 class LagNetLoss(nn.Module):
-    """Calibrated Certainty-Driven Self-Paced Loss with RepNeXt Dual-Head Hard/Soft Distillation."""
+    """Calibrated Certainty-Driven Self-Paced Loss with Dual-Head Hard/Soft Distillation."""
 
     def __init__(
         self,
@@ -185,7 +185,7 @@ class LagNetLoss(nn.Module):
             if has_online:
                 assert teacher_logits is not None
                 if self.distillation_type == "hard":
-                    # Exact RepNeXt / DeiT hard distillation on online teacher argmax!
+                    # Hard distillation on online teacher argmax!
                     t_top1 = teacher_logits.argmax(dim=-1)
                     t_top1_bt = t_top1.unsqueeze(1).expand(-1, t_steps).reshape(b * t_steps)
                     kd_mat = F.cross_entropy(kd_logits_bt, t_top1_bt, reduction="none").view(b, t_steps)
@@ -204,7 +204,7 @@ class LagNetLoss(nn.Module):
                 t_val_f = teacher_val.float()  # [B, K_t] (accepts compact fp16 directly on GPU!)
 
                 if self.distillation_type == "hard":
-                    # Exact RepNeXt hard distillation over offline shards (100% MixUp/CutMix compatible!)
+                    # Hard distillation over offline shards (100% MixUp/CutMix compatible!)
                     t_top1_a = t_idx_l[:, 0]
                     t_a_bt = t_top1_a.unsqueeze(1).expand(-1, t_steps).reshape(b * t_steps)
                     kd_a = F.cross_entropy(kd_logits_bt, t_a_bt, reduction="none").view(b, t_steps)

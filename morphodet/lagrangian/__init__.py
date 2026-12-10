@@ -10,7 +10,7 @@ from morphodet.lagrangian.losses import (
     sparse_kd_loss_per_sample,
     sparse_nckd_loss_per_sample,
 )
-from morphodet.lagrangian.model import LagNet, LagNetDetector, NormLinear, RepNeXtClassifier
+from morphodet.lagrangian.model import LagNet, LagNetClassifier, LagNetDetector, NormLinear
 from morphodet.lagrangian.particles import (
     LagrangianBlock,
     NeuronLevelTemporalCells,
@@ -32,9 +32,9 @@ __all__ = [
     "ConnectomeGenome",
     "BaldwinConnectomeEvolver",
     "LagNet",
+    "LagNetClassifier",
     "LagNetDetector",
     "NormLinear",
-    "RepNeXtClassifier",
     "LagNetLoss",
     "soft_cross_entropy",
     "sparse_kd_loss",
