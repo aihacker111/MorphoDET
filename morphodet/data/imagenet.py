@@ -451,6 +451,7 @@ class ShardedImageNetDataset(IterableDataset):
         gpu_rrc: bool = False,
         gpu_src_size: int = 256,
         compact_kd: bool = True,
+        load_offline_kd: bool = True,
     ) -> None:
         super().__init__()
         self.split_dir = Path(shards_dir) / split
@@ -485,6 +486,7 @@ class ShardedImageNetDataset(IterableDataset):
         else:
             self.gpu_src_size = max(int(gpu_src_size), int(img_size))
         self.compact_kd = bool(compact_kd)
+        self.load_offline_kd = bool(load_offline_kd) and (self.top_k > 0)
         self.epoch = 0
         # Cross-process shared memory so persistent_workers=True ALWAYS sees live epoch & crop updates!
         self._shared_epoch = torch.zeros((), dtype=torch.int64).share_memory_()
@@ -492,7 +494,7 @@ class ShardedImageNetDataset(IterableDataset):
 
     @property
     def has_offline_logits(self) -> bool:
-        return self.top_k > 0
+        return self.load_offline_kd and self.top_k > 0
 
     @property
     def jpeg_backend(self) -> str:
@@ -573,11 +575,15 @@ class ShardedImageNetDataset(IterableDataset):
             jpg_bytes = raw[pos : pos + jpg_len]
             pos += jpg_len
             if top_k > 0:
-                t_idx_b = raw[pos : pos + idx_bytes_len]
-                pos += idx_bytes_len
-                t_val_b = raw[pos : pos + val_bytes_len]
-                pos += val_bytes_len
-                yield label, jpg_bytes, t_idx_b, t_val_b
+                if self.load_offline_kd:
+                    t_idx_b = raw[pos : pos + idx_bytes_len]
+                    pos += idx_bytes_len
+                    t_val_b = raw[pos : pos + val_bytes_len]
+                    pos += val_bytes_len
+                    yield label, jpg_bytes, t_idx_b, t_val_b
+                else:
+                    pos += idx_bytes_len + val_bytes_len
+                    yield label, jpg_bytes, None, None
             else:
                 yield label, jpg_bytes, None, None
 

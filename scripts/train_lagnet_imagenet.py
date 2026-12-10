@@ -425,8 +425,9 @@ def main() -> None:
     parser.add_argument("--nckd-weight", type=float, default=0.0, help="Optional Sparse NCKD weight (only used when --distillation-type soft)")
     parser.add_argument("--nckd-temp", type=float, default=2.0, help="Temperature strictly inside Top-2..K sibling classes")
     parser.add_argument("--single-head", action="store_true", help="Disable LagNet dual distillation head (use single head only)")
-    parser.add_argument("--teacher-model", type=str, default="", help="Optional online timm teacher (e.g. convnext_base.fb_in22k_ft_in1k); empty = fast offline shards")
+    parser.add_argument("--teacher-model", type=str, default="", help="Online timm teacher (e.g. convnext_base.fb_in22k_ft_in1k); disables offline shard KD automatically")
     parser.add_argument("--teacher-path", type=str, default="", help="Optional local/URL teacher checkpoint (empty = auto-download timm pretrained weights)")
+    parser.add_argument("--no-offline-kd", action="store_true", help="Explicitly disable offline Top-K shard logits even when --teacher-model is empty")
 
     # Systems & Resume
     parser.add_argument("--model-ema", action="store_true", help="Enable ModelEMA (default=False)")
@@ -497,6 +498,12 @@ def main() -> None:
         train_ds = SyntheticImageNetDataset(num_samples=256, img_size=args.img_size, num_classes=num_classes, seed=42)
         val_ds = SyntheticImageNetDataset(num_samples=64, img_size=args.img_size, num_classes=num_classes, seed=99)
     elif use_shards:
+        want_offline_kd = (
+            (not bool(args.teacher_model.strip()))
+            and (not args.no_offline_kd)
+            and (args.distillation_type != "none")
+            and (args.distill_alpha > 0.0)
+        )
         train_ds = ShardedImageNetDataset(
             args.shards_dir,
             split="train",
@@ -510,6 +517,7 @@ def main() -> None:
             gpu_rrc=args.gpu_rrc,
             gpu_src_size=args.gpu_src_size,
             compact_kd=True,
+            load_offline_kd=want_offline_kd,
         )
         val_ds = ShardedImageNetDataset(
             args.shards_dir,
@@ -524,12 +532,14 @@ def main() -> None:
             gpu_rrc=args.gpu_rrc,
             gpu_src_size=args.gpu_src_size,
             compact_kd=True,
+            load_offline_kd=False,
         )
         num_classes = train_ds.num_classes
+        kd_shard_tag = f"ON(top_k={train_ds.top_k})" if want_offline_kd else "OFF"
         print(
             f"Loaded sequential shards from {args.shards_dir}: {len(train_ds):,d} train "
             f"({len(train_ds.shards)} shards) + {len(val_ds):,d} val ({len(val_ds.shards)} shards) "
-            f"| classes={num_classes} | top_k={train_ds.top_k} | crop_pct={args.crop_pct:.3f} "
+            f"| classes={num_classes} | offline_kd={kd_shard_tag} | crop_pct={args.crop_pct:.3f} "
             f"| IO={'fast-RAM' if args.fast_io else 'hdd-lock'} | TrainAug={train_ds.jpeg_backend} | ValAug={val_ds.jpeg_backend}",
             flush=True,
         )
@@ -941,8 +951,8 @@ def main() -> None:
                 images = images.to(memory_format=torch.channels_last)
 
             targets = batch[1].to(device, non_blocking=pin)
-            t_idx = batch[2].to(device, non_blocking=pin) if len(batch) == 4 else None
-            t_val = batch[3].to(device, non_blocking=pin) if len(batch) == 4 else None
+            t_idx = batch[2].to(device, non_blocking=pin) if (has_offline_kd and len(batch) == 4) else None
+            t_val = batch[3].to(device, non_blocking=pin) if (has_offline_kd and len(batch) == 4) else None
 
             images_in, targets_in, used_mix, mix_lam, mix_perm = mixup_fn.apply(images, targets)
             if use_channels_last:
