@@ -34,7 +34,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -222,14 +222,46 @@ def adaptive_clip_grad_(
             g_data.copy_(torch.where(g_norm > max_norm, clipped, g_data))
 
 
+class _OnlineTeacherWrapper(nn.Module):
+    """Wrap any timm online teacher with automatic input mean/std alignment (e.g. ImageNet -> CLIP)."""
+
+    def __init__(
+        self,
+        teacher: nn.Module,
+        teacher_mean: Tuple[float, float, float],
+        teacher_std: Tuple[float, float, float],
+    ) -> None:
+        super().__init__()
+        self.teacher = teacher
+        in_mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
+        in_std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
+        t_mean = torch.tensor(teacher_mean, dtype=torch.float32).view(1, 3, 1, 1)
+        t_std = torch.tensor(teacher_std, dtype=torch.float32).view(1, 3, 1, 1)
+        self.needs_renorm = bool(
+            (in_mean - t_mean).abs().max().item() > 1e-3 or (in_std - t_std).abs().max().item() > 1e-3
+        )
+        # x_t = (x * in_std + in_mean - t_mean) / t_std = x * scale + shift
+        scale = in_std / t_std.clamp(min=1e-6)
+        shift = (in_mean - t_mean) / t_std.clamp(min=1e-6)
+        self.register_buffer("renorm_scale", scale)
+        self.register_buffer("renorm_shift", shift)
+
+    @torch.no_grad()
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.needs_renorm:
+            x = x * self.renorm_scale.to(dtype=x.dtype) + self.renorm_shift.to(dtype=x.dtype)
+        return self.teacher(x)
+
+
 def load_online_teacher(
     teacher_model_name: str,
     teacher_path: str,
     num_classes: int,
     device: torch.device,
     use_channels_last: bool,
+    use_compile: bool = False,
 ) -> nn.Module:
-    """Load a live online distillation teacher (e.g. ``regnety_160``) via timm."""
+    """Load any live timm online teacher (e.g. ``convnext_base.fb_in22k_ft_in1k``, ``convnextv2_base``)."""
     try:
         from timm.models import create_model
     except Exception as exc:
@@ -242,7 +274,6 @@ def load_online_teacher(
         teacher_model_name,
         pretrained=use_pretrained,
         num_classes=num_classes,
-        global_pool="avg",
     )
     if teacher_path.strip():
         if teacher_path.startswith("http://") or teacher_path.startswith("https://"):
@@ -251,13 +282,29 @@ def load_online_teacher(
             ckpt = torch.load(teacher_path, map_location="cpu", weights_only=False)
         sd = ckpt.get("model") or ckpt.get("state_dict") or ckpt
         teacher.load_state_dict(sd, strict=True)
+
+    cfg_t = getattr(teacher, "pretrained_cfg", None) or getattr(teacher, "default_cfg", None) or {}
+    t_mean = tuple(float(v) for v in cfg_t.get("mean", (0.485, 0.456, 0.406)))
+    t_std = tuple(float(v) for v in cfg_t.get("std", (0.229, 0.224, 0.225)))
+
     teacher = teacher.to(device)
     if use_channels_last:
         teacher = teacher.to(memory_format=torch.channels_last)
     teacher.eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
-    return teacher
+
+    wrapper = _OnlineTeacherWrapper(teacher, teacher_mean=t_mean, teacher_std=t_std).to(device)
+    wrapper.eval()
+    t_params = sum(p.numel() for p in teacher.parameters())
+    print(
+        f"Loaded online teacher: {teacher_model_name} | params={t_params:,d} "
+        f"| renorm={'ON' if wrapper.needs_renorm else 'OFF'} | compile={'ON' if use_compile else 'OFF'}",
+        flush=True,
+    )
+    if use_compile and device.type == "cuda":
+        wrapper.teacher = torch.compile(wrapper.teacher, mode="default")
+    return wrapper
 
 
 def build_param_groups(
@@ -378,8 +425,8 @@ def main() -> None:
     parser.add_argument("--nckd-weight", type=float, default=0.0, help="Optional Sparse NCKD weight (only used when --distillation-type soft)")
     parser.add_argument("--nckd-temp", type=float, default=2.0, help="Temperature strictly inside Top-2..K sibling classes")
     parser.add_argument("--single-head", action="store_true", help="Disable LagNet dual distillation head (use single head only)")
-    parser.add_argument("--teacher-model", type=str, default="", help="Optional online timm teacher (e.g. regnety_160); empty = fast offline shards")
-    parser.add_argument("--teacher-path", type=str, default="", help="Teacher checkpoint URL/path (e.g. https://dl.fbaipublicfiles.com/deit/regnety_160-a5fe301d.pth)")
+    parser.add_argument("--teacher-model", type=str, default="", help="Optional online timm teacher (e.g. convnext_base.fb_in22k_ft_in1k); empty = fast offline shards")
+    parser.add_argument("--teacher-path", type=str, default="", help="Optional local/URL teacher checkpoint (empty = auto-download timm pretrained weights)")
 
     # Systems & Resume
     parser.add_argument("--model-ema", action="store_true", help="Enable ModelEMA (default=False)")
@@ -592,6 +639,7 @@ def main() -> None:
             num_classes=num_classes,
             device=device,
             use_channels_last=use_channels_last,
+            use_compile=(args.compile and device.type == "cuda"),
         )
 
     model = LagNet(config=cfg, num_classes=num_classes).to(device)
