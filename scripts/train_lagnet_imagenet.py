@@ -91,14 +91,88 @@ def render_bar(current: int, total: int, width: int = 20) -> str:
     return "[" + "█" * filled + "░" * (width - filled) + f"] {current}/{total}"
 
 
+class CosineEpochLRScheduler:
+    """Exact 1:1 implementation of ``timm.scheduler.CosineLRScheduler`` (``t_in_epochs=True``).
+
+    Matches ``create_scheduler(args, optimizer)`` bit-for-bit:
+      - Epoch ``t < warmup_epochs`` (0-indexed): linear ``warmup_lr + t * (base_lr - warmup_lr) / warmup_epochs``
+      - Epoch ``warmup_epochs <= t < epochs``: ``min_lr + 0.5 * (base_lr - min_lr) * (1 + cos(pi * t / epochs))``
+      - Epoch ``t >= epochs`` (cooldown): constant ``min_lr``
+    """
+
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        t_initial: int,
+        lr_min: float = 1e-5,
+        warmup_t: int = 5,
+        warmup_lr_init: float = 1e-6,
+        warmup_prefix: bool = False,
+        k_decay: float = 1.0,
+    ) -> None:
+        self.optimizer = optimizer
+        self.t_initial = max(1, int(t_initial))
+        self.lr_min = float(lr_min)
+        self.warmup_t = max(0, int(warmup_t))
+        self.warmup_lr_init = float(warmup_lr_init)
+        self.warmup_prefix = bool(warmup_prefix)
+        self.k_decay = float(k_decay)
+        self.base_values: List[float] = [float(g["lr"]) for g in optimizer.param_groups]
+        self.last_epoch: int = 0
+        if self.warmup_t > 0:
+            self.warmup_steps = [(v - self.warmup_lr_init) / float(self.warmup_t) for v in self.base_values]
+            self._update_groups([self.warmup_lr_init for _ in self.base_values])
+        else:
+            self.warmup_steps = [0.0 for _ in self.base_values]
+            self._update_groups(self.base_values)
+
+    def _update_groups(self, values: List[float]) -> None:
+        for group, val in zip(self.optimizer.param_groups, values):
+            group["lr"] = float(val)
+
+    def get_epoch_values(self, epoch: int) -> List[float]:
+        t = max(0, int(epoch))
+        if t < self.warmup_t:
+            return [self.warmup_lr_init + t * s for s in self.warmup_steps]
+        if self.warmup_prefix:
+            t = t - self.warmup_t
+        if t >= self.t_initial:
+            return [self.lr_min for _ in self.base_values]
+        cos_val = math.cos(math.pi * (float(t) ** self.k_decay) / (float(self.t_initial) ** self.k_decay))
+        return [self.lr_min + 0.5 * (v - self.lr_min) * (1.0 + cos_val) for v in self.base_values]
+
+    def step(self, epoch: int) -> None:
+        self.last_epoch = int(epoch)
+        self._update_groups(self.get_epoch_values(self.last_epoch))
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "t_initial": self.t_initial,
+            "lr_min": self.lr_min,
+            "warmup_t": self.warmup_t,
+            "warmup_lr_init": self.warmup_lr_init,
+            "warmup_prefix": self.warmup_prefix,
+            "k_decay": self.k_decay,
+            "base_values": list(self.base_values),
+            "last_epoch": self.last_epoch,
+        }
+
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        if "last_epoch" in state_dict:
+            self.last_epoch = int(state_dict["last_epoch"])
+            if "base_values" in state_dict and len(state_dict["base_values"]) == len(self.base_values):
+                self.base_values = [float(v) for v in state_dict["base_values"]]
+            self.step(self.last_epoch)
+
+
 def build_lr_lambda(
     warmup_steps: int,
     cosine_steps: int,
     base_lr: float,
-    warmup_lr: float = 1e-5,
-    min_lr: float = 1e-6,
+    warmup_lr: float = 1e-6,
+    min_lr: float = 1e-5,
 ):
-    """Exact timm cosine schedule: Linear warmup -> Cosine decay over ``cosine_steps`` -> flat ``min_lr`` cooldown."""
+    """Legacy step-wise warmup -> cosine decay -> flat ``min_lr`` helper (kept for compatibility)."""
     lr_safe = max(base_lr, 1e-12)
     w_ratio = max(0.0, min(1.0, warmup_lr / lr_safe))
     min_ratio = max(0.0, min(1.0, min_lr / lr_safe))
@@ -245,17 +319,18 @@ def main() -> None:
     parser.add_argument("--crop-pct", "--eval-crop-pct", dest="crop_pct", type=float, default=0.90, help="Validation center crop_pct (0.90 -> 248->224)")
     parser.add_argument("--num-classes", type=int, default=1000)
 
-    # Optimization & Schedule (AdamW + Cosine 300ep + 5ep warmup + 10ep cooldown)
+    # Optimization & Schedule (Exact timm CosineLRScheduler + Linear Batch Scaling: lr * eff_bs / 512)
     parser.add_argument("--epochs", type=int, default=300, help="Cosine schedule epochs (total run = epochs + lr_cooldown_epochs)")
-    parser.add_argument("--lr-cooldown-epochs", type=int, default=10, help="Extra cooldown epochs held at min_lr=1e-6")
+    parser.add_argument("--lr-cooldown-epochs", type=int, default=10, help="Extra cooldown epochs held at min_lr")
     parser.add_argument("--cooldown-epochs", type=int, default=0, help="Optional legacy final clean-aug epochs (0 = off)")
     parser.add_argument("--batch-size", type=int, default=1024)
     parser.add_argument("--grad-accum", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=3e-3)
+    parser.add_argument("--lr", type=float, default=1e-3, help="Base LR per 512 batch (auto-scaled: lr * eff_bs / lr_base_batch; set --lr-base-batch 0 for direct LR)")
+    parser.add_argument("--lr-base-batch", type=int, default=512, help="Linear LR scaling reference batch size (512 -> bs512=1e-3, bs1024=2e-3, bs2048=4e-3; 0 = no scaling)")
     parser.add_argument("--core-lr-scale", type=float, default=1.00, help="Weight-shared core.* LR mult (-1 = 1/sqrt(T))")
     parser.add_argument("--warmup-epochs", type=int, default=5)
-    parser.add_argument("--warmup-lr", type=float, default=1e-5)
-    parser.add_argument("--min-lr", type=float, default=1e-6)
+    parser.add_argument("--warmup-lr", type=float, default=1e-6)
+    parser.add_argument("--min-lr", type=float, default=1e-5)
     parser.add_argument("--weight-decay", type=float, default=0.025)
     parser.add_argument("--drop-rate", type=float, default=-1.0, help="Classifier dropout (-1 = preset)")
     parser.add_argument("--clip-mode", type=str, choices=["norm", "agc"], default="norm", help="Gradient clipping mode (norm | agc)")
@@ -551,27 +626,26 @@ def main() -> None:
 
     use_fused = device.type == "cuda"
     core_lr_scale = args.core_lr_scale if args.core_lr_scale > 0.0 else (1.0 / math.sqrt(max(1, cfg.num_ticks)))
+    # Linear batch-size LR scaling (main.py: args.lr * eff_bs / 512.0; pass --lr-base-batch 0 for direct LR!)
+    eff_lr = (args.lr * float(eff_bs) / float(args.lr_base_batch)) if args.lr_base_batch > 0 else float(args.lr)
     optimizer = torch.optim.AdamW(
-        build_param_groups(model, base_lr=args.lr, weight_decay=args.weight_decay, core_lr_scale=core_lr_scale),
-        lr=args.lr,
+        build_param_groups(model, base_lr=eff_lr, weight_decay=args.weight_decay, core_lr_scale=core_lr_scale),
+        lr=eff_lr,
         betas=(0.9, 0.999),
         fused=use_fused,
     )
 
-    # Cosine schedule: ``args.epochs`` cosine + ``args.lr_cooldown_epochs`` extra flat min_lr epochs!
+    # Exact timm CosineLRScheduler (stepped per epoch: ``epochs`` cosine + ``lr_cooldown_epochs`` at ``min_lr``)
     total_epochs = args.epochs + max(0, args.lr_cooldown_epochs)
     opt_steps_per_epoch = max(1, num_batches // grad_accum)
-    cosine_opt_steps = max(1, args.epochs * opt_steps_per_epoch)
-    warmup_steps = args.warmup_epochs * opt_steps_per_epoch
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
+    scheduler = CosineEpochLRScheduler(
         optimizer,
-        lr_lambda=build_lr_lambda(
-            warmup_steps=warmup_steps,
-            cosine_steps=cosine_opt_steps,
-            base_lr=args.lr,
-            warmup_lr=args.warmup_lr,
-            min_lr=args.min_lr,
-        ),
+        t_initial=args.epochs,
+        lr_min=args.min_lr,
+        warmup_t=args.warmup_epochs,
+        warmup_lr_init=args.warmup_lr,
+        warmup_prefix=False,
+        k_decay=1.0,
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
@@ -634,6 +708,7 @@ def main() -> None:
         if "scheduler_state_dict" in resume_ckpt:
             scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
         start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
+        scheduler.step(start_epoch - 1)
         global_step = int(resume_ckpt.get("global_step", (start_epoch - 1) * opt_steps_per_epoch))
         if ema is not None and "ema_state_dict" in resume_ckpt:
             ema_sd = {k.replace("_orig_mod.", ""): v for k, v in resume_ckpt["ema_state_dict"].items()}
@@ -708,10 +783,11 @@ def main() -> None:
     inf_params = model.inference_parameter_count()
     tot_params = model.total_parameter_count()
     param_tag = f"fused={inf_params:,d}" + (f" (train={tot_params:,d})" if tot_params != inf_params else "")
+    lr_tag = f"{eff_lr:.3e}" + (f" ({args.lr:g}*{eff_bs}/{args.lr_base_batch})" if args.lr_base_batch > 0 else " (direct)")
     hdr_msg = (
         f"Training LagNet v10.2 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| {param_tag} | GFLOPs={init_gflops:.3f} | img={args.img_size} (crop_pct={args.crop_pct}) "
-        f"| bs={eff_bs} | ep={args.epochs}+{args.lr_cooldown_epochs} | lr={args.lr:.2e} (w={args.warmup_epochs},min={args.min_lr:.0e}) "
+        f"| bs={eff_bs} | ep={args.epochs}+{args.lr_cooldown_epochs} | lr={lr_tag} (w={args.warmup_epochs}@{args.warmup_lr:.0e},min={args.min_lr:.0e}) "
         f"| wd={args.weight_decay} | clip={clip_tag} | EMA={'ON:' + str(args.ema_decay) if use_ema else 'OFF'} "
         f"| Mixup={args.mixup}/{args.cutmix}/p={args.mixup_prob}/{args.mixup_mode} | RE={args.reprob}:{args.remode}:{args.recount} "
         f"| Aug={aug_tag} | Distill={dist_tag} | TrainT={rh_tag} | Baldwin={ev_tag} "
@@ -831,7 +907,6 @@ def main() -> None:
                 else:
                     optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
-                scheduler.step()
                 global_step += 1
                 if ema is not None:
                     ema.update(model)
@@ -862,7 +937,7 @@ def main() -> None:
                     print(
                         f"\rEpoch {epoch:03d}/{total_epochs:03d} {bar} {rate:.1f}it/s "
                         f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
-                        f"lr={cur_lr:.2e} loss={avg_l:.4f} ts={avg_ts:.3f} cert={avg_c:.2f}\033[K",
+                        f"lr={cur_lr:.3e} loss={avg_l:.4f} ts={avg_ts:.3f} cert={avg_c:.2f}\033[K",
                         end="",
                         flush=True,
                     )
@@ -876,6 +951,9 @@ def main() -> None:
 
         train_loss = float(running_loss_t.item()) / max(actual_steps, 1)
         train_ts = float(running_ts_t.item()) / max(actual_steps, 1)
+        ep_lr = float(optimizer.param_groups[0]["lr"])
+        # Exact timm CosineLRScheduler: advance epoch LR for next epoch (epoch is 1-indexed -> next 0-indexed = epoch)
+        scheduler.step(epoch)
 
         # Validation + Diverse Multi-Batch Pool for Baldwin Connectome Evolution
         eval_model = ema.ema if ema is not None else model
@@ -983,7 +1061,6 @@ def main() -> None:
         dt = time.perf_counter() - t0
         done_ep = max(1, epoch - start_epoch + 1)
         rem_eta = ((time.perf_counter() - t_train_start) / done_ep) * max(0, total_epochs - epoch)
-        ep_lr = float(optimizer.param_groups[0]["lr"])
         ep_params = model.inference_parameter_count()
         is_new_best = val_top1 >= best_top1
         if is_new_best:
@@ -993,7 +1070,7 @@ def main() -> None:
         eol = "\033[K" if is_tty else ""
         ep_line = (
             f"Epoch {epoch:03d}/{total_epochs:03d} ({format_duration(dt)}, rem={format_duration(rem_eta)}) | "
-            f"lr={ep_lr:.2e} | loss={train_loss:.4f} | val_loss={val_loss:.4f} | "
+            f"lr={ep_lr:.3e} | loss={train_loss:.4f} | val_loss={val_loss:.4f} | "
             f"Top1={val_top1*100:.2f}% (t1={val_top1_t1*100:.1f}%, {think_gain*100:+.1f}%) | "
             f"Top5={val_top5*100:.2f}% | Best={best_top1*100:.2f}% | "
             f"cert={val_cert:.3f} | surp={val_surp:.3f} | E[T]={val_ticks:.2f} | "
