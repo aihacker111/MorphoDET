@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
-"""Train LagNet v10.1 (Reverse-Hierarchy Top-Down Dynamic Cortex x Time-Autonomous Equilibrium Brain) on ImageNet-1K.
+"""Train LagNet v10.2 with the full RepNeXt (StarNet/MogaNet) Training Framework on ImageNet-1K.
 
-Clean Two-Timescale Living Learning & Evolution:
-  1. Within-Lifetime Maturation (300 epochs):
-     - Calibrated Certainty-Driven Self-Paced Loss (0.50*L(T) + 0.20*L(t_best) + 0.20*L(t_cert) + 0.10*L_anytime)
-       with CE + Offline Top-100 KD + Delta-Hebbian trans-saccadic sharpness (t >= 1).
-     - NHWC ``channels_last`` + Flash SDPA + ``torch.compile`` + synchronized ``ModelEMA``.
-     - RepNeXt sqrt-scaled AdamW (lr=2e-3, wd=0.025, CoreLR=1.00x) + 15ep clean consolidation.
-  2. Generational Baldwin Sensory-Morphology Evolution (every 15 epochs <= Ep 180):
-     - Samples a diverse 512-image pool across validation batches (low-variance 1000-class selection).
-     - Evaluates P=16 non-differentiable Sensory-Morphology genomes (IOR, curiosity, scale-route,
-       NE decay spectrum, cert_thresh) on cached Retina features (<3s) with strict min-gain acceptance
-       and 100% dual sync into BOTH live ``model`` and ``ema.ema`` (zero torch.compile breaks!).
+1:1 Adaptation of ``suous/RepNeXt`` (``moganet_train.py`` + ``repnext_m0/m1_distill_args.yaml``):
+  1. RepNeXt Dual-Head Distillation (``RepNeXtClassifier``: ``NormLinear`` ``head`` + ``head_dist``):
+       - ``head`` learns supervised MixUp/CutMix SoftTargetCE (smoothing=0.1).
+       - ``head_dist`` learns sharp teacher supervision (``hard`` or ``soft``), compatible with BOTH:
+           * Live Online Teacher (``--teacher-model regnety_160 --teacher-path ...``)
+           * Fast Offline Top-K Shards (0% GPU teacher overhead, exact linear MixUp/CutMix blending!)
+       - At eval returns ``0.5 * (head + head_dist)`` and ``.reparameterize()`` algebraically fuses
+         both heads + BatchNorm1d into ONE single ``nn.Linear`` (strictly <= 2.50M params for pico!).
+  2. RepNeXt Augmentation & Eval Recipe:
+       - RandomResizedCrop ``scale=(0.08, 1.0)``, HFlip 0.5, ColorJitter 0.0
+       - RandAugment ``rand-m1-mstd0.5-inc1`` (``N=2, M=1.0, mstd=0.5``, geo ON)
+       - RandomErasing ``reprob=0.25, remode=pixel, recount=1``
+       - MixUp ``0.8`` + CutMix ``0.2`` (``prob=1.0, switch_prob=0.5, smoothing=0.1``)
+       - Validation ``crop_pct=0.9`` (resize short side to ``248``, center crop ``224``)
+  3. RepNeXt Optimizer & LR Schedule:
+       - AdamW (``lr=3e-3 @ bs=1024, wd=0.025, betas=(0.9, 0.999)``), optional Norm or AGC clipping
+       - Linear Warmup (5ep from ``1e-5``) -> Cosine Decay (300ep to ``1e-6``) -> Cooldown (+10ep at ``1e-6``)
+  4. Preserves LagNet v10.2 Superpowers:
+       - Time-Autonomous Random-Horizon ``TrainT=2,3,4``, Baldwin Sensory-Morphology Evolution,
+         Modular Per-Organ ``torch.compile``, and ``--fast-io --gpu-rrc`` high-throughput pipeline.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import math
 import os
@@ -24,7 +34,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import torch
 import torch.nn as nn
@@ -81,17 +91,16 @@ def render_bar(current: int, total: int, width: int = 20) -> str:
 
 def build_lr_lambda(
     warmup_steps: int,
-    total_steps: int,
+    cosine_steps: int,
     base_lr: float,
-    warmup_lr: float = 1e-6,
-    min_lr: float = 1e-5,
-    cooldown_steps: int = 0,
+    warmup_lr: float = 1e-5,
+    min_lr: float = 1e-6,
 ):
-    """Linear warmup -> cosine decay -> min_lr cooldown."""
+    """Exact timm/RepNeXt schedule: Linear warmup -> Cosine decay over ``cosine_steps`` -> flat ``min_lr`` cooldown."""
     lr_safe = max(base_lr, 1e-12)
     w_ratio = max(0.0, min(1.0, warmup_lr / lr_safe))
     min_ratio = max(0.0, min(1.0, min_lr / lr_safe))
-    decay_end = max(warmup_steps + 1, total_steps - max(0, cooldown_steps))
+    decay_end = max(warmup_steps + 1, cosine_steps)
 
     def _lr_scale(step: int) -> float:
         if warmup_steps > 0 and step < warmup_steps:
@@ -105,6 +114,74 @@ def build_lr_lambda(
         return min_ratio + (1.0 - min_ratio) * cosine
 
     return _lr_scale
+
+
+@torch.no_grad()
+def adaptive_clip_grad_(
+    model: nn.Module,
+    clip_factor: float = 0.02,
+    eps: float = 1e-3,
+    exclude_head: bool = True,
+) -> None:
+    """Exact timm/RepNeXt Adaptive Gradient Clipping (Brock et al., NFNets)."""
+    for name, p in model.named_parameters():
+        if p.grad is None:
+            continue
+        if exclude_head and name.startswith(LagNet._READOUT_PREFIXES):
+            continue
+        p_data = p.detach()
+        g_data = p.grad.detach()
+        if p_data.ndim <= 1:
+            p_norm = p_data.norm(2).clamp(min=eps)
+            g_norm = g_data.norm(2)
+            max_norm = p_norm * clip_factor
+            if g_norm > max_norm:
+                g_data.mul_(max_norm / g_norm.clamp(min=1e-6))
+        else:
+            dims = tuple(range(1, p_data.ndim))
+            p_norm = p_data.norm(2, dim=dims, keepdim=True).clamp(min=eps)
+            g_norm = g_data.norm(2, dim=dims, keepdim=True)
+            max_norm = p_norm * clip_factor
+            clipped = g_data * (max_norm / g_norm.clamp(min=1e-6))
+            g_data.copy_(torch.where(g_norm > max_norm, clipped, g_data))
+
+
+def load_online_teacher(
+    teacher_model_name: str,
+    teacher_path: str,
+    num_classes: int,
+    device: torch.device,
+    use_channels_last: bool,
+) -> nn.Module:
+    """Load a live RepNeXt/DeiT teacher (e.g. ``regnety_160``) via timm."""
+    try:
+        from timm.models import create_model
+    except Exception as exc:
+        raise RuntimeError(
+            f"--teacher-model {teacher_model_name!r} requires `timm` installed on this machine."
+        ) from exc
+
+    use_pretrained = not bool(teacher_path.strip())
+    teacher = create_model(
+        teacher_model_name,
+        pretrained=use_pretrained,
+        num_classes=num_classes,
+        global_pool="avg",
+    )
+    if teacher_path.strip():
+        if teacher_path.startswith("http://") or teacher_path.startswith("https://"):
+            ckpt = torch.hub.load_state_dict_from_url(teacher_path, map_location="cpu", check_hash=True)
+        else:
+            ckpt = torch.load(teacher_path, map_location="cpu", weights_only=False)
+        sd = ckpt.get("model") or ckpt.get("state_dict") or ckpt
+        teacher.load_state_dict(sd, strict=True)
+    teacher = teacher.to(device)
+    if use_channels_last:
+        teacher = teacher.to(memory_format=torch.channels_last)
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    return teacher
 
 
 def build_param_groups(
@@ -147,7 +224,9 @@ def build_param_groups(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train LagNet v10.2 (Reverse-Hierarchy Cortex + Mobile-MQA) on ImageNet-1K.")
+    parser = argparse.ArgumentParser(
+        description="Train LagNet v10.2 with the RepNeXt (StarNet/MogaNet) Training Framework on ImageNet-1K."
+    )
     parser.add_argument("--tier", type=str, choices=["pico", "nano", "small"], default="pico")
     parser.add_argument("--config-json", type=str, default="", help="Optional LagNetConfig JSON")
     parser.add_argument("--num-ticks", type=int, default=0, help="Override default biological ticks T (0 = preset)")
@@ -161,23 +240,25 @@ def main() -> None:
     parser.add_argument("--data-dir", type=str, default="data/imagenet")
     parser.add_argument("--shards-dir", type=str, default="", help="Sequential ImageNet .msh shards directory")
     parser.add_argument("--img-size", type=int, default=224)
+    parser.add_argument("--eval-crop-pct", type=float, default=0.9, help="Validation crop_pct (RepNeXt default=0.9 -> 248->224)")
     parser.add_argument("--num-classes", type=int, default=1000)
 
-    # Optimization & Schedule (RepNeXt sqrt-scaled AdamW for bs=512: 4e-3 * sqrt(512/2048) = 2e-3)
-    parser.add_argument("--epochs", type=int, default=300)
-    parser.add_argument("--cooldown-epochs", type=int, default=15, help="Final clean-aug consolidation epochs")
-    parser.add_argument("--batch-size", type=int, default=512)
+    # Optimization & Schedule (Exact RepNeXt M0/M1 StarNet/MogaNet Recipe: AdamW lr=3e-3 @ bs=1024, 300+10ep)
+    parser.add_argument("--epochs", type=int, default=300, help="Cosine schedule epochs (total run = epochs + lr_cooldown_epochs)")
+    parser.add_argument("--lr-cooldown-epochs", type=int, default=10, help="Extra RepNeXt cooldown epochs held at min_lr=1e-6")
+    parser.add_argument("--cooldown-epochs", type=int, default=0, help="Optional legacy final clean-aug epochs (0 = exact RepNeXt)")
+    parser.add_argument("--batch-size", type=int, default=1024)
     parser.add_argument("--grad-accum", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--lr", type=float, default=3e-3)
     parser.add_argument("--core-lr-scale", type=float, default=1.00, help="Weight-shared core.* LR mult (-1 = 1/sqrt(T))")
-    parser.add_argument("--warmup-epochs", type=int, default=3)
-    parser.add_argument("--warmup-lr", type=float, default=1e-6)
-    parser.add_argument("--min-lr", type=float, default=1e-5)
-    parser.add_argument("--lr-cooldown-epochs", type=int, default=10)
+    parser.add_argument("--warmup-epochs", type=int, default=5)
+    parser.add_argument("--warmup-lr", type=float, default=1e-5)
+    parser.add_argument("--min-lr", type=float, default=1e-6)
     parser.add_argument("--weight-decay", type=float, default=0.025)
     parser.add_argument("--drop-rate", type=float, default=-1.0, help="Classifier dropout (-1 = preset)")
-    parser.add_argument("--grad-clip", type=float, default=3.0)
-    parser.add_argument("--label-smoothing", type=float, default=-1.0, help="Label smoothing (-1 = 0.0 w/ KD else 0.1)")
+    parser.add_argument("--clip-mode", type=str, choices=["norm", "agc"], default="norm", help="Gradient clipping mode (norm | agc)")
+    parser.add_argument("--grad-clip", type=float, default=0.0, help="Grad clip threshold (0 = off like RepNeXt-M0; e.g. 5.0 norm or 0.02 agc)")
+    parser.add_argument("--label-smoothing", type=float, default=0.1, help="Label smoothing (RepNeXt default=0.1)")
 
     # Certainty-Driven Objective, Halting & Population-Based Baldwin Evolution
     parser.add_argument("--ts-weight", type=float, default=0.05, help="Delta-Hebbian trans-saccadic expectation weight")
@@ -188,30 +269,40 @@ def main() -> None:
     parser.add_argument("--baldwin-interval", type=int, default=15, help="Baldwin Sensory-Morphology Evolution interval in epochs (0 = off)")
     parser.add_argument("--baldwin-pop", type=int, default=16, help="Baldwin Sensory-Morphology population size P")
     parser.add_argument("--baldwin-until-epoch", type=int, default=180, help="Stop Baldwin evolution after this epoch")
-    parser.add_argument("--baldwin-samples", type=int, default=512, help="Diverse validation images pooled per Baldwin generation")
+    parser.add_argument("--baldwin-samples", type=int, default=1024, help="Diverse validation images pooled per Baldwin generation")
 
-    # Augmentation & Offline Top-K KD
+    # RepNeXt Augmentation & Dual-Head Distillation (Exact M0/M1 Distill Recipe!)
     parser.add_argument("--no-channels-last", action="store_true", help="Disable NHWC channels_last layout")
-    parser.add_argument("--mixup-alpha", type=float, default=0.2)
-    parser.add_argument("--cutmix-alpha", type=float, default=1.0)
-    parser.add_argument("--mixup-prob", type=float, default=-1.0, help="MixUp/CutMix prob (-1 = 0.0 w/ OfflineKD else 0.5)")
-    parser.add_argument("--crop-min-scale", type=float, default=0.35)
-    parser.add_argument("--color-jitter", type=float, default=0.0)
+    parser.add_argument("--mixup-alpha", type=float, default=0.8, help="MixUp Beta alpha (RepNeXt=0.8)")
+    parser.add_argument("--cutmix-alpha", type=float, default=0.2, help="CutMix Beta alpha (RepNeXt=0.2)")
+    parser.add_argument("--mixup-prob", type=float, default=1.0, help="MixUp/CutMix probability (RepNeXt=1.0)")
+    parser.add_argument("--mixup-switch-prob", type=float, default=0.5, help="Prob of switching from MixUp to CutMix (RepNeXt=0.5)")
+    parser.add_argument("--mixup-off-epoch", type=int, default=0, help="Disable MixUp/CutMix starting at this epoch (0 = never, RepNeXt default)")
+    parser.add_argument("--crop-min-scale", type=float, default=0.08, help="RRC min area scale (RepNeXt=0.08)")
+    parser.add_argument("--color-jitter", type=float, default=0.0, help="Color jitter strength (RepNeXt MogaNet=0.0)")
     parser.add_argument("--three-aug-prob", type=float, default=0.0)
-    parser.add_argument("--random-erase", type=float, default=0.0)
-    parser.add_argument("--rand-augment", action="store_true", help="Enable GPU-vectorized RandAugment")
-    parser.add_argument("--ra-num-ops", type=int, default=2)
-    parser.add_argument("--ra-magnitude", type=float, default=6.0)
-    parser.add_argument("--ra-mstd", type=float, default=0.5)
+    parser.add_argument("--random-erase", type=float, default=0.25, help="RandomErasing prob (RepNeXt=0.25)")
+    parser.add_argument("--re-mode", type=str, choices=["pixel", "const"], default="pixel", help="RandomErasing fill mode (RepNeXt=pixel)")
+    parser.add_argument("--re-count", type=int, default=1, help="RandomErasing max count (RepNeXt=1)")
+    parser.add_argument("--rand-augment", action="store_true", default=True, help="Enable GPU RandAugment (ON by default like RepNeXt)")
+    parser.add_argument("--no-rand-augment", action="store_true", help="Disable RandAugment")
+    parser.add_argument("--ra-num-ops", type=int, default=2, help="RandAugment ops N (RepNeXt=2)")
+    parser.add_argument("--ra-magnitude", type=float, default=1.0, help="RandAugment magnitude M (RepNeXt M0/M1=1.0 -> rand-m1-mstd0.5-inc1)")
+    parser.add_argument("--ra-mstd", type=float, default=0.5, help="RandAugment magnitude std (RepNeXt=0.5)")
     parser.add_argument("--ra-no-geo", action="store_true", help="Disable geometric Rotate/Shear/Translate inside RandAugment")
-    parser.add_argument("--distill-alpha", type=float, default=0.0, help="Offline Top-K KD weight (0 = pure labels)")
-    parser.add_argument("--distill-temp", type=float, default=1.0, help="Exact full-support Top-K KD temperature (keep 1.0 for Top-100 shards!)")
-    parser.add_argument("--nckd-weight", type=float, default=0.15, help="Truncation-free Non-Target Dark Knowledge weight inside Top-2..K")
-    parser.add_argument("--nckd-temp", type=float, default=2.0, help="Temperature strictly inside Top-2..K sibling classes (0 truncation error!)")
+    parser.add_argument("--distillation-type", type=str, choices=["hard", "soft", "none"], default="hard", help="RepNeXt distillation type (hard | soft | none)")
+    parser.add_argument("--distill-alpha", type=float, default=0.5, help="RepNeXt distillation weight alpha (default=0.5)")
+    parser.add_argument("--distill-temp", type=float, default=1.0, help="Soft distillation temperature tau (default=1.0)")
+    parser.add_argument("--nckd-weight", type=float, default=0.0, help="Optional Sparse NCKD weight (only used when --distillation-type soft)")
+    parser.add_argument("--nckd-temp", type=float, default=2.0, help="Temperature strictly inside Top-2..K sibling classes")
+    parser.add_argument("--single-head", action="store_true", help="Disable RepNeXt dual distillation head (use single head only)")
+    parser.add_argument("--teacher-model", type=str, default="", help="Optional online timm teacher (e.g. regnety_160); empty = fast offline shards")
+    parser.add_argument("--teacher-path", type=str, default="", help="Teacher checkpoint URL/path (e.g. https://dl.fbaipublicfiles.com/deit/regnety_160-a5fe301d.pth)")
 
-    # Systems & Resume
-    parser.add_argument("--ema-decay", type=float, default=0.999)
-    parser.add_argument("--no-ema", action="store_true")
+    # Systems & Resume (RepNeXt StarNet/MogaNet uses model_ema=False by default; pass --model-ema to enable!)
+    parser.add_argument("--model-ema", action="store_true", help="Enable ModelEMA (RepNeXt StarNet default=False; RepViT=True)")
+    parser.add_argument("--ema-decay", type=float, default=0.9999)
+    parser.add_argument("--no-ema", action="store_true", help="Explicitly disable ModelEMA (default)")
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--amp-dtype", type=str, choices=["bf16", "fp16"], default="bf16")
     parser.add_argument("--compile", action="store_true")
@@ -223,7 +314,7 @@ def main() -> None:
     parser.add_argument("--plot-interval", type=int, default=10)
     parser.add_argument("--resume", type=str, default="")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v102_pico")
+    parser.add_argument("--save-dir", type=str, default="outputs/lagnet_v102_repnext_pico")
     args = parser.parse_args()
 
     device = select_device(args.device)
@@ -263,6 +354,7 @@ def main() -> None:
             split="val",
             img_size=args.img_size,
             is_train=False,
+            eval_crop_pct=args.eval_crop_pct,
             return_uint8=True,
             fast_io=args.fast_io,
             gpu_rrc=args.gpu_rrc,
@@ -273,8 +365,8 @@ def main() -> None:
         print(
             f"Loaded sequential shards from {args.shards_dir}: {len(train_ds):,d} train "
             f"({len(train_ds.shards)} shards) + {len(val_ds):,d} val ({len(val_ds.shards)} shards) "
-            f"| classes={num_classes} | top_k={train_ds.top_k} | IO={'fast-RAM' if args.fast_io else 'hdd-lock'} "
-            f"| Decode={train_ds.jpeg_backend}",
+            f"| classes={num_classes} | top_k={train_ds.top_k} | crop_pct={args.eval_crop_pct:.3f} "
+            f"| IO={'fast-RAM' if args.fast_io else 'hdd-lock'} | Decode={train_ds.jpeg_backend}",
             flush=True,
         )
     else:
@@ -288,7 +380,13 @@ def main() -> None:
             random_erase_prob=0.0,
             return_uint8=True,
         )
-        val_ds = ImageFolderDataset(data_root / "val", img_size=args.img_size, is_train=False, return_uint8=True)
+        val_ds = ImageFolderDataset(
+            data_root / "val",
+            img_size=args.img_size,
+            is_train=False,
+            eval_crop_pct=args.eval_crop_pct,
+            return_uint8=True,
+        )
         num_classes = train_ds.num_classes
 
     nw = args.num_workers if device.type == "cuda" else 0
@@ -315,11 +413,13 @@ def main() -> None:
         num_val_batches = max(1, len(val_loader))
 
     use_gpu_aug = args.dataset == "imagenet"
-    ra_ops_active = args.ra_num_ops if args.rand_augment else 0
+    ra_ops_active = 0 if args.no_rand_augment else (args.ra_num_ops if args.rand_augment else 0)
     gpu_aug = GPUImageNetAugmenter(
         color_jitter=args.color_jitter,
         three_aug_prob=args.three_aug_prob,
         random_erase_prob=args.random_erase,
+        re_mode=args.re_mode,
+        re_count=args.re_count,
         ra_num_ops=ra_ops_active,
         ra_magnitude=args.ra_magnitude,
         ra_mstd=args.ra_mstd,
@@ -343,19 +443,48 @@ def main() -> None:
         cfg.drop_rate = args.drop_rate
 
     use_channels_last = (not args.no_channels_last) and device.type == "cuda"
+
+    # Resolve RepNeXt Distillation Mode: Online Teacher (e.g. regnety_160) OR Fast Offline Shards!
+    has_online_teacher = (
+        bool(args.teacher_model.strip())
+        and args.distillation_type != "none"
+        and args.distill_alpha > 0.0
+    )
+    has_offline_kd = (
+        (not has_online_teacher)
+        and bool(getattr(train_ds, "has_offline_logits", False))
+        and args.distillation_type != "none"
+        and args.distill_alpha > 0.0
+    )
+    has_distill = has_online_teacher or has_offline_kd
+    eff_distill_type = args.distillation_type if has_distill else "none"
+    if resume_ckpt is None:
+        cfg.distillation = bool(has_distill) and (not args.single_head)
+
+    online_teacher: Optional[nn.Module] = None
+    if has_online_teacher:
+        online_teacher = load_online_teacher(
+            teacher_model_name=args.teacher_model.strip(),
+            teacher_path=args.teacher_path.strip(),
+            num_classes=num_classes,
+            device=device,
+            use_channels_last=use_channels_last,
+        )
+
     model = LagNet(config=cfg, num_classes=num_classes).to(device)
     if use_channels_last:
         model = model.to(memory_format=torch.channels_last)
-    ema = None if args.no_ema else ModelEMA(model, decay=args.ema_decay)
+    use_ema = bool(args.model_ema) and (not args.no_ema)
+    ema = ModelEMA(model, decay=args.ema_decay) if use_ema else None
 
-    has_offline_kd = bool(getattr(train_ds, "has_offline_logits", False)) and args.distill_alpha > 0.0
-    eff_label_smoothing = (0.0 if has_offline_kd else 0.1) if args.label_smoothing < 0.0 else args.label_smoothing
+    eff_label_smoothing = max(0.0, float(args.label_smoothing))
     criterion = LagNetLoss(
         ts_weight=args.ts_weight,
         label_smoothing=eff_label_smoothing,
-        distill_alpha=args.distill_alpha if has_offline_kd else 0.0,
+        distill_alpha=args.distill_alpha if has_distill else 0.0,
         distill_temp=args.distill_temp,
-        nckd_weight=args.nckd_weight if has_offline_kd else 0.0,
+        distillation_type=eff_distill_type,
+        nckd_weight=args.nckd_weight if (has_offline_kd and eff_distill_type == "soft") else 0.0,
         nckd_temp=args.nckd_temp,
     ).to(device)
 
@@ -370,19 +499,19 @@ def main() -> None:
         fused=use_fused,
     )
 
+    # Exact timm/RepNeXt schedule: ``args.epochs`` cosine + ``args.lr_cooldown_epochs`` extra flat min_lr epochs!
+    total_epochs = args.epochs + max(0, args.lr_cooldown_epochs)
     opt_steps_per_epoch = max(1, num_batches // grad_accum)
-    total_opt_steps = max(1, args.epochs * opt_steps_per_epoch)
+    cosine_opt_steps = max(1, args.epochs * opt_steps_per_epoch)
     warmup_steps = args.warmup_epochs * opt_steps_per_epoch
-    lr_cooldown_steps = args.lr_cooldown_epochs * opt_steps_per_epoch
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
         lr_lambda=build_lr_lambda(
             warmup_steps=warmup_steps,
-            total_steps=total_opt_steps,
+            cosine_steps=cosine_opt_steps,
             base_lr=args.lr,
             warmup_lr=args.warmup_lr,
             min_lr=args.min_lr,
-            cooldown_steps=lr_cooldown_steps,
         ),
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
@@ -428,7 +557,7 @@ def main() -> None:
         try:
             from scripts.plot_training_report import generate_paper_plots
 
-            generate_paper_plots(save_dir=save_dir, total_epochs=args.epochs, cooldown_epochs=args.cooldown_epochs)
+            generate_paper_plots(save_dir=save_dir, total_epochs=total_epochs, cooldown_epochs=args.lr_cooldown_epochs)
         except Exception as exc:
             _append_log(f"[Plot Warning] Could not generate paper plots: {exc}")
 
@@ -459,8 +588,14 @@ def main() -> None:
         print(msg, flush=True)
         _append_log(msg)
 
-    # Measure GFLOPs BEFORE compiling organs so B=1 profiling never triggers an extra compile!
-    init_gflops = estimate_gflops(model, img_size=args.img_size, device=device)
+    # Measure EXACT deployed GFLOPs on fused inference readout BEFORE compiling organs!
+    if cfg.distillation:
+        prof_model = copy.deepcopy(model).eval()
+        prof_model.reparameterize()
+        init_gflops = estimate_gflops(prof_model, img_size=args.img_size, device=device)
+        del prof_model
+    else:
+        init_gflops = estimate_gflops(model, img_size=args.img_size, device=device)
 
     use_compile = args.compile and device.type == "cuda"
     if use_compile:
@@ -493,20 +628,38 @@ def main() -> None:
         tick_weights = None
     tick_rng = random.Random(42)
 
-    ra_tag = f"ON:N={ra_ops_active},M={args.ra_magnitude:.1f}" if ra_ops_active > 0 else "OFF"
+    ra_tag = (
+        f"rand-m{args.ra_magnitude:g}-mstd{args.ra_mstd:g}-N{ra_ops_active}{'-nogeo' if args.ra_no_geo else ''}"
+        if ra_ops_active > 0
+        else "OFF"
+    )
     ev_tag = (
         f"ON:P={args.baldwin_pop},N={args.baldwin_samples},every={args.baldwin_interval}<=Ep{args.baldwin_until_epoch}"
         if baldwin_evolver is not None
         else "OFF"
     )
     rh_tag = ",".join(str(x) for x in tick_choices) if tick_choices else f"fixed:{cfg.num_ticks}"
+    if has_online_teacher:
+        dist_tag = f"Online({args.teacher_model}):{eff_distill_type}@{args.distill_alpha}"
+    elif has_offline_kd:
+        dist_tag = f"Shards:{eff_distill_type}@{args.distill_alpha}" + (
+            f"+NCKD:{args.nckd_weight}" if (eff_distill_type == "soft" and args.nckd_weight > 0) else ""
+        )
+    else:
+        dist_tag = "OFF"
+    if cfg.distillation:
+        dist_tag += "[DualHead->Fused]"
+    clip_tag = f"{args.clip_mode}:{args.grad_clip}" if args.grad_clip > 0.0 else "OFF"
+    inf_params = model.inference_parameter_count()
+    tot_params = model.total_parameter_count()
+    param_tag = f"fused={inf_params:,d}" + (f" (train={tot_params:,d})" if tot_params != inf_params else "")
     hdr_msg = (
-        f"Training LagNet v10.2 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
-        f"| total={model.total_parameter_count():,d} | GFLOPs={init_gflops:.3f} "
-        f"| img={args.img_size} | bs={eff_bs} | classes={num_classes} "
-        f"| CoreLR={core_lr_scale:.2f}x | TrainT={rh_tag} | NHWC={'ON' if use_channels_last else 'OFF'} "
-        f"| OfflineKD={'ON:' + str(args.distill_alpha) + (f'+NCKD:{args.nckd_weight}' if args.nckd_weight > 0 else '') if has_offline_kd else 'OFF'} "
-        f"| RandAug={ra_tag} | Baldwin={ev_tag} "
+        f"Training LagNet v10.2 x RepNeXt ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
+        f"| {param_tag} | GFLOPs={init_gflops:.3f} | img={args.img_size} (crop_pct={args.eval_crop_pct}) "
+        f"| bs={eff_bs} | ep={args.epochs}+{args.lr_cooldown_epochs} | lr={args.lr:.2e} (w={args.warmup_epochs},min={args.min_lr:.0e}) "
+        f"| wd={args.weight_decay} | clip={clip_tag} | EMA={'ON:' + str(args.ema_decay) if use_ema else 'OFF'} "
+        f"| MixUp={args.mixup_alpha}/CutMix={args.cutmix_alpha}/p={args.mixup_prob} | RE={args.random_erase}:{args.re_mode} "
+        f"| RA={ra_tag} | Distill={dist_tag} | TrainT={rh_tag} | Baldwin={ev_tag} "
         f"| Compile={'ON:modular' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
         f"| {cfg.summary()}"
     )
@@ -516,17 +669,23 @@ def main() -> None:
 
     is_tty = sys.stdout.isatty()
     t_train_start = time.perf_counter()
-    cooldown_start = max(1, args.epochs - max(0, args.cooldown_epochs) + 1)
+    clean_cooldown_start = max(1, total_epochs - max(0, args.cooldown_epochs) + 1)
     cooldown_announced = False
 
-    for epoch in range(start_epoch, args.epochs + 1):
+    for epoch in range(start_epoch, total_epochs + 1):
         if isinstance(train_ds, ShardedImageNetDataset):
             train_ds.set_epoch(epoch)
 
-        in_cooldown = args.cooldown_epochs > 0 and epoch >= cooldown_start
-        phase_name = "CONSOLIDATION" if in_cooldown else "CERTAINTY_MATURATION"
+        in_clean_cooldown = args.cooldown_epochs > 0 and epoch >= clean_cooldown_start
+        in_lr_cooldown = epoch > args.epochs
+        if in_clean_cooldown:
+            phase_name = "CONSOLIDATION"
+        elif in_lr_cooldown:
+            phase_name = "LR_COOLDOWN"
+        else:
+            phase_name = "REPNEXT_MATURATION"
 
-        if in_cooldown:
+        if in_clean_cooldown:
             if hasattr(train_ds, "set_augment"):
                 train_ds.set_augment(color_jitter=0.0, random_erase_prob=0.0, crop_min_scale=0.50)
             gpu_aug.set_augment(
@@ -569,33 +728,40 @@ def main() -> None:
             t_idx = batch[2].to(device, non_blocking=pin) if len(batch) == 4 else None
             t_val = batch[3].to(device, non_blocking=pin) if len(batch) == 4 else None
 
-            default_mix = 0.0 if has_offline_kd else 0.5
-            base_mix_prob = default_mix if args.mixup_prob < 0.0 else args.mixup_prob
-            mix_prob = 0.0 if in_cooldown else base_mix_prob
-            images_in, targets_in, used_mix = mixup_cutmix_batch(
+            mix_off = in_clean_cooldown or (args.mixup_off_epoch > 0 and epoch >= args.mixup_off_epoch)
+            mix_prob = 0.0 if mix_off else max(0.0, float(args.mixup_prob))
+            images_in, targets_in, used_mix, mix_lam, mix_perm = mixup_cutmix_batch(
                 images,
                 targets,
                 num_classes=num_classes,
                 mixup_alpha=args.mixup_alpha,
                 cutmix_alpha=args.cutmix_alpha,
                 prob=mix_prob,
+                switch_prob=args.mixup_switch_prob,
                 label_smoothing=eff_label_smoothing,
+                return_mix_params=True,
             )
             if use_channels_last:
                 images_in = images_in.to(memory_format=torch.channels_last)
 
-            use_kd_step = has_offline_kd and (not used_mix)
             if tick_choices and step > 1:
                 step_ticks = tick_rng.choices(tick_choices, weights=tick_weights, k=1)[0]
             else:
                 step_ticks = cfg.num_ticks
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                teacher_logits = None
+                if online_teacher is not None:
+                    with torch.no_grad():
+                        teacher_logits = online_teacher(images_in)
                 lag_out = train_model(images_in, num_ticks=step_ticks, return_all=True)
                 loss_total, loss_parts = criterion(
                     lag_out,
                     targets_in,
-                    teacher_idx=t_idx if use_kd_step else None,
-                    teacher_val=t_val if use_kd_step else None,
+                    teacher_idx=t_idx if has_offline_kd else None,
+                    teacher_val=t_val if has_offline_kd else None,
+                    teacher_logits=teacher_logits,
+                    mix_lam=mix_lam if (has_offline_kd and used_mix) else None,
+                    mix_perm=mix_perm if (has_offline_kd and used_mix) else None,
                 )
                 loss_scaled = loss_total / float(grad_accum)
 
@@ -608,7 +774,10 @@ def main() -> None:
                 if use_scaler:
                     scaler.unscale_(optimizer)
                 if args.grad_clip > 0.0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                    if args.clip_mode == "agc":
+                        adaptive_clip_grad_(model, clip_factor=args.grad_clip, exclude_head=True)
+                    else:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 if use_scaler:
                     scaler.step(optimizer)
                     scaler.update()
@@ -644,7 +813,7 @@ def main() -> None:
                 if is_tty:
                     bar = render_bar(step, num_batches, width=20)
                     print(
-                        f"\rEpoch {epoch:03d}/{args.epochs:03d} {bar} {rate:.1f}it/s "
+                        f"\rEpoch {epoch:03d}/{total_epochs:03d} {bar} {rate:.1f}it/s "
                         f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
                         f"lr={cur_lr:.2e} loss={avg_l:.4f} ts={avg_ts:.3f} cert={avg_c:.2f}\033[K",
                         end="",
@@ -652,7 +821,7 @@ def main() -> None:
                     )
                 elif step == 1 or step % max(100, log_interval * 5) == 0 or step == num_batches:
                     print(
-                        f"Epoch {epoch:03d}/{args.epochs:03d} [{step}/{num_batches}] {rate:.1f}it/s "
+                        f"Epoch {epoch:03d}/{total_epochs:03d} [{step}/{num_batches}] {rate:.1f}it/s "
                         f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
                         f"loss={avg_l:.4f} ts={avg_ts:.3f} cert={avg_c:.2f}",
                         flush=True,
@@ -674,7 +843,8 @@ def main() -> None:
             and args.baldwin_interval > 0
             and epoch % args.baldwin_interval == 0
             and epoch <= args.baldwin_until_epoch
-            and not in_cooldown
+            and not in_clean_cooldown
+            and not in_lr_cooldown
         )
         evo_imgs_list: List[torch.Tensor] = []
         evo_tgts_list: List[torch.Tensor] = []
@@ -728,7 +898,7 @@ def main() -> None:
                 if is_tty and (vstep == 1 or vstep % val_log_interval == 0 or vstep == num_val_batches):
                     vbar = render_bar(vstep, num_val_batches, width=16)
                     print(
-                        f"\rEpoch {epoch:03d}/{args.epochs:03d} Val {vbar} Top1={100.0 * top1_c / max(tot_v, 1):.2f}%\033[K",
+                        f"\rEpoch {epoch:03d}/{total_epochs:03d} Val {vbar} Top1={100.0 * top1_c / max(tot_v, 1):.2f}%\033[K",
                         end="",
                         flush=True,
                     )
@@ -765,9 +935,9 @@ def main() -> None:
 
         dt = time.perf_counter() - t0
         done_ep = max(1, epoch - start_epoch + 1)
-        rem_eta = ((time.perf_counter() - t_train_start) / done_ep) * max(0, args.epochs - epoch)
+        rem_eta = ((time.perf_counter() - t_train_start) / done_ep) * max(0, total_epochs - epoch)
         ep_lr = float(optimizer.param_groups[0]["lr"])
-        ep_params = model.total_parameter_count()
+        ep_params = model.inference_parameter_count()
         is_new_best = val_top1 >= best_top1
         if is_new_best:
             best_top1 = val_top1
@@ -775,7 +945,7 @@ def main() -> None:
         prefix = "\r" if is_tty else ""
         eol = "\033[K" if is_tty else ""
         ep_line = (
-            f"Epoch {epoch:03d}/{args.epochs:03d} ({format_duration(dt)}, rem={format_duration(rem_eta)}) | "
+            f"Epoch {epoch:03d}/{total_epochs:03d} ({format_duration(dt)}, rem={format_duration(rem_eta)}) | "
             f"lr={ep_lr:.2e} | loss={train_loss:.4f} | val_loss={val_loss:.4f} | "
             f"Top1={val_top1*100:.2f}% (t1={val_top1_t1*100:.1f}%, {think_gain*100:+.1f}%) | "
             f"Top5={val_top5*100:.2f}% | Best={best_top1*100:.2f}% | "
@@ -814,6 +984,8 @@ def main() -> None:
             "global_step": global_step,
             "lagnet_config": cfg.to_dict(),
             "num_classes": num_classes,
+            "distillation_type": eff_distill_type,
+            "eval_crop_pct": args.eval_crop_pct,
             "val_top1": val_top1,
             "val_top1_t1": val_top1_t1,
             "val_top5": val_top5,
@@ -830,7 +1002,7 @@ def main() -> None:
             torch.save(ckpt_payload, save_dir / "best_lagnet.pt")
             (save_dir / "lagnet_config.json").write_text(cfg.to_json(), encoding="utf-8")
 
-        if args.plot_interval > 0 and (epoch % args.plot_interval == 0 or epoch == args.epochs):
+        if args.plot_interval > 0 and (epoch % args.plot_interval == 0 or epoch == total_epochs):
             _try_export_plots()
 
 

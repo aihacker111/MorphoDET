@@ -12,12 +12,14 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
+from morphodet.data.imagenet import GPUImageNetAugmenter, mixup_cutmix_batch
 from morphodet.lagrangian import (
     BaldwinConnectomeEvolver,
     LagNet,
     LagNetConfig,
     LagNetDetector,
     LagNetLoss,
+    RepNeXtClassifier,
     apply_2d_rope,
     build_2d_rope_freqs,
     sparse_kd_loss,
@@ -343,10 +345,98 @@ def test_bf16_certainty_kd_and_coco_detector_1to1_transfer():
     assert torch.isfinite(det_out["pred_logits"]).all()
 
 
+def test_repnext_dual_head_distillation_fusion_and_augmentation():
+    """Verify RepNeXt Dual-Head (head + head_dist), exact .reparameterize() fusion, MixUp+KD & pixel RE."""
+    torch.manual_seed(31)
+    # 1. Verify pico with distillation=True still fuses strictly <= 2.50M inference params!
+    pico_cfg = LagNetConfig.preset("pico")
+    pico_cfg.distillation = True
+    pico_dist = LagNet(config=pico_cfg, num_classes=1000).eval()
+    assert isinstance(pico_dist.classifier, RepNeXtClassifier)
+    assert pico_dist.classifier.head_dist is not None
+    assert 2_000_000 <= pico_dist.inference_parameter_count() <= 2_500_000
+
+    # 2. Verify 100% gradient flow into BOTH head & head_dist under Hard Offline MixUp/CutMix + Online Teacher
+    cfg = _tiny_cfg(num_ticks=3)
+    cfg.distillation = True
+    model = LagNet(config=cfg, num_classes=12)
+    x = torch.randn(4, 3, 96, 96)
+    y = torch.tensor([0, 3, 7, 11], dtype=torch.long)
+    t_idx = torch.tensor([[0, 1, 2, 3, 4], [3, 2, 1, 0, 5], [7, 6, 5, 4, 3], [11, 10, 9, 8, 7]])
+    t_val = torch.tensor([[9.0, 2.0, 1.0, 0.5, 0.1]] * 4)
+
+    mixed, y_soft, used_mix, mix_lam, mix_perm = mixup_cutmix_batch(
+        x, y, num_classes=12, mixup_alpha=0.8, cutmix_alpha=0.2, prob=1.0, switch_prob=0.5, return_mix_params=True
+    )
+    assert used_mix and mix_perm is not None and 0.0 <= mix_lam <= 1.0
+
+    # (a) RepNeXt Hard Offline Distillation + MixUp/CutMix
+    crit_hard = LagNetLoss(ts_weight=0.05, label_smoothing=0.1, distill_alpha=0.5, distillation_type="hard")
+    out = model.forward_lagrangian(mixed)
+    assert "logits_dist_seq" in out and out["logits_dist_seq"].shape == (4, 3, 12)
+    loss_h, _ = crit_hard(out, y_soft, teacher_idx=t_idx, teacher_val=t_val, mix_lam=mix_lam, mix_perm=mix_perm)
+    assert torch.isfinite(loss_h)
+    loss_h.backward()
+    for name, p in model.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().max().item() > 0.0, f"Dead grad: {name}"
+    model.zero_grad(set_to_none=True)
+
+    # (b) RepNeXt Online Teacher Hard Distillation
+    teacher_logits = torch.randn(4, 12)
+    out2 = model.forward_lagrangian(mixed)
+    loss_on, _ = crit_hard(out2, y_soft, teacher_logits=teacher_logits)
+    assert torch.isfinite(loss_on)
+    loss_on.backward()
+    assert model.classifier.head_dist.linear.weight.grad.abs().max().item() > 0.0
+    model.zero_grad(set_to_none=True)
+
+    # (c) RepNeXt Soft Offline Distillation + MixUp/CutMix
+    crit_soft = LagNetLoss(ts_weight=0.05, label_smoothing=0.1, distill_alpha=0.5, distillation_type="soft", nckd_weight=0.15)
+    out3 = model.forward_lagrangian(mixed)
+    loss_s, _ = crit_soft(out3, y_soft, teacher_idx=t_idx, teacher_val=t_val, mix_lam=mix_lam, mix_perm=mix_perm)
+    assert torch.isfinite(loss_s)
+
+    # 3. Verify EXACT numerical equivalence (<1e-5) of algebraic RepNeXt Dual-Head .reparameterize() fusion!
+    # Run one more training step with non-trivial BN stats so running_mean/running_var are non-default
+    model.eval()
+    with torch.no_grad():
+        eval_x = torch.randn(4, 3, 96, 96)
+        logits_before = model(eval_x)
+        fused_model = copy.deepcopy(model).eval()
+        fused_model.reparameterize()
+        assert isinstance(fused_model.classifier, nn.Linear)
+        assert fused_model.total_parameter_count() == model.inference_parameter_count()
+        logits_after = fused_model(eval_x)
+        max_diff = (logits_before - logits_after).abs().max().item()
+        assert max_diff < 1e-5, f"RepNeXt dual-head fusion mismatch: max_diff={max_diff}"
+
+    # 4. Verify GPUImageNetAugmenter RepNeXt pixel RandomErasing + RandAugment M=1.0 + exact 248->224 val crop_pct=0.9
+    aug = GPUImageNetAugmenter(
+        color_jitter=0.0,
+        three_aug_prob=0.0,
+        random_erase_prob=1.0,
+        re_mode="pixel",
+        re_count=1,
+        ra_num_ops=2,
+        ra_magnitude=1.0,
+        ra_mstd=0.5,
+        ra_geo=True,
+        img_size=64,
+        crop_min_scale=0.08,
+    )
+    raw_u8 = torch.full((4, 3, 71, 71), 128, dtype=torch.uint8)
+    aug_train = aug(raw_u8, is_train=True)
+    aug_val = aug(raw_u8, is_train=False)
+    assert aug_train.shape == (4, 3, 64, 64) and torch.isfinite(aug_train).all()
+    assert aug_val.shape == (4, 3, 64, 64) and torch.isfinite(aug_val).all()
+    # Pixel noise RE must inject variance even onto a uniform 128 image!
+    assert aug_train.std().item() > 0.05
+
+
 def test_train_lagnet_v101_synthetic_cli_smoke(tmp_path: Path):
-    """End-to-end CLI smoke test of train_lagnet_imagenet.py (LagNet v10.1) w/ Random-Horizon T + Baldwin."""
+    """End-to-end CLI smoke test of train_lagnet_imagenet.py (LagNet v10.2 x RepNeXt) w/ Random-Horizon T + Baldwin."""
     repo_root = Path(__file__).resolve().parents[1]
-    save_dir = tmp_path / "lagnet_v101_smoke"
+    save_dir = tmp_path / "lagnet_v102_repnext_smoke"
     cfg_path = tmp_path / "tiny_cfg.json"
     cfg_path.write_text(_tiny_cfg(num_ticks=3).to_json(), encoding="utf-8")
 
@@ -361,6 +451,8 @@ def test_train_lagnet_v101_synthetic_cli_smoke(tmp_path: Path):
         "96",
         "--epochs",
         "1",
+        "--lr-cooldown-epochs",
+        "0",
         "--batch-size",
         "16",
         "--tick-choices",

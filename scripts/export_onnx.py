@@ -64,6 +64,8 @@ def main() -> None:
         sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
         model.load_state_dict(sd, strict=True)
     model.eval()
+    if hasattr(model, "reparameterize"):
+        model.reparameterize()
 
     export_mod = model if args.mode == "cls" else _DetExportWrapper(model)  # type: ignore[arg-type]
     dummy = torch.randn(1, 3, img_size, img_size)

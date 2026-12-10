@@ -27,6 +27,124 @@ from morphodet.lagrangian.particles import LagrangianBlock
 from morphodet.models.agents import CompetitiveHunterAgents
 
 
+class NormLinear(nn.Module):
+    """RepNeXt-style BatchNorm1d + Linear readout head that algebraically fuses into 1 nn.Linear at deploy."""
+
+    def __init__(self, in_channels: int, out_channels: int, bias: bool = True, std: float = 0.02) -> None:
+        super().__init__()
+        self.norm = nn.BatchNorm1d(in_channels)
+        self.linear = nn.Linear(in_channels, out_channels, bias=bias)
+        nn.init.trunc_normal_(self.linear.weight, std=std)
+        if bias:
+            nn.init.zeros_(self.linear.bias)
+
+    def forward(self, x: torch.Tensor, update_bn: bool = True) -> torch.Tensor:
+        if self.training:
+            if x.shape[0] > 1:
+                if update_bn:
+                    x = self.norm(x)
+                else:
+                    # Early ticks use batch stats without contaminating Focus running_mean/running_var!
+                    x = F.batch_norm(
+                        x,
+                        None,
+                        None,
+                        self.norm.weight,
+                        self.norm.bias,
+                        training=True,
+                        momentum=0.0,
+                        eps=self.norm.eps,
+                    )
+            else:
+                x = F.batch_norm(
+                    x,
+                    self.norm.running_mean,
+                    self.norm.running_var,
+                    self.norm.weight,
+                    self.norm.bias,
+                    training=False,
+                    momentum=0.0,
+                    eps=self.norm.eps,
+                )
+        else:
+            x = self.norm(x)
+        return self.linear(x)
+
+    @torch.no_grad()
+    def fuse(self) -> nn.Linear:
+        """Exact algebraic fusion of BatchNorm1d + Linear -> single nn.Linear (0 extra inference cost)."""
+        norm = self.norm
+        linear = self.linear
+        w_bn = norm.weight.float() / torch.sqrt(norm.running_var.float() + norm.eps)
+        b_bn = norm.bias.float() - norm.running_mean.float() * w_bn
+        fused_w = linear.weight.float() * w_bn.unsqueeze(0)
+        if linear.bias is None:
+            fused_b = (linear.weight.float() @ b_bn.unsqueeze(1)).view(-1)
+        else:
+            fused_b = (linear.weight.float() @ b_bn.unsqueeze(1)).view(-1) + linear.bias.float()
+        m = nn.Linear(
+            fused_w.size(1),
+            fused_w.size(0),
+            bias=True,
+            device=linear.weight.device,
+            dtype=linear.weight.dtype,
+        )
+        m.weight.data.copy_(fused_w.to(dtype=linear.weight.dtype))
+        m.bias.data.copy_(fused_b.to(dtype=linear.weight.dtype))
+        return m
+
+
+class RepNeXtClassifier(nn.Module):
+    """RepNeXt Dual-Head Distillation Classifier (``head`` + ``head_dist`` -> fuses into 1 Linear at deploy).
+
+    During training with ``distillation=True``:
+      - ``head`` learns supervised MixUp/CutMix soft targets (zero conflict with distillation!).
+      - ``head_dist`` learns sharp Hard/Soft Teacher distillation.
+    At eval (or after ``.fuse()``):
+      - Returns exact ``0.5 * (head(x) + head_dist(x))``, collapsing to ONE single ``nn.Linear``!
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        num_classes: int,
+        distillation: bool = False,
+        drop: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.head_drop = nn.Dropout(p=drop) if drop > 0.0 else nn.Identity()
+        self.num_classes = int(num_classes)
+        self.distillation = bool(distillation)
+        self.head = NormLinear(dim, num_classes) if num_classes > 0 else nn.Identity()
+        self.head_dist = NormLinear(dim, num_classes) if (self.distillation and num_classes > 0) else None
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        update_bn: bool = True,
+    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
+        x = self.head_drop(x)
+        x1 = self.head(x, update_bn=update_bn) if isinstance(self.head, NormLinear) else self.head(x)
+        if self.head_dist is not None:
+            x2 = self.head_dist(x, update_bn=update_bn)
+            if self.training and self.distillation and not torch.jit.is_scripting():
+                return x1, x2
+            return 0.5 * (x1 + x2)
+        return x1
+
+    @torch.no_grad()
+    def fuse(self) -> nn.Module:
+        if self.num_classes <= 0:
+            return nn.Identity()
+        assert isinstance(self.head, NormLinear)
+        head = self.head.fuse()
+        if self.head_dist is not None:
+            head_dist = self.head_dist.fuse()
+            head.weight.data.add_(head_dist.weight.data).mul_(0.5)
+            head.bias.data.add_(head_dist.bias.data).mul_(0.5)
+        return head
+
+
 class LagNet(nn.Module):
     """Reverse-Hierarchy Top-Down Dynamic Cortex + Mobile-MQA x Time-Autonomous Equilibrium Brain (LagNet v10.2)."""
 
@@ -36,11 +154,13 @@ class LagNet(nn.Module):
         self,
         config: Optional[LagNetConfig] = None,
         num_classes: int = 1000,
+        distillation: Optional[bool] = None,
     ) -> None:
         super().__init__()
         self.config = config if config is not None else LagNetConfig.preset("pico")
         self.num_classes = num_classes
         cfg = self.config
+        self.distillation = bool(cfg.distillation if distillation is None else distillation)
 
         # Organ 1: Fast 1-Pass Peripheral Overview Stream (cached across ticks & Baldwin Evolution!)
         self.field = ImageFieldEncoder(
@@ -67,21 +187,24 @@ class LagNet(nn.Module):
         # Organ 3: Lean Executive Brain (16 Grid-Cell Columns + Foreground-Gershgorin Delta-Hebb M^(t))
         self.core = LagrangianBlock(cfg)
 
-        # Full-Rank Wide Dual-Stream Readout: preserves full 512/640/768 linear rank for 1,000 classes!
-        # (Shrinking 512->256 before 1,000 classes halves linear separability on ImageNet-1K!)
+        # RepNeXt Full-Rank Dual-Head Classifier (NormLinear head + optional head_dist -> fuses to 1 Linear!)
         readout_dim = cfg.readout_dim
-        self.readout_norm = nn.LayerNorm(readout_dim)
-        self.head_drop = nn.Dropout(p=cfg.drop_rate) if cfg.drop_rate > 0.0 else nn.Identity()
-        self.classifier = nn.Linear(readout_dim, num_classes)
-        nn.init.trunc_normal_(self.classifier.weight, std=0.02)
-        nn.init.zeros_(self.classifier.bias)
+        self.classifier: nn.Module = RepNeXtClassifier(
+            dim=readout_dim,
+            num_classes=num_classes,
+            distillation=self.distillation,
+            drop=cfg.drop_rate,
+        )
 
-    def _classify_percept(self, percept: torch.Tensor, apply_drop: bool = True) -> torch.Tensor:
-        """Decode full-rank wide dual-stream percept [B, v5_dim + D_col + S] -> class logits [B, K]."""
-        feat = self.readout_norm(percept)
-        if apply_drop:
-            feat = self.head_drop(feat)
-        return self.classifier(feat)
+    def _classify_percept(
+        self,
+        percept: torch.Tensor,
+        update_bn: bool = True,
+    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
+        """Decode full-rank wide dual-stream percept [B, v5_dim + D_col + S] -> class logits (or dual logits)."""
+        if isinstance(self.classifier, RepNeXtClassifier):
+            return self.classifier(percept, update_bn=update_bn)
+        return self.classifier(percept)
 
     def forward_from_field(
         self,
@@ -130,6 +253,7 @@ class LagNet(nn.Module):
         focus_ran = False
 
         logits_list: List[torch.Tensor] = []
+        logits_dist_list: List[torch.Tensor] = []
         certainty_list: List[torch.Tensor] = []
         surprise_list: List[torch.Tensor] = []
         state_delta_list: List[torch.Tensor] = []
@@ -192,7 +316,14 @@ class LagNet(nn.Module):
             percept_prev = step_out["percept"]
             last_step = step_out
 
-            logits_t = self._classify_percept(step_out["percept"], apply_drop=True)
+            cls_out = self._classify_percept(step_out["percept"], update_bn=(t == t_total - 1))
+            if isinstance(cls_out, tuple):
+                logits_t, logits_dist_t = cls_out
+                logits_dist_list.append(logits_dist_t)
+                cert_logits = 0.5 * (logits_t.detach() + logits_dist_t.detach())
+            else:
+                logits_t = cls_out
+                cert_logits = logits_t.detach()
             logits_list.append(logits_t)
             surprise_list.append(step_out["surprise"])
             state_delta_list.append(step_out["state_delta"])
@@ -203,7 +334,7 @@ class LagNet(nn.Module):
 
             # Biological normalized certainty: C^(t) = 1 - H(p^(t)) / log(K) in [0, 1]
             with torch.no_grad():
-                probs_t = F.softmax(logits_t.float(), dim=-1).clamp(min=1e-7)
+                probs_t = F.softmax(cert_logits.float(), dim=-1).clamp(min=1e-7)
                 entropy_t = -(probs_t * probs_t.log()).sum(dim=-1)
                 cert_t = (1.0 - entropy_t / log_k).clamp(0.0, 1.0)
             certainty_list.append(cert_t)
@@ -235,10 +366,12 @@ class LagNet(nn.Module):
                 frozen_logits[still_running] = logits_list[-1][still_running]
                 sample_ticks[still_running] = float(len(logits_list))
             final_logits = frozen_logits
+        elif logits_dist_list:
+            final_logits = 0.5 * (logits_list[-1] + logits_dist_list[-1])
         else:
             final_logits = logits_list[-1]
 
-        return {
+        out_dict: Dict[str, Any] = {
             "logits": final_logits,
             "logits_seq": torch.stack(logits_list, dim=1),  # [B, T_exec, K]
             "certainty_seq": torch.stack(certainty_list, dim=1),  # [B, T_exec]
@@ -266,6 +399,9 @@ class LagNet(nn.Module):
             "coarse_coords": fdict["coarse_coords"],
             "coarse_hw": fdict["coarse_hw"],
         }
+        if logits_dist_list:
+            out_dict["logits_dist_seq"] = torch.stack(logits_dist_list, dim=1)  # [B, T_exec, K]
+        return out_dict
 
     def forward_lagrangian(
         self,
@@ -370,6 +506,12 @@ class LagNet(nn.Module):
     def total_parameter_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
+    def inference_parameter_count(self) -> int:
+        """Exact parameter count after algebraic fusion of RepNeXt NormLinear + Dual-Head -> 1 Linear."""
+        if isinstance(self.classifier, RepNeXtClassifier) and self.num_classes > 0:
+            return self.backbone_parameter_count() + self.config.readout_dim * self.num_classes + self.num_classes
+        return self.total_parameter_count()
+
     def backbone_parameter_count(self) -> int:
         return sum(
             p.numel()
@@ -382,9 +524,9 @@ class LagNet(nn.Module):
             "overview_retina": sum(p.numel() for p in self.field.parameters()),
             "focus_cortex": sum(p.numel() for p in self.focus_cortex.parameters()),
             "executive_core": sum(p.numel() for p in self.core.parameters()),
-            "readout": sum(p.numel() for p in self.classifier.parameters())
-            + sum(p.numel() for p in self.readout_norm.parameters()),
+            "readout": sum(p.numel() for p in self.classifier.parameters()),
             "total": self.total_parameter_count(),
+            "inference_fused": self.inference_parameter_count(),
         }
 
     def estimate_gflops(self, img_size: int = 224) -> float:
@@ -405,8 +547,12 @@ class LagNet(nn.Module):
         self.focus_cortex.compile(mode=mode)
         self.core.compile(mode=mode)
 
+    @torch.no_grad()
     def reparameterize(self) -> None:
-        return None
+        """Algebraically fuse RepNeXt NormLinear + Dual-Head (head + head_dist) into ONE nn.Linear."""
+        if isinstance(self.classifier, RepNeXtClassifier):
+            self.classifier = self.classifier.fuse()
+            self.distillation = False
 
 
 class LagNetDetector(nn.Module):
@@ -519,5 +665,9 @@ class LagNetDetector(nn.Module):
         """Compile the LagNet backbone's 3 biological organs independently (fast cold compile)."""
         self.backbone.compile_organs(mode=mode)
 
+    @torch.no_grad()
     def reparameterize(self) -> None:
-        return None
+        """Algebraically fuse RepNeXt NormLinear + Dual-Head (head + head_dist) into ONE nn.Linear."""
+        if isinstance(self.classifier, RepNeXtClassifier):
+            self.classifier = self.classifier.fuse()
+            self.distillation = False

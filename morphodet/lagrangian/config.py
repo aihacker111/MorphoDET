@@ -67,9 +67,10 @@ class LagNetConfig:
     min_halt_ticks: int = 2  # Earliest tick for certainty-driven halting
     cert_halt_thresh: float = 0.78  # Default biological certainty threshold tau_cert
 
-    # 3. Regularization
+    # 3. Regularization & RepNeXt Dual-Head Distillation
     drop_rate: float = 0.05
     drop_path: float = 0.04
+    distillation: bool = False
 
     # 4. Downstream COCO Object Detection Head (LagNetDetector)
     det_channels: int = 128
@@ -215,8 +216,9 @@ class LagNetConfig:
         d_m = self.sync_dim // self.num_heads
         v4_tot = self.v4_blocks + self.focus_v4_blocks
         v5_tot = self.v5_blocks + self.focus_v5_blocks
+        dist_tag = "+DistHead" if self.distillation else ""
         return (
             f"LagNet-v10.2-{self.tier} RH-Cortex=({self.v1_dim}/{self.v2_dim}/{self.v4_dim}x{v4_tot}/{self.v5_dim}x{v5_tot}+MQA) "
             f"Cols={self.num_columns}x{self.embed_dim} DeltaM={self.num_heads}x{d_m}x{d_m} "
-            f"Readout={self.readout_dim} Zoom={self.zoom_topk} T={self.num_ticks}"
+            f"Readout={self.readout_dim}{dist_tag} Zoom={self.zoom_topk} T={self.num_ticks}"
         )

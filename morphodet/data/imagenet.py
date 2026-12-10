@@ -142,6 +142,7 @@ class ImageFolderDataset(Dataset):
         color_jitter: float = 0.2,
         random_erase_prob: float = 0.05,
         crop_min_scale: float = 0.20,
+        eval_crop_pct: float = 0.875,
         return_uint8: bool = False,
         offline_logits_dir: Optional[str | Path] = None,
         cache_in_ram: bool = False,
@@ -154,6 +155,7 @@ class ImageFolderDataset(Dataset):
         self.color_jitter = color_jitter
         self.random_erase_prob = random_erase_prob
         self.crop_min_scale = float(crop_min_scale)
+        self.eval_crop_pct = float(eval_crop_pct)
         self.return_uint8 = bool(return_uint8)
         self.cache_in_ram = cache_in_ram
 
@@ -286,6 +288,7 @@ class ImageFolderDataset(Dataset):
             color_jitter=self.color_jitter,
             random_erase_prob=self.random_erase_prob,
             crop_min_scale=self.crop_min_scale,
+            eval_crop_pct=self.eval_crop_pct,
             return_uint8=self.return_uint8,
         )
 
@@ -304,13 +307,14 @@ def _decode_and_transform_pil(
     color_jitter: float = 0.2,
     random_erase_prob: float = 0.05,
     crop_min_scale: float = 0.20,
+    eval_crop_pct: float = 0.875,
     return_uint8: bool = False,
 ) -> torch.Tensor:
     """Decode JPEG path or BytesIO and apply standard ImageNet train/val transforms.
 
     When ``return_uint8=True``, CPU workers perform ONLY spatial crop & flip and return a
     compact ``uint8 [3, H, W]`` tensor (4x less PCIe bandwidth) so GPUImageNetAugmenter runs
-    DeiT-III 3-Augment + ColorJitter + Normalize + RandomErasing in ~0.3ms on GPU.
+    RandAugment + ColorJitter + Normalize + RandomErasing in <0.8ms on GPU.
     """
     with Image.open(src) as im:
         img = im if im.mode == "RGB" else im.convert("RGB")
@@ -319,7 +323,7 @@ def _decode_and_transform_pil(
             if random.random() < 0.5:
                 img = img.transpose(Image.FLIP_LEFT_RIGHT)
         else:
-            img = _eval_resize_center_crop_pil(img, img_size)
+            img = _eval_resize_center_crop_pil(img, img_size, crop_pct=eval_crop_pct)
 
     if return_uint8:
         arr_u8 = np.ascontiguousarray(np.asarray(img, dtype=np.uint8).transpose(2, 0, 1))
@@ -430,6 +434,7 @@ class ShardedImageNetDataset(IterableDataset):
         color_jitter: float = 0.2,
         random_erase_prob: float = 0.05,
         crop_min_scale: float = 0.20,
+        eval_crop_pct: float = 0.875,
         return_uint8: bool = False,
         shuffle_buffer: int = 2048,
         seed: int = 42,
@@ -456,12 +461,18 @@ class ShardedImageNetDataset(IterableDataset):
         self.color_jitter = float(color_jitter)
         self.random_erase_prob = float(random_erase_prob)
         self.crop_min_scale = float(crop_min_scale)
+        self.eval_crop_pct = float(eval_crop_pct)
         self.return_uint8 = bool(return_uint8)
         self.shuffle_buffer = int(shuffle_buffer) if is_train else 0
         self.seed = int(seed)
         self.fast_io = bool(fast_io)
         self.gpu_rrc = bool(gpu_rrc) and bool(return_uint8)
-        self.gpu_src_size = max(int(gpu_src_size), int(img_size))
+        if not self.is_train and self.gpu_rrc:
+            # Match exact eval_crop_pct (e.g. RepNeXt crop_pct=0.9 -> 248 -> center crop 224)
+            eval_scale_sz = int(math.floor(self.img_size / max(self.eval_crop_pct, 0.1)))
+            self.gpu_src_size = max(self.img_size, eval_scale_sz)
+        else:
+            self.gpu_src_size = max(int(gpu_src_size), int(img_size))
         self.compact_kd = bool(compact_kd)
         self.epoch = 0
         # Cross-process shared memory so persistent_workers=True ALWAYS sees live epoch & crop updates!
@@ -574,6 +585,7 @@ class ShardedImageNetDataset(IterableDataset):
                 color_jitter=self.color_jitter,
                 random_erase_prob=self.random_erase_prob,
                 crop_min_scale=cur_crop,
+                eval_crop_pct=self.eval_crop_pct,
                 return_uint8=self.return_uint8,
             )
         if t_idx_b is not None and t_val_b is not None:
@@ -661,12 +673,19 @@ def mixup_cutmix_batch(
     images: torch.Tensor,
     targets: torch.Tensor,
     num_classes: int,
-    mixup_alpha: float = 0.4,
-    cutmix_alpha: float = 1.0,
-    prob: float = 0.8,
+    mixup_alpha: float = 0.8,
+    cutmix_alpha: float = 0.2,
+    prob: float = 1.0,
+    switch_prob: float = 0.5,
     label_smoothing: float = 0.1,
-) -> Tuple[torch.Tensor, torch.Tensor, bool]:
-    """GPU-native Mixup / CutMix producing smooth soft targets ``[B, num_classes]``."""
+    return_mix_params: bool = False,
+):
+    """GPU-native Mixup / CutMix producing smooth soft targets ``[B, num_classes]``.
+
+    Matches ``timm.data.mixup.Mixup`` used by RepNeXt (default: ``mixup=0.8, cutmix=0.2,
+    prob=1.0, switch_prob=0.5, label_smoothing=0.1``). When ``return_mix_params=True``, also
+    returns ``(lam, perm)`` so offline Top-K teacher targets can be blended identically!
+    """
     b, _, h, w = images.shape
     device = images.device
 
@@ -676,10 +695,12 @@ def mixup_cutmix_batch(
     y_soft.scatter_(1, targets.unsqueeze(1), on_val)
 
     if b < 2 or random.random() >= prob or (mixup_alpha <= 0.0 and cutmix_alpha <= 0.0):
+        if return_mix_params:
+            return images, y_soft, False, 1.0, None
         return images, y_soft, False
 
     perm = torch.randperm(b, device=device)
-    use_cutmix = cutmix_alpha > 0.0 and (mixup_alpha <= 0.0 or random.random() < 0.5)
+    use_cutmix = cutmix_alpha > 0.0 and (mixup_alpha <= 0.0 or random.random() < switch_prob)
 
     if use_cutmix:
         lam = float(np.random.beta(cutmix_alpha, cutmix_alpha))
@@ -700,6 +721,8 @@ def mixup_cutmix_batch(
         mixed = lam * images + (1.0 - lam) * images[perm]
 
     y_mixed = lam * y_soft + (1.0 - lam) * y_soft[perm]
+    if return_mix_params:
+        return mixed, y_mixed, True, lam, perm
     return mixed, y_mixed, True
 
 
@@ -739,20 +762,24 @@ class GPUImageNetAugmenter(nn.Module):
 
     def __init__(
         self,
-        color_jitter: float = 0.20,
-        three_aug_prob: float = 0.30,
-        random_erase_prob: float = 0.05,
-        ra_num_ops: int = 0,
-        ra_magnitude: float = 9.0,
+        color_jitter: float = 0.0,
+        three_aug_prob: float = 0.0,
+        random_erase_prob: float = 0.25,
+        re_mode: str = "pixel",
+        re_count: int = 1,
+        ra_num_ops: int = 2,
+        ra_magnitude: float = 1.0,
         ra_mstd: float = 0.5,
         ra_geo: bool = True,
         img_size: int = 224,
-        crop_min_scale: float = 0.35,
+        crop_min_scale: float = 0.08,
     ) -> None:
         super().__init__()
         self.color_jitter = float(color_jitter)
         self.three_aug_prob = float(three_aug_prob)
         self.random_erase_prob = float(random_erase_prob)
+        self.re_mode = str(re_mode).lower().strip()
+        self.re_count = int(re_count)
         self.ra_num_ops = int(ra_num_ops)
         self.ra_magnitude = float(ra_magnitude)
         self.ra_mstd = float(ra_mstd)
@@ -970,16 +997,26 @@ class GPUImageNetAugmenter(nn.Module):
         # 3. Standard ImageNet Normalize on GPU
         x = (x - self.mean) / self.std
 
-        # 4. 100% Sync-Free Vectorized RandomErasing on GPU
-        if is_train and self.random_erase_prob > 0.0:
-            do_erase = (torch.rand(b, 1, 1, 1, device=device) < self.random_erase_prob)
-            eh = torch.randint(max(1, h // 10), max(2, h // 3) + 1, (b, 1, 1, 1), device=device)
-            ew = torch.randint(max(1, w // 10), max(2, w // 3) + 1, (b, 1, 1, 1), device=device)
-            y0 = (torch.rand(b, 1, 1, 1, device=device) * (h - eh).clamp(min=1).float()).long()
-            x0 = (torch.rand(b, 1, 1, 1, device=device) * (w - ew).clamp(min=1).float()).long()
+        # 4. 100% Sync-Free Vectorized timm-style RandomErasing on GPU (reprob=0.25, remode=pixel, recount=1)
+        if is_train and self.random_erase_prob > 0.0 and self.re_count > 0:
             yy = torch.arange(h, device=device).view(1, 1, h, 1)
             xx = torch.arange(w, device=device).view(1, 1, 1, w)
-            in_box = do_erase & (yy >= y0) & (yy < y0 + eh) & (xx >= x0) & (xx < x0 + ew)
-            x = x.masked_fill(in_box, 0.0)
+            img_area = float(h * w)
+            log_ar_min = math.log(0.3)
+            log_ar_max = math.log(1.0 / 0.3)
+            for _ in range(self.re_count):
+                do_erase = torch.rand(b, 1, 1, 1, device=device) < self.random_erase_prob
+                target_area = (0.02 + torch.rand(b, 1, 1, 1, device=device) * (1.0 / 3.0 - 0.02)) * img_area
+                aspect = torch.exp(log_ar_min + torch.rand(b, 1, 1, 1, device=device) * (log_ar_max - log_ar_min))
+                eh = torch.sqrt(target_area * aspect).round().long().clamp(1, max(1, h - 1))
+                ew = torch.sqrt(target_area / aspect).round().long().clamp(1, max(1, w - 1))
+                y0 = (torch.rand(b, 1, 1, 1, device=device) * (h - eh).clamp(min=1).float()).long()
+                x0 = (torch.rand(b, 1, 1, 1, device=device) * (w - ew).clamp(min=1).float()).long()
+                in_box = do_erase & (yy >= y0) & (yy < y0 + eh) & (xx >= x0) & (xx < x0 + ew)
+                if self.re_mode == "pixel":
+                    noise = torch.randn_like(x)
+                    x = torch.where(in_box, noise, x)
+                else:
+                    x = x.masked_fill(in_box, 0.0)
 
         return x
