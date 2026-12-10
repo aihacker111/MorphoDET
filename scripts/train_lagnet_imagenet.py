@@ -371,7 +371,7 @@ def main() -> None:
     parser.add_argument("--lr-cooldown-epochs", type=int, default=10, help="Extra cooldown epochs held at min_lr")
     parser.add_argument("--cooldown-epochs", type=int, default=0, help="Optional legacy final clean-aug epochs (0 = off)")
     parser.add_argument("--batch-size", type=int, default=1024)
-    parser.add_argument("--grad-accum", type=int, default=1)
+    parser.add_argument("--grad-accum", "--update-freq", dest="grad_accum", type=int, default=1, help="Gradient accumulation steps (eff_bs = batch_size * grad_accum)")
     parser.add_argument("--lr", type=float, default=1e-3, help="Base LR per 512 batch (auto-scaled: lr * eff_bs / lr_base_batch; set --lr-base-batch 0 for direct LR)")
     parser.add_argument("--lr-base-batch", type=int, default=512, help="Linear LR scaling reference batch size (512 -> bs512=1e-3, bs1024=2e-3, bs2048=4e-3; 0 = no scaling)")
     parser.add_argument("--core-lr-scale", type=float, default=1.00, help="Weight-shared core.* LR mult (-1 = 1/sqrt(T))")
@@ -832,10 +832,11 @@ def main() -> None:
     tot_params = model.total_parameter_count()
     param_tag = f"fused={inf_params:,d}" + (f" (train={tot_params:,d})" if tot_params != inf_params else "")
     lr_tag = f"{eff_lr:.3e}" + (f" ({args.lr:g}*{eff_bs}/{args.lr_base_batch})" if args.lr_base_batch > 0 else " (direct)")
+    bs_tag = f"{eff_bs} ({args.batch_size}x{grad_accum})" if grad_accum > 1 else f"{eff_bs}"
     hdr_msg = (
         f"Training LagNet v10.2 ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
         f"| {param_tag} | GFLOPs={init_gflops:.3f} | img={args.img_size} (crop_pct={args.crop_pct}) "
-        f"| bs={eff_bs} | ep={args.epochs}+{args.lr_cooldown_epochs} | lr={lr_tag} (w={args.warmup_epochs}@{args.warmup_lr:.0e},min={args.min_lr:.0e}) "
+        f"| bs={bs_tag} | ep={args.epochs}+{args.lr_cooldown_epochs} | lr={lr_tag} (w={args.warmup_epochs}@{args.warmup_lr:.0e},min={args.min_lr:.0e}) "
         f"| wd={args.weight_decay} | clip={clip_tag} | EMA={'ON:' + str(args.ema_decay) if use_ema else 'OFF'} "
         f"| Mixup={args.mixup}/{args.cutmix}/p={args.mixup_prob}/{args.mixup_mode} | RE={args.reprob}:{args.remode}:{args.recount} "
         f"| Aug={aug_tag} | Distill={dist_tag} | TrainT={rh_tag} | Baldwin={ev_tag} "
@@ -895,6 +896,34 @@ def main() -> None:
         t_iter = time.perf_counter()
         data_ms_sum, gpu_ms_sum = 0.0, 0.0
         actual_steps = 0
+        accum_count = 0
+
+        def _flush_optimizer_step(micro_count: int) -> None:
+            nonlocal global_step
+            if micro_count <= 0:
+                return
+            if use_scaler:
+                scaler.unscale_(optimizer)
+            # Rescale gradients cleanly if the final epoch window had fewer than grad_accum micro-batches
+            if micro_count < grad_accum:
+                rescale = float(grad_accum) / float(micro_count)
+                for p in model.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(rescale)
+            if args.grad_clip > 0.0:
+                if args.clip_mode == "agc":
+                    adaptive_clip_grad_(model, clip_factor=args.grad_clip, exclude_head=True)
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            if use_scaler:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            global_step += 1
+            if ema is not None:
+                ema.update(model)
 
         for step, batch in enumerate(train_loader, start=1):
             actual_steps = step
@@ -941,23 +970,10 @@ def main() -> None:
             else:
                 loss_scaled.backward()
 
-            if step % grad_accum == 0 or step == num_batches:
-                if use_scaler:
-                    scaler.unscale_(optimizer)
-                if args.grad_clip > 0.0:
-                    if args.clip_mode == "agc":
-                        adaptive_clip_grad_(model, clip_factor=args.grad_clip, exclude_head=True)
-                    else:
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                if use_scaler:
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-                global_step += 1
-                if ema is not None:
-                    ema.update(model)
+            accum_count += 1
+            if accum_count >= grad_accum:
+                _flush_optimizer_step(accum_count)
+                accum_count = 0
 
             running_loss_t += loss_parts["loss_total"]
             running_ts_t += loss_parts["loss_ts"]
@@ -996,6 +1012,11 @@ def main() -> None:
                         f"loss={avg_l:.4f} ts={avg_ts:.3f} cert={avg_c:.2f}",
                         flush=True,
                     )
+
+        # Flush any leftover partial accumulation window at end of epoch with exact gradient rescaling
+        if accum_count > 0:
+            _flush_optimizer_step(accum_count)
+            accum_count = 0
 
         train_loss = float(running_loss_t.item()) / max(actual_steps, 1)
         train_ts = float(running_ts_t.item()) / max(actual_steps, 1)

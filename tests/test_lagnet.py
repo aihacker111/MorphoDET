@@ -505,6 +505,8 @@ def test_train_lagnet_v101_synthetic_cli_smoke(tmp_path: Path):
         "0",
         "--batch-size",
         "16",
+        "--grad-accum",
+        "2",
         "--aa",
         "rand-m9-mstd0.5-inc1",
         "--mixup",
