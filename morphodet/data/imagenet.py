@@ -20,13 +20,13 @@ import random
 import struct
 import tempfile
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
 try:
@@ -144,6 +144,7 @@ class ImageFolderDataset(Dataset):
         crop_min_scale: float = 0.20,
         eval_crop_pct: float = 0.875,
         return_uint8: bool = False,
+        transform: Optional[Callable[[Image.Image], torch.Tensor]] = None,
         offline_logits_dir: Optional[str | Path] = None,
         cache_in_ram: bool = False,
         use_index_cache: bool = True,
@@ -157,6 +158,7 @@ class ImageFolderDataset(Dataset):
         self.crop_min_scale = float(crop_min_scale)
         self.eval_crop_pct = float(eval_crop_pct)
         self.return_uint8 = bool(return_uint8)
+        self.transform = transform
         self.cache_in_ram = cache_in_ram
 
         if not self.root.is_dir():
@@ -281,16 +283,21 @@ class ImageFolderDataset(Dataset):
     def __getitem__(self, idx: int):
         path, label = self.samples[idx]
         src = io.BytesIO(self._ram_bytes[idx]) if self._ram_bytes is not None else path
-        tensor = _decode_and_transform_pil(
-            src=src,
-            img_size=self.img_size,
-            is_train=self.is_train,
-            color_jitter=self.color_jitter,
-            random_erase_prob=self.random_erase_prob,
-            crop_min_scale=self.crop_min_scale,
-            eval_crop_pct=self.eval_crop_pct,
-            return_uint8=self.return_uint8,
-        )
+        if self.transform is not None:
+            with Image.open(src) as im:
+                img = im if im.mode == "RGB" else im.convert("RGB")
+                tensor = self.transform(img)
+        else:
+            tensor = _decode_and_transform_pil(
+                src=src,
+                img_size=self.img_size,
+                is_train=self.is_train,
+                color_jitter=self.color_jitter,
+                random_erase_prob=self.random_erase_prob,
+                crop_min_scale=self.crop_min_scale,
+                eval_crop_pct=self.eval_crop_pct,
+                return_uint8=self.return_uint8,
+            )
 
         if self.topk_indices is not None and self.topk_values is not None:
             t_idx = self.topk_indices[idx].to(dtype=torch.int64)
@@ -436,6 +443,8 @@ class ShardedImageNetDataset(IterableDataset):
         crop_min_scale: float = 0.20,
         eval_crop_pct: float = 0.875,
         return_uint8: bool = False,
+        transform: Optional[Callable[[Image.Image], torch.Tensor]] = None,
+        transform_name: str = "",
         shuffle_buffer: int = 2048,
         seed: int = 42,
         fast_io: bool = False,
@@ -463,10 +472,12 @@ class ShardedImageNetDataset(IterableDataset):
         self.crop_min_scale = float(crop_min_scale)
         self.eval_crop_pct = float(eval_crop_pct)
         self.return_uint8 = bool(return_uint8)
+        self.transform = transform
+        self.transform_name = str(transform_name)
         self.shuffle_buffer = int(shuffle_buffer) if is_train else 0
         self.seed = int(seed)
         self.fast_io = bool(fast_io)
-        self.gpu_rrc = bool(gpu_rrc) and bool(return_uint8)
+        self.gpu_rrc = bool(gpu_rrc) and bool(return_uint8) and (self.transform is None)
         if not self.is_train and self.gpu_rrc:
             # Match exact eval_crop_pct (e.g. RepNeXt crop_pct=0.9 -> 248 -> center crop 224)
             eval_scale_sz = int(math.floor(self.img_size / max(self.eval_crop_pct, 0.1)))
@@ -485,6 +496,8 @@ class ShardedImageNetDataset(IterableDataset):
 
     @property
     def jpeg_backend(self) -> str:
+        if self.transform is not None:
+            return self.transform_name or "timm.create_transform"
         if not self.gpu_rrc:
             return "PIL-CPU-RRC"
         if _HAS_TV_JPEG:
@@ -570,7 +583,11 @@ class ShardedImageNetDataset(IterableDataset):
 
     def _decode_record(self, rec):
         label, jpg_bytes, t_idx_b, t_val_b = rec
-        if self.gpu_rrc:
+        if self.transform is not None:
+            with Image.open(io.BytesIO(jpg_bytes)) as im:
+                img = im if im.mode == "RGB" else im.convert("RGB")
+                tensor = self.transform(img)
+        elif self.gpu_rrc:
             tensor = _decode_jpeg_for_gpu_rrc(
                 jpg_bytes,
                 target_src_size=self.gpu_src_size,
@@ -1020,3 +1037,604 @@ class GPUImageNetAugmenter(nn.Module):
                     x = x.masked_fill(in_box, 0.0)
 
         return x
+
+
+# ---------------------------------------------------------------------------
+# 1:1 RepNeXt / timm Augmentation & Mixup Pipeline (timm.data.create_transform + Mixup)
+# ---------------------------------------------------------------------------
+
+_TIMM_RAND_INCREASING_OPS = (
+    "AutoContrast",
+    "Equalize",
+    "Invert",
+    "Rotate",
+    "PosterizeIncreasing",
+    "SolarizeIncreasing",
+    "SolarizeAdd",
+    "ColorIncreasing",
+    "ContrastIncreasing",
+    "BrightnessIncreasing",
+    "SharpnessIncreasing",
+    "ShearX",
+    "ShearY",
+    "TranslateXRel",
+    "TranslateYRel",
+)
+
+
+def _parse_timm_rand_augment_str(config_str: str) -> Dict[str, float]:
+    """Parse exact timm AutoAugment/RandAugment string (e.g. ``rand-m9-mstd0.5-inc1``)."""
+    cfg = {"magnitude": 10.0, "num_layers": 2.0, "prob": 0.5, "mstd": 0.0, "inc": 0.0}
+    for tok in str(config_str).strip().split("-")[1:]:
+        if tok.startswith("mstd"):
+            cfg["mstd"] = float(tok[4:])
+        elif tok.startswith("inc"):
+            cfg["inc"] = float(tok[3:])
+        elif tok.startswith("mmax"):
+            continue
+        elif tok.startswith("m"):
+            cfg["magnitude"] = float(tok[1:])
+        elif tok.startswith("n"):
+            cfg["num_layers"] = float(tok[1:])
+        elif tok.startswith("p"):
+            cfg["prob"] = float(tok[1:])
+    return cfg
+
+
+def _pil_interp_from_name(name: str):
+    key = str(name or "bilinear").lower().strip()
+    if key == "random":
+        return random.choice((Image.BILINEAR, Image.BICUBIC))
+    if key == "bicubic":
+        return Image.BICUBIC
+    if key == "nearest":
+        return Image.NEAREST
+    return Image.BILINEAR
+
+
+class _PILSolarize:
+    """Picklable PIL Solarization matching RepNeXt/data/threeaugment.py."""
+
+    def __init__(self, threshold: int = 128) -> None:
+        self.threshold = int(threshold)
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        return ImageOps.solarize(img, threshold=self.threshold)
+
+
+class _PILGaussianBlur:
+    """Picklable PIL GaussianBlur matching RepNeXt/data/threeaugment.py."""
+
+    def __init__(self, radius_min: float = 0.1, radius_max: float = 2.0) -> None:
+        self.radius_min = float(radius_min)
+        self.radius_max = float(radius_max)
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        return img.filter(ImageFilter.GaussianBlur(radius=random.uniform(self.radius_min, self.radius_max)))
+
+
+class _PILGrayscale3:
+    """Picklable 3-channel PIL Grayscale matching RepNeXt/data/threeaugment.py."""
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        return img.convert("L").convert("RGB")
+
+
+class _PILThreeAugChoice:
+    """Picklable RandomChoice([Grayscale, Solarize, GaussianBlur]) matching RepNeXt ThreeAugment."""
+
+    def __init__(self) -> None:
+        self.ops = (_PILGrayscale3(), _PILSolarize(128), _PILGaussianBlur(0.1, 2.0))
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        return random.choice(self.ops)(img)
+
+
+class _PILRandAugmentCompat:
+    """Pure-PIL fallback matching timm ``rand-m9-mstd0.5-inc1`` (ALL 15 _RAND_INCREASING_TRANSFORMS, p=0.5)."""
+
+    def __init__(self, config_str: str = "rand-m9-mstd0.5-inc1", img_mean: Tuple[int, int, int] = (124, 116, 104)) -> None:
+        parsed = _parse_timm_rand_augment_str(config_str)
+        self.magnitude = float(parsed["magnitude"])
+        self.num_layers = max(1, int(round(parsed["num_layers"])))
+        self.prob = float(parsed["prob"])
+        self.mstd = float(parsed["mstd"])
+        self.img_mean = tuple(int(v) for v in img_mean)
+
+    def _apply_op(self, img: Image.Image, op_name: str, level: float) -> Image.Image:
+        lvl = max(0.0, min(10.0, level)) / 10.0
+        sign = 1.0 if random.random() < 0.5 else -1.0
+        if op_name == "AutoContrast":
+            return ImageOps.autocontrast(img)
+        if op_name == "Equalize":
+            return ImageOps.equalize(img)
+        if op_name == "Invert":
+            return ImageOps.invert(img)
+        if op_name == "Rotate":
+            deg = sign * 30.0 * lvl
+            return img.rotate(deg, resample=Image.BILINEAR, fillcolor=self.img_mean)
+        if op_name == "PosterizeIncreasing":
+            bits = max(1, min(8, 4 - int(round(4.0 * lvl)) + 4))
+            return ImageOps.posterize(img, bits)
+        if op_name == "SolarizeIncreasing":
+            thresh = max(0, min(256, 256 - int(round(256.0 * lvl))))
+            return ImageOps.solarize(img, thresh)
+        if op_name == "SolarizeAdd":
+            add_v = int(round(110.0 * lvl))
+            arr = np.asarray(img, dtype=np.int16).copy()
+            mask = arr < 128
+            arr[mask] = np.clip(arr[mask] + add_v, 0, 255)
+            return Image.fromarray(arr.astype(np.uint8))
+        if op_name == "ColorIncreasing":
+            fac = max(0.1, 1.0 + sign * 0.9 * lvl)
+            return ImageEnhance.Color(img).enhance(fac)
+        if op_name == "ContrastIncreasing":
+            fac = max(0.1, 1.0 + sign * 0.9 * lvl)
+            return ImageEnhance.Contrast(img).enhance(fac)
+        if op_name == "BrightnessIncreasing":
+            fac = max(0.1, 1.0 + sign * 0.9 * lvl)
+            return ImageEnhance.Brightness(img).enhance(fac)
+        if op_name == "SharpnessIncreasing":
+            fac = max(0.1, 1.0 + sign * 0.9 * lvl)
+            return ImageEnhance.Sharpness(img).enhance(fac)
+        if op_name == "ShearX":
+            sh = sign * 0.3 * lvl
+            return img.transform(img.size, Image.AFFINE, (1.0, sh, 0.0, 0.0, 1.0, 0.0), resample=Image.BILINEAR, fillcolor=self.img_mean)
+        if op_name == "ShearY":
+            sh = sign * 0.3 * lvl
+            return img.transform(img.size, Image.AFFINE, (1.0, 0.0, 0.0, sh, 1.0, 0.0), resample=Image.BILINEAR, fillcolor=self.img_mean)
+        if op_name == "TranslateXRel":
+            px = sign * 0.45 * lvl * img.size[0]
+            return img.transform(img.size, Image.AFFINE, (1.0, 0.0, px, 0.0, 1.0, 0.0), resample=Image.BILINEAR, fillcolor=self.img_mean)
+        if op_name == "TranslateYRel":
+            py = sign * 0.45 * lvl * img.size[1]
+            return img.transform(img.size, Image.AFFINE, (1.0, 0.0, 0.0, 0.0, 1.0, py), resample=Image.BILINEAR, fillcolor=self.img_mean)
+        return img
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        for op_name in random.choices(_TIMM_RAND_INCREASING_OPS, k=self.num_layers):
+            if random.random() > self.prob:
+                continue
+            mag = random.gauss(self.magnitude, self.mstd) if self.mstd > 0.0 else self.magnitude
+            img = self._apply_op(img, op_name, mag)
+        return img
+
+
+class _PILRepNeXtTransform:
+    """Picklable pure-PIL fallback matching timm.data.create_transform (used ONLY if timm/torchvision unavailable)."""
+
+    def __init__(
+        self,
+        img_size: int = 224,
+        is_train: bool = True,
+        no_aug: bool = False,
+        scale: Tuple[float, float] = (0.08, 1.0),
+        ratio: Tuple[float, float] = (3.0 / 4.0, 4.0 / 3.0),
+        hflip: float = 0.5,
+        vflip: float = 0.0,
+        color_jitter: float = 0.4,
+        aa: Optional[str] = "rand-m9-mstd0.5-inc1",
+        interpolation: str = "random",
+        reprob: float = 0.25,
+        remode: str = "pixel",
+        recount: int = 1,
+        crop_pct: float = 0.90,
+        three_augment: bool = False,
+    ) -> None:
+        self.img_size = int(img_size)
+        self.is_train = bool(is_train)
+        self.no_aug = bool(no_aug)
+        self.scale = (float(scale[0]), float(scale[1]))
+        self.ratio = (float(ratio[0]), float(ratio[1]))
+        self.hflip = float(hflip)
+        self.vflip = float(vflip)
+        self.color_jitter = float(color_jitter or 0.0)
+        self.interpolation = str(interpolation or "bilinear")
+        self.reprob = float(reprob)
+        self.remode = str(remode).lower().strip()
+        self.recount = int(recount)
+        self.crop_pct = float(crop_pct)
+        self.three_augment = bool(three_augment)
+        self.aa_op = _PILRandAugmentCompat(aa) if (is_train and not no_aug and not three_augment and aa) else None
+        self.three_aug_op = _PILThreeAugChoice() if (is_train and not no_aug and three_augment) else None
+
+    def _rrc(self, img: Image.Image) -> Image.Image:
+        interp = _pil_interp_from_name(self.interpolation)
+        w, h = img.size
+        area = float(w * h)
+        log_ratio = (math.log(self.ratio[0]), math.log(self.ratio[1]))
+        for _ in range(10):
+            target_area = area * random.uniform(self.scale[0], self.scale[1])
+            aspect = math.exp(random.uniform(log_ratio[0], log_ratio[1]))
+            cw = int(round(math.sqrt(target_area * aspect)))
+            ch = int(round(math.sqrt(target_area / aspect)))
+            if 0 < cw <= w and 0 < ch <= h:
+                top = random.randint(0, h - ch)
+                left = random.randint(0, w - cw)
+                return img.crop((left, top, left + cw, top + ch)).resize((self.img_size, self.img_size), interp)
+        in_ratio = float(w) / float(max(h, 1))
+        if in_ratio < self.ratio[0]:
+            cw, ch = w, int(round(w / self.ratio[0]))
+        elif in_ratio > self.ratio[1]:
+            ch, cw = h, int(round(h * self.ratio[1]))
+        else:
+            cw, ch = w, h
+        top = (h - ch) // 2
+        left = (w - cw) // 2
+        return img.crop((left, top, left + cw, top + ch)).resize((self.img_size, self.img_size), interp)
+
+    def _eval_crop(self, img: Image.Image) -> Image.Image:
+        interp = _pil_interp_from_name("bilinear" if self.interpolation == "random" else self.interpolation)
+        scale_size = int(math.floor(self.img_size / max(self.crop_pct, 0.1)))
+        w, h = img.size
+        if w <= h:
+            nw, nh = scale_size, int(round(h * (scale_size / float(max(w, 1)))))
+        else:
+            nh, nw = scale_size, int(round(w * (scale_size / float(max(h, 1)))))
+        resized = img.resize((nw, nh), interp)
+        left = max(0, (nw - self.img_size) // 2)
+        top = max(0, (nh - self.img_size) // 2)
+        return resized.crop((left, top, left + self.img_size, top + self.img_size))
+
+    def _random_erase(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.reprob <= 0.0 or self.recount <= 0:
+            return tensor
+        c, h, w = tensor.shape
+        area = float(h * w)
+        log_aspect = (math.log(0.3), math.log(1.0 / 0.3))
+        for _ in range(self.recount):
+            if random.random() >= self.reprob:
+                continue
+            for _ in range(10):
+                target_area = random.uniform(0.02, 1.0 / 3.0) * area
+                aspect = math.exp(random.uniform(log_aspect[0], log_aspect[1]))
+                eh = int(round(math.sqrt(target_area * aspect)))
+                ew = int(round(math.sqrt(target_area / aspect)))
+                if 0 < eh < h and 0 < ew < w:
+                    y0 = random.randint(0, h - eh)
+                    x0 = random.randint(0, w - ew)
+                    if self.remode == "pixel":
+                        tensor[:, y0 : y0 + eh, x0 : x0 + ew] = torch.randn((c, eh, ew), dtype=tensor.dtype)
+                    elif self.remode == "rand":
+                        tensor[:, y0 : y0 + eh, x0 : x0 + ew] = torch.randn((c, 1, 1), dtype=tensor.dtype)
+                    else:
+                        tensor[:, y0 : y0 + eh, x0 : x0 + ew] = 0.0
+                    break
+        return tensor
+
+    def __call__(self, img: Image.Image) -> torch.Tensor:
+        if self.is_train and not self.no_aug:
+            img = self._rrc(img)
+            if self.hflip > 0.0 and random.random() < self.hflip:
+                img = img.transpose(Image.FLIP_LEFT_RIGHT)
+            if self.vflip > 0.0 and random.random() < self.vflip:
+                img = img.transpose(Image.FLIP_TOP_BOTTOM)
+            if self.three_aug_op is not None:
+                img = self.three_aug_op(img)
+            elif self.aa_op is not None:
+                img = self.aa_op(img)
+            arr = np.asarray(img, dtype=np.float32) * (1.0 / 255.0)
+            # Exact timm rule: ColorJitter runs when AA is disabled (or alongside ThreeAugment)
+            if self.color_jitter > 0.0 and self.aa_op is None:
+                arr = _fast_color_jitter(arr, strength=self.color_jitter)
+        elif self.is_train and self.no_aug:
+            interp = _pil_interp_from_name("bilinear" if self.interpolation == "random" else self.interpolation)
+            img = img.resize((self.img_size, self.img_size), interp)
+            arr = np.asarray(img, dtype=np.float32) * (1.0 / 255.0)
+        else:
+            img = self._eval_crop(img)
+            arr = np.asarray(img, dtype=np.float32) * (1.0 / 255.0)
+
+        arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
+        tensor = torch.from_numpy(np.ascontiguousarray(arr.transpose(2, 0, 1)))
+        if self.is_train and not self.no_aug:
+            tensor = self._random_erase(tensor)
+        return tensor
+
+
+def build_repnext_transform(
+    img_size: int = 224,
+    is_train: bool = True,
+    no_aug: bool = False,
+    scale: Tuple[float, float] = (0.08, 1.0),
+    ratio: Tuple[float, float] = (3.0 / 4.0, 4.0 / 3.0),
+    hflip: float = 0.5,
+    vflip: float = 0.0,
+    color_jitter: float = 0.4,
+    aa: Optional[str] = "rand-m9-mstd0.5-inc1",
+    train_interpolation: str = "random",
+    eval_interpolation: str = "bicubic",
+    reprob: float = 0.25,
+    remode: str = "pixel",
+    recount: int = 1,
+    crop_pct: float = 0.90,
+    three_augment: bool = False,
+) -> Tuple[Callable[[Image.Image], torch.Tensor], str]:
+    """Build EXACT 1:1 RepNeXt/timm train & eval transform pipeline.
+
+    Calls ``timm.data.create_transform(...)`` directly (exact ``rand-m9-mstd0.5-inc1``,
+    ``RandomResizedCropAndInterpolation``, ``RandomErasing(reprob, remode, recount)``,
+    and ``crop_pct=0.90``) whenever ``timm`` + ``torchvision`` are available on the machine,
+    falling back transparently to the 1:1 15-op PIL implementation only in minimal local test envs.
+    """
+    aa_clean = None if (aa is None or str(aa).strip().lower() in ("", "none", "off", "false")) else str(aa).strip()
+    cj_clean: Optional[float] = float(color_jitter) if (color_jitter is not None and float(color_jitter) > 0.0) else None
+    interp = train_interpolation if is_train else eval_interpolation
+
+    try:
+        from timm.data import create_transform as _timm_create_transform
+        from timm.data.constants import IMAGENET_DEFAULT_MEAN as _T_MEAN
+        from timm.data.constants import IMAGENET_DEFAULT_STD as _T_STD
+
+        if is_train and three_augment and not no_aug:
+            from timm.data.random_erasing import RandomErasing as _TimmRE
+            from timm.data.transforms import RandomResizedCropAndInterpolation as _TimmRRC
+            from torchvision import transforms as _tv_t
+
+            ops: List[Callable] = [
+                _TimmRRC(img_size, scale=tuple(scale), ratio=tuple(ratio), interpolation=interp),
+                _tv_t.RandomHorizontalFlip(p=hflip),
+            ]
+            if vflip > 0.0:
+                ops.append(_tv_t.RandomVerticalFlip(p=vflip))
+            ops.append(_PILThreeAugChoice())
+            if cj_clean is not None:
+                ops.append(_tv_t.ColorJitter(cj_clean, cj_clean, cj_clean))
+            ops.extend([_tv_t.ToTensor(), _tv_t.Normalize(mean=torch.tensor(_T_MEAN), std=torch.tensor(_T_STD))])
+            if reprob > 0.0 and recount > 0:
+                ops.append(_TimmRE(reprob, mode=remode, max_count=recount, device="cpu"))
+            return _tv_t.Compose(ops), f"timm.ThreeAugment({interp})"
+
+        if is_train:
+            tf = _timm_create_transform(
+                input_size=(3, int(img_size), int(img_size)),
+                is_training=True,
+                no_aug=bool(no_aug),
+                scale=tuple(scale),
+                ratio=tuple(ratio),
+                hflip=float(hflip),
+                vflip=float(vflip),
+                color_jitter=cj_clean,
+                auto_augment=aa_clean,
+                interpolation=interp,
+                mean=_T_MEAN,
+                std=_T_STD,
+                re_prob=float(reprob),
+                re_mode=str(remode),
+                re_count=int(recount),
+            )
+            tag = "timm.no_aug" if no_aug else f"timm.create_transform({aa_clean or 'no-aa'},{interp})"
+            return tf, tag
+
+        tf_val = _timm_create_transform(
+            input_size=(3, int(img_size), int(img_size)),
+            is_training=False,
+            interpolation=eval_interpolation,
+            mean=_T_MEAN,
+            std=_T_STD,
+            crop_pct=float(crop_pct),
+        )
+        return tf_val, f"timm.eval(crop_pct={crop_pct:g},{eval_interpolation})"
+    except Exception:
+        tf_fb = _PILRepNeXtTransform(
+            img_size=img_size,
+            is_train=is_train,
+            no_aug=no_aug,
+            scale=scale,
+            ratio=ratio,
+            hflip=hflip,
+            vflip=vflip,
+            color_jitter=color_jitter,
+            aa=aa_clean,
+            interpolation=interp,
+            reprob=reprob,
+            remode=remode,
+            recount=recount,
+            crop_pct=crop_pct,
+            three_augment=three_augment,
+        )
+        if is_train:
+            tag = "pil-timm.no_aug" if no_aug else (
+                f"pil-timm.ThreeAugment({interp})" if three_augment else f"pil-timm.create_transform({aa_clean or 'no-aa'},{interp})"
+            )
+        else:
+            tag = f"pil-timm.eval(crop_pct={crop_pct:g},{eval_interpolation})"
+        return tf_fb, tag
+
+
+def _timm_rand_bbox(img_shape: Tuple[int, ...], lam: float, margin: float = 0.0) -> Tuple[int, int, int, int]:
+    ratio = math.sqrt(max(0.0, 1.0 - float(lam)))
+    img_h, img_w = int(img_shape[-2]), int(img_shape[-1])
+    cut_h, cut_w = int(img_h * ratio), int(img_w * ratio)
+    margin_y, margin_x = int(margin * cut_h), int(margin * cut_w)
+    cy = int(np.random.randint(0 + margin_y, max(1, img_h - margin_y)))
+    cx = int(np.random.randint(0 + margin_x, max(1, img_w - margin_x)))
+    yl = int(np.clip(cy - cut_h // 2, 0, img_h))
+    yh = int(np.clip(cy + cut_h // 2, 0, img_h))
+    xl = int(np.clip(cx - cut_w // 2, 0, img_w))
+    xh = int(np.clip(cx + cut_w // 2, 0, img_w))
+    return yl, yh, xl, xh
+
+
+def _timm_rand_bbox_minmax(img_shape: Tuple[int, ...], minmax: Tuple[float, float]) -> Tuple[int, int, int, int]:
+    img_h, img_w = int(img_shape[-2]), int(img_shape[-1])
+    cut_h = int(np.random.randint(max(1, int(img_h * minmax[0])), max(2, int(img_h * minmax[1]))))
+    cut_w = int(np.random.randint(max(1, int(img_w * minmax[0])), max(2, int(img_w * minmax[1]))))
+    yl = int(np.random.randint(0, max(1, img_h - cut_h)))
+    xl = int(np.random.randint(0, max(1, img_w - cut_w)))
+    return yl, yl + cut_h, xl, xl + cut_w
+
+
+def _timm_cutmix_bbox_and_lam(
+    img_shape: Tuple[int, ...],
+    lam: float,
+    ratio_minmax: Optional[Tuple[float, float]] = None,
+    correct_lam: bool = True,
+) -> Tuple[Tuple[int, int, int, int], float]:
+    if ratio_minmax is not None:
+        yl, yu, xl, xu = _timm_rand_bbox_minmax(img_shape, ratio_minmax)
+    else:
+        yl, yu, xl, xu = _timm_rand_bbox(img_shape, lam)
+    if correct_lam or ratio_minmax is not None:
+        bbox_area = (yu - yl) * (xu - xl)
+        lam = 1.0 - float(bbox_area) / float(max(1, img_shape[-2] * img_shape[-1]))
+    return (yl, yu, xl, xu), float(lam)
+
+
+class RepNeXtMixup:
+    """Exact 1:1 implementation of ``timm.data.Mixup`` used in ``suous/RepNeXt`` (``batch`` / ``pair`` / ``elem``).
+
+    Preserves exact ``timm`` pairing (``x.flip(0)`` across all 3 modes!), ``cutmix_minmax``,
+    ``correct_lam=True``, and ``mixup_target`` smoothing — while ALSO returning ``(lam, flip_perm)``
+    so offline Top-K shards blend teacher targets with 100% mathematical fidelity!
+    """
+
+    def __init__(
+        self,
+        mixup_alpha: float = 0.8,
+        cutmix_alpha: float = 1.0,
+        cutmix_minmax: Optional[Tuple[float, float]] = None,
+        prob: float = 1.0,
+        switch_prob: float = 0.5,
+        mode: str = "batch",
+        correct_lam: bool = True,
+        label_smoothing: float = 0.1,
+        num_classes: int = 1000,
+    ) -> None:
+        self.mixup_alpha = float(mixup_alpha)
+        self.cutmix_alpha = float(cutmix_alpha)
+        self.cutmix_minmax = tuple(float(v) for v in cutmix_minmax) if cutmix_minmax is not None else None
+        if self.cutmix_minmax is not None:
+            assert len(self.cutmix_minmax) == 2
+            self.cutmix_alpha = 1.0
+        self.mix_prob = float(prob)
+        self.switch_prob = float(switch_prob)
+        self.mode = str(mode).lower().strip()
+        if self.mode not in ("batch", "pair", "elem"):
+            raise ValueError(f"mixup_mode must be 'batch', 'pair', or 'elem', got {mode!r}")
+        self.correct_lam = bool(correct_lam)
+        self.label_smoothing = float(label_smoothing)
+        self.num_classes = int(num_classes)
+        self.mixup_enabled = True
+
+    @property
+    def active(self) -> bool:
+        return self.mixup_alpha > 0.0 or self.cutmix_alpha > 0.0 or self.cutmix_minmax is not None
+
+    def _params_per_elem(self, batch_size: int) -> Tuple[np.ndarray, np.ndarray]:
+        lam = np.ones(batch_size, dtype=np.float32)
+        use_cutmix = np.zeros(batch_size, dtype=bool)
+        if self.mixup_enabled and self.active:
+            if self.mixup_alpha > 0.0 and self.cutmix_alpha > 0.0:
+                use_cutmix = np.random.rand(batch_size) < self.switch_prob
+                lam_mix = np.where(
+                    use_cutmix,
+                    np.random.beta(self.cutmix_alpha, self.cutmix_alpha, size=batch_size),
+                    np.random.beta(self.mixup_alpha, self.mixup_alpha, size=batch_size),
+                )
+            elif self.mixup_alpha > 0.0:
+                lam_mix = np.random.beta(self.mixup_alpha, self.mixup_alpha, size=batch_size)
+            else:
+                use_cutmix = np.ones(batch_size, dtype=bool)
+                lam_mix = np.random.beta(self.cutmix_alpha, self.cutmix_alpha, size=batch_size)
+            lam = np.where(np.random.rand(batch_size) < self.mix_prob, lam_mix.astype(np.float32), lam)
+        return lam, use_cutmix
+
+    def _params_per_batch(self) -> Tuple[float, bool]:
+        lam = 1.0
+        use_cutmix = False
+        if self.mixup_enabled and self.active and np.random.rand() < self.mix_prob:
+            if self.mixup_alpha > 0.0 and self.cutmix_alpha > 0.0:
+                use_cutmix = bool(np.random.rand() < self.switch_prob)
+                lam_mix = (
+                    np.random.beta(self.cutmix_alpha, self.cutmix_alpha)
+                    if use_cutmix
+                    else np.random.beta(self.mixup_alpha, self.mixup_alpha)
+                )
+            elif self.mixup_alpha > 0.0:
+                lam_mix = np.random.beta(self.mixup_alpha, self.mixup_alpha)
+            else:
+                use_cutmix = True
+                lam_mix = np.random.beta(self.cutmix_alpha, self.cutmix_alpha)
+            lam = float(lam_mix)
+        return lam, use_cutmix
+
+    def _mix_target(self, target: torch.Tensor, lam: float | torch.Tensor) -> torch.Tensor:
+        off_value = self.label_smoothing / max(self.num_classes, 1)
+        on_value = 1.0 - self.label_smoothing + off_value
+        b = target.shape[0]
+        y1 = torch.full((b, self.num_classes), off_value, device=target.device, dtype=torch.float32)
+        y1.scatter_(1, target.long().view(-1, 1), on_value)
+        if isinstance(lam, float) and lam == 1.0:
+            return y1
+        y2 = y1.flip(0)
+        return y1 * lam + y2 * (1.0 - lam)
+
+    def apply(
+        self,
+        x: torch.Tensor,
+        target: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, bool, float | torch.Tensor, Optional[torch.Tensor]]:
+        """Run exact timm Mixup/CutMix and also return ``(used_mix, lam, flip_perm)`` for offline KD."""
+        b = int(x.shape[0])
+        if (not self.mixup_enabled) or (not self.active) or b < 2 or (b % 2 != 0):
+            return x, self._mix_target(target, 1.0), False, 1.0, None
+
+        flip_perm = torch.arange(b - 1, -1, -1, device=x.device, dtype=torch.long)
+        x_out = x.clone()
+
+        if self.mode == "elem":
+            lam_batch, use_cutmix = self._params_per_elem(b)
+            for i in range(b):
+                j = b - i - 1
+                li = float(lam_batch[i])
+                if li != 1.0:
+                    if use_cutmix[i]:
+                        (yl, yh, xl, xh), li = _timm_cutmix_bbox_and_lam(
+                            x[i].shape, li, ratio_minmax=self.cutmix_minmax, correct_lam=self.correct_lam
+                        )
+                        x_out[i][:, yl:yh, xl:xh] = x[j][:, yl:yh, xl:xh]
+                        lam_batch[i] = li
+                    else:
+                        x_out[i] = x[i] * li + x[j] * (1.0 - li)
+            lam_t = torch.tensor(lam_batch, device=x.device, dtype=torch.float32).unsqueeze(1)
+            used_mix = bool(np.any(lam_batch != 1.0))
+            return x_out, self._mix_target(target, lam_t), used_mix, lam_t, (flip_perm if used_mix else None)
+
+        if self.mode == "pair":
+            lam_half, use_cutmix = self._params_per_elem(b // 2)
+            for i in range(b // 2):
+                j = b - i - 1
+                li = float(lam_half[i])
+                if li != 1.0:
+                    if use_cutmix[i]:
+                        (yl, yh, xl, xh), li = _timm_cutmix_bbox_and_lam(
+                            x[i].shape, li, ratio_minmax=self.cutmix_minmax, correct_lam=self.correct_lam
+                        )
+                        x_out[i][:, yl:yh, xl:xh] = x[j][:, yl:yh, xl:xh]
+                        x_out[j][:, yl:yh, xl:xh] = x[i][:, yl:yh, xl:xh]
+                        lam_half[i] = li
+                    else:
+                        x_out[i] = x[i] * li + x[j] * (1.0 - li)
+                        x_out[j] = x[j] * li + x[i] * (1.0 - li)
+            lam_full = np.concatenate((lam_half, lam_half[::-1]))
+            lam_t = torch.tensor(lam_full, device=x.device, dtype=torch.float32).unsqueeze(1)
+            used_mix = bool(np.any(lam_full != 1.0))
+            return x_out, self._mix_target(target, lam_t), used_mix, lam_t, (flip_perm if used_mix else None)
+
+        # mode == "batch" (default in RepNeXt!)
+        lam_b, use_cutmix_b = self._params_per_batch()
+        if lam_b == 1.0:
+            return x_out, self._mix_target(target, 1.0), False, 1.0, None
+        if use_cutmix_b:
+            (yl, yh, xl, xh), lam_b = _timm_cutmix_bbox_and_lam(
+                x.shape, lam_b, ratio_minmax=self.cutmix_minmax, correct_lam=self.correct_lam
+            )
+            x_out[:, :, yl:yh, xl:xh] = x.flip(0)[:, :, yl:yh, xl:xh]
+        else:
+            x_out = x_out * lam_b + x.flip(0) * (1.0 - lam_b)
+        return x_out, self._mix_target(target, lam_b), True, lam_b, flip_perm
+
+    def __call__(self, x: torch.Tensor, target: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        x_mixed, y_mixed, _, _, _ = self.apply(x, target)
+        return x_mixed, y_mixed

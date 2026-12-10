@@ -5,14 +5,21 @@
 from __future__ import annotations
 
 import copy
+import pickle
 import subprocess
 import sys
 from pathlib import Path
 
+from PIL import Image
 import torch
 import torch.nn as nn
 
-from morphodet.data.imagenet import GPUImageNetAugmenter, mixup_cutmix_batch
+from morphodet.data.imagenet import (
+    GPUImageNetAugmenter,
+    RepNeXtMixup,
+    build_repnext_transform,
+    mixup_cutmix_batch,
+)
 from morphodet.lagrangian import (
     BaldwinConnectomeEvolver,
     LagNet,
@@ -410,7 +417,52 @@ def test_repnext_dual_head_distillation_fusion_and_augmentation():
         max_diff = (logits_before - logits_after).abs().max().item()
         assert max_diff < 1e-5, f"RepNeXt dual-head fusion mismatch: max_diff={max_diff}"
 
-    # 4. Verify GPUImageNetAugmenter RepNeXt pixel RandomErasing + RandAugment M=1.0 + exact 248->224 val crop_pct=0.9
+    # 4. Verify EXACT RepNeXt / timm transform builder (rand-m9-mstd0.5-inc1, ThreeAugment, no_aug, eval crop_pct=0.90) & picklability
+    pil_img = Image.fromarray(torch.randint(0, 256, (120, 160, 3), dtype=torch.uint8).numpy(), mode="RGB")
+    for kw in (
+        dict(is_train=True, aa="rand-m9-mstd0.5-inc1", color_jitter=0.4, reprob=0.25, remode="pixel", recount=1),
+        dict(is_train=True, aa="rand-m1-mstd0.5-inc1", color_jitter=0.0, reprob=0.25, remode="pixel", recount=1),
+        dict(is_train=True, aa="none", color_jitter=0.4, reprob=0.25, remode="rand", recount=1),
+        dict(is_train=True, three_augment=True, color_jitter=0.3, reprob=0.25, remode="pixel", recount=1),
+        dict(is_train=True, no_aug=True),
+        dict(is_train=False, crop_pct=0.90, eval_interpolation="bicubic"),
+    ):
+        tf, tf_name = build_repnext_transform(img_size=64, **kw)
+        assert isinstance(tf_name, str) and len(tf_name) > 0
+        tf_unpickled = pickle.loads(pickle.dumps(tf))
+        t_out = tf_unpickled(pil_img)
+        assert t_out.shape == (3, 64, 64) and t_out.dtype == torch.float32 and torch.isfinite(t_out).all()
+
+    # 5. Verify RepNeXtMixup (exact timm Mixup: batch / pair / elem / cutmix_minmax) + LagNetLoss per-sample mix_lam!
+    for m_mode in ("batch", "pair", "elem"):
+        mfn = RepNeXtMixup(
+            mixup_alpha=0.8,
+            cutmix_alpha=1.0,
+            prob=1.0,
+            switch_prob=0.5,
+            mode=m_mode,
+            label_smoothing=0.1,
+            num_classes=12,
+        )
+        xm, ym, used_m, lam_m, perm_m = mfn.apply(x, y)
+        assert xm.shape == x.shape and ym.shape == (4, 12) and used_m and perm_m is not None
+        assert torch.equal(perm_m, torch.tensor([3, 2, 1, 0]))
+        model.train()
+        out_m = model.forward_lagrangian(xm)
+        loss_m, _ = crit_hard(out_m, ym, teacher_idx=t_idx, teacher_val=t_val, mix_lam=lam_m, mix_perm=perm_m)
+        assert torch.isfinite(loss_m)
+        loss_m.backward()
+        model.zero_grad(set_to_none=True)
+
+    # Verify cutmix_minmax + mixup_enabled=False
+    mfn_mm = RepNeXtMixup(mixup_alpha=0.0, cutmix_alpha=1.0, cutmix_minmax=(0.2, 0.6), prob=1.0, mode="batch", num_classes=12)
+    xm2, ym2, used_m2, _, _ = mfn_mm.apply(x, y)
+    assert used_m2 and xm2.shape == x.shape and ym2.shape == (4, 12)
+    mfn_mm.mixup_enabled = False
+    xm_off, ym_off, used_off, lam_off, perm_off = mfn_mm.apply(x, y)
+    assert (not used_off) and lam_off == 1.0 and perm_off is None and torch.equal(xm_off, x)
+
+    # 6. Verify GPUImageNetAugmenter fallback pixel RandomErasing + RandAugment + exact val crop
     aug = GPUImageNetAugmenter(
         color_jitter=0.0,
         three_aug_prob=0.0,
@@ -418,7 +470,7 @@ def test_repnext_dual_head_distillation_fusion_and_augmentation():
         re_mode="pixel",
         re_count=1,
         ra_num_ops=2,
-        ra_magnitude=1.0,
+        ra_magnitude=9.0,
         ra_mstd=0.5,
         ra_geo=True,
         img_size=64,
@@ -429,7 +481,6 @@ def test_repnext_dual_head_distillation_fusion_and_augmentation():
     aug_val = aug(raw_u8, is_train=False)
     assert aug_train.shape == (4, 3, 64, 64) and torch.isfinite(aug_train).all()
     assert aug_val.shape == (4, 3, 64, 64) and torch.isfinite(aug_val).all()
-    # Pixel noise RE must inject variance even onto a uniform 128 image!
     assert aug_train.std().item() > 0.05
 
 
@@ -455,6 +506,24 @@ def test_train_lagnet_v101_synthetic_cli_smoke(tmp_path: Path):
         "0",
         "--batch-size",
         "16",
+        "--aa",
+        "rand-m9-mstd0.5-inc1",
+        "--mixup",
+        "0.8",
+        "--cutmix",
+        "1.0",
+        "--mixup-mode",
+        "batch",
+        "--reprob",
+        "0.25",
+        "--remode",
+        "pixel",
+        "--recount",
+        "1",
+        "--smoothing",
+        "0.1",
+        "--crop-pct",
+        "0.9",
         "--tick-choices",
         "2,3,4",
         "--cooldown-epochs",

@@ -157,7 +157,7 @@ class LagNetLoss(nn.Module):
         teacher_idx: Optional[torch.Tensor] = None,
         teacher_val: Optional[torch.Tensor] = None,
         teacher_logits: Optional[torch.Tensor] = None,
-        mix_lam: Optional[float] = None,
+        mix_lam: Optional[float | torch.Tensor] = None,
         mix_perm: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         logits_seq = outputs["logits_seq"]  # [B, T, K] (from head)
@@ -210,11 +210,11 @@ class LagNetLoss(nn.Module):
                     kd_a = F.cross_entropy(kd_logits_bt, t_a_bt, reduction="none").view(b, t_steps)
                     if is_mixed:
                         assert mix_perm is not None and mix_lam is not None
-                        lam = float(mix_lam)
+                        lam_w = mix_lam.float().view(b, 1) if isinstance(mix_lam, torch.Tensor) else float(mix_lam)
                         t_top1_b = t_top1_a[mix_perm]
                         t_b_bt = t_top1_b.unsqueeze(1).expand(-1, t_steps).reshape(b * t_steps)
                         kd_b = F.cross_entropy(kd_logits_bt, t_b_bt, reduction="none").view(b, t_steps)
-                        kd_mat = lam * kd_a + (1.0 - lam) * kd_b
+                        kd_mat = lam_w * kd_a + (1.0 - lam_w) * kd_b
                     else:
                         kd_mat = kd_a
                     kd_eff = kd_mat
@@ -224,12 +224,12 @@ class LagNetLoss(nn.Module):
                     kd_a, eff_a = self._sparse_dkd_mat(log_p_s_full, kd_logits_seq_f, t_idx_l, t_val_f, t_kd)
                     if is_mixed:
                         assert mix_perm is not None and mix_lam is not None
-                        lam = float(mix_lam)
+                        lam_w = mix_lam.float().view(b, 1) if isinstance(mix_lam, torch.Tensor) else float(mix_lam)
                         kd_b, eff_b = self._sparse_dkd_mat(
                             log_p_s_full, kd_logits_seq_f, t_idx_l[mix_perm], t_val_f[mix_perm], t_kd
                         )
-                        kd_mat = lam * kd_a + (1.0 - lam) * kd_b
-                        kd_eff = lam * eff_a + (1.0 - lam) * eff_b
+                        kd_mat = lam_w * kd_a + (1.0 - lam_w) * kd_b
+                        kd_eff = lam_w * eff_a + (1.0 - lam_w) * eff_b
                     else:
                         kd_mat, kd_eff = kd_a, eff_a
 

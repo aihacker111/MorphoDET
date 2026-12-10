@@ -48,9 +48,11 @@ if str(ROOT) not in sys.path:
 from morphodet.data.imagenet import (
     GPUImageNetAugmenter,
     ImageFolderDataset,
+    RepNeXtMixup,
     ShardedImageNetDataset,
     SyntheticImageNetDataset,
-    mixup_cutmix_batch,
+    _parse_timm_rand_augment_str,
+    build_repnext_transform,
 )
 from morphodet.lagrangian import (
     BaldwinConnectomeEvolver,
@@ -240,10 +242,10 @@ def main() -> None:
     parser.add_argument("--data-dir", type=str, default="data/imagenet")
     parser.add_argument("--shards-dir", type=str, default="", help="Sequential ImageNet .msh shards directory")
     parser.add_argument("--img-size", type=int, default=224)
-    parser.add_argument("--eval-crop-pct", type=float, default=0.9, help="Validation crop_pct (RepNeXt default=0.9 -> 248->224)")
+    parser.add_argument("--crop-pct", "--eval-crop-pct", dest="crop_pct", type=float, default=0.90, help="Validation center crop_pct (RepNeXt=0.90 -> 248->224)")
     parser.add_argument("--num-classes", type=int, default=1000)
 
-    # Optimization & Schedule (Exact RepNeXt M0/M1 StarNet/MogaNet Recipe: AdamW lr=3e-3 @ bs=1024, 300+10ep)
+    # Optimization & Schedule (Exact RepNeXt AdamW + Cosine 300ep + 5ep warmup + 10ep cooldown)
     parser.add_argument("--epochs", type=int, default=300, help="Cosine schedule epochs (total run = epochs + lr_cooldown_epochs)")
     parser.add_argument("--lr-cooldown-epochs", type=int, default=10, help="Extra RepNeXt cooldown epochs held at min_lr=1e-6")
     parser.add_argument("--cooldown-epochs", type=int, default=0, help="Optional legacy final clean-aug epochs (0 = exact RepNeXt)")
@@ -257,8 +259,8 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=0.025)
     parser.add_argument("--drop-rate", type=float, default=-1.0, help="Classifier dropout (-1 = preset)")
     parser.add_argument("--clip-mode", type=str, choices=["norm", "agc"], default="norm", help="Gradient clipping mode (norm | agc)")
-    parser.add_argument("--grad-clip", type=float, default=0.0, help="Grad clip threshold (0 = off like RepNeXt-M0; e.g. 5.0 norm or 0.02 agc)")
-    parser.add_argument("--label-smoothing", type=float, default=0.1, help="Label smoothing (RepNeXt default=0.1)")
+    parser.add_argument("--grad-clip", type=float, default=0.0, help="Grad clip threshold (0 = off like RepNeXt moganet; e.g. 5.0 norm or 0.02 agc)")
+    parser.add_argument("--smoothing", "--label-smoothing", dest="smoothing", type=float, default=0.1, help="Label smoothing (RepNeXt default=0.1)")
 
     # Certainty-Driven Objective, Halting & Population-Based Baldwin Evolution
     parser.add_argument("--ts-weight", type=float, default=0.05, help="Delta-Hebbian trans-saccadic expectation weight")
@@ -271,28 +273,33 @@ def main() -> None:
     parser.add_argument("--baldwin-until-epoch", type=int, default=180, help="Stop Baldwin evolution after this epoch")
     parser.add_argument("--baldwin-samples", type=int, default=1024, help="Diverse validation images pooled per Baldwin generation")
 
-    # RepNeXt Augmentation & Dual-Head Distillation (Exact M0/M1 Distill Recipe!)
+    # EXACT RepNeXt / timm Augmentation Parameters (1:1 with suous/RepNeXt moganet_train.py & main.py!)
     parser.add_argument("--no-channels-last", action="store_true", help="Disable NHWC channels_last layout")
-    parser.add_argument("--mixup-alpha", type=float, default=0.8, help="MixUp Beta alpha (RepNeXt=0.8)")
-    parser.add_argument("--cutmix-alpha", type=float, default=0.2, help="CutMix Beta alpha (RepNeXt=0.2)")
+    parser.add_argument("--no-aug", action="store_true", default=False, help="Disable all training augmentation")
+    parser.add_argument("--scale", type=float, nargs=2, default=[0.08, 1.0], metavar=("MIN", "MAX"), help="RRC area scale range (RepNeXt=[0.08, 1.0])")
+    parser.add_argument("--ratio", type=float, nargs=2, default=[3.0 / 4.0, 4.0 / 3.0], metavar=("MIN", "MAX"), help="RRC aspect ratio range (RepNeXt=[0.75, 1.3333])")
+    parser.add_argument("--hflip", type=float, default=0.5, help="Horizontal flip probability (RepNeXt=0.5)")
+    parser.add_argument("--vflip", type=float, default=0.0, help="Vertical flip probability (RepNeXt=0.0)")
+    parser.add_argument("--color-jitter", type=float, default=0.4, help="Color jitter factor (RepNeXt=0.4; disabled by timm when --aa active)")
+    parser.add_argument("--aa", type=str, default="rand-m9-mstd0.5-inc1", help="Exact timm AutoAugment/RandAugment policy string (RepNeXt default: rand-m9-mstd0.5-inc1)")
+    parser.add_argument("--ThreeAugment", "--three-augment", dest="three_augment", action="store_true", default=False, help="Enable DeiT-III/RepNeXt ThreeAugment (Grayscale/Solarize/Blur)")
+    parser.add_argument("--train-interpolation", type=str, default="random", help="Training resize interpolation: random | bilinear | bicubic (RepNeXt moganet=random, main=bicubic)")
+    parser.add_argument("--eval-interpolation", type=str, default="bicubic", help="Validation resize interpolation: bicubic | bilinear (RepNeXt=bicubic)")
+    parser.add_argument("--reprob", "--random-erase", dest="reprob", type=float, default=0.25, help="RandomErasing probability (RepNeXt=0.25)")
+    parser.add_argument("--remode", "--re-mode", dest="remode", type=str, choices=["pixel", "rand", "const"], default="pixel", help="RandomErasing mode (RepNeXt=pixel)")
+    parser.add_argument("--recount", "--re-count", dest="recount", type=int, default=1, help="RandomErasing count (RepNeXt=1)")
+    parser.add_argument("--mixup", "--mixup-alpha", dest="mixup", type=float, default=0.8, help="MixUp alpha (RepNeXt=0.8)")
+    parser.add_argument("--cutmix", "--cutmix-alpha", dest="cutmix", type=float, default=1.0, help="CutMix alpha (RepNeXt default=1.0; M0/M1 YAML=0.2)")
+    parser.add_argument("--cutmix-minmax", type=float, nargs=2, default=None, metavar=("MIN", "MAX"), help="Optional CutMix min/max bbox ratio")
     parser.add_argument("--mixup-prob", type=float, default=1.0, help="MixUp/CutMix probability (RepNeXt=1.0)")
     parser.add_argument("--mixup-switch-prob", type=float, default=0.5, help="Prob of switching from MixUp to CutMix (RepNeXt=0.5)")
+    parser.add_argument("--mixup-mode", type=str, choices=["batch", "pair", "elem"], default="batch", help="Exact timm Mixup mode (RepNeXt=batch)")
     parser.add_argument("--mixup-off-epoch", type=int, default=0, help="Disable MixUp/CutMix starting at this epoch (0 = never, RepNeXt default)")
-    parser.add_argument("--crop-min-scale", type=float, default=0.08, help="RRC min area scale (RepNeXt=0.08)")
-    parser.add_argument("--color-jitter", type=float, default=0.0, help="Color jitter strength (RepNeXt MogaNet=0.0)")
-    parser.add_argument("--three-aug-prob", type=float, default=0.0)
-    parser.add_argument("--random-erase", type=float, default=0.25, help="RandomErasing prob (RepNeXt=0.25)")
-    parser.add_argument("--re-mode", type=str, choices=["pixel", "const"], default="pixel", help="RandomErasing fill mode (RepNeXt=pixel)")
-    parser.add_argument("--re-count", type=int, default=1, help="RandomErasing max count (RepNeXt=1)")
-    parser.add_argument("--rand-augment", action="store_true", default=True, help="Enable GPU RandAugment (ON by default like RepNeXt)")
-    parser.add_argument("--no-rand-augment", action="store_true", help="Disable RandAugment")
-    parser.add_argument("--ra-num-ops", type=int, default=2, help="RandAugment ops N (RepNeXt=2)")
-    parser.add_argument("--ra-magnitude", type=float, default=1.0, help="RandAugment magnitude M (RepNeXt M0/M1=1.0 -> rand-m1-mstd0.5-inc1)")
-    parser.add_argument("--ra-mstd", type=float, default=0.5, help="RandAugment magnitude std (RepNeXt=0.5)")
-    parser.add_argument("--ra-no-geo", action="store_true", help="Disable geometric Rotate/Shear/Translate inside RandAugment")
+
+    # RepNeXt Dual-Head Distillation (Online Teacher OR Fast Offline Shards)
     parser.add_argument("--distillation-type", type=str, choices=["hard", "soft", "none"], default="hard", help="RepNeXt distillation type (hard | soft | none)")
-    parser.add_argument("--distill-alpha", type=float, default=0.5, help="RepNeXt distillation weight alpha (default=0.5)")
-    parser.add_argument("--distill-temp", type=float, default=1.0, help="Soft distillation temperature tau (default=1.0)")
+    parser.add_argument("--distill-alpha", "--distillation-alpha", dest="distill_alpha", type=float, default=0.5, help="RepNeXt distillation weight alpha (default=0.5)")
+    parser.add_argument("--distill-temp", "--distillation-tau", dest="distill_temp", type=float, default=1.0, help="Soft distillation temperature tau (default=1.0)")
     parser.add_argument("--nckd-weight", type=float, default=0.0, help="Optional Sparse NCKD weight (only used when --distillation-type soft)")
     parser.add_argument("--nckd-temp", type=float, default=2.0, help="Temperature strictly inside Top-2..K sibling classes")
     parser.add_argument("--single-head", action="store_true", help="Disable RepNeXt dual distillation head (use single head only)")
@@ -330,8 +337,39 @@ def main() -> None:
     grad_accum = max(1, args.grad_accum)
     eff_bs = args.batch_size * grad_accum
 
-    # Dataset loading
+    # Dataset & Exact RepNeXt / timm Augmentation Pipeline
     use_shards = bool(args.shards_dir) and args.dataset == "imagenet"
+    use_timm_aug = (args.dataset == "imagenet") and (not args.gpu_rrc)
+    train_tf = None
+    val_tf = None
+    train_tf_name = "synthetic"
+    val_tf_name = "synthetic"
+    if use_timm_aug:
+        train_tf, train_tf_name = build_repnext_transform(
+            img_size=args.img_size,
+            is_train=True,
+            no_aug=args.no_aug,
+            scale=(float(args.scale[0]), float(args.scale[1])),
+            ratio=(float(args.ratio[0]), float(args.ratio[1])),
+            hflip=args.hflip,
+            vflip=args.vflip,
+            color_jitter=args.color_jitter,
+            aa=args.aa,
+            train_interpolation=args.train_interpolation,
+            eval_interpolation=args.eval_interpolation,
+            reprob=args.reprob,
+            remode=args.remode,
+            recount=args.recount,
+            crop_pct=args.crop_pct,
+            three_augment=args.three_augment,
+        )
+        val_tf, val_tf_name = build_repnext_transform(
+            img_size=args.img_size,
+            is_train=False,
+            eval_interpolation=args.eval_interpolation,
+            crop_pct=args.crop_pct,
+        )
+
     if args.dataset == "synthetic":
         num_classes = min(args.num_classes, 50)
         train_ds = SyntheticImageNetDataset(num_samples=256, img_size=args.img_size, num_classes=num_classes, seed=42)
@@ -342,8 +380,10 @@ def main() -> None:
             split="train",
             img_size=args.img_size,
             is_train=True,
-            crop_min_scale=args.crop_min_scale,
-            return_uint8=True,
+            crop_min_scale=float(args.scale[0]),
+            return_uint8=(not use_timm_aug),
+            transform=train_tf,
+            transform_name=train_tf_name,
             fast_io=args.fast_io,
             gpu_rrc=args.gpu_rrc,
             gpu_src_size=args.gpu_src_size,
@@ -354,8 +394,10 @@ def main() -> None:
             split="val",
             img_size=args.img_size,
             is_train=False,
-            eval_crop_pct=args.eval_crop_pct,
-            return_uint8=True,
+            eval_crop_pct=args.crop_pct,
+            return_uint8=(not use_timm_aug),
+            transform=val_tf,
+            transform_name=val_tf_name,
             fast_io=args.fast_io,
             gpu_rrc=args.gpu_rrc,
             gpu_src_size=args.gpu_src_size,
@@ -365,8 +407,8 @@ def main() -> None:
         print(
             f"Loaded sequential shards from {args.shards_dir}: {len(train_ds):,d} train "
             f"({len(train_ds.shards)} shards) + {len(val_ds):,d} val ({len(val_ds.shards)} shards) "
-            f"| classes={num_classes} | top_k={train_ds.top_k} | crop_pct={args.eval_crop_pct:.3f} "
-            f"| IO={'fast-RAM' if args.fast_io else 'hdd-lock'} | Decode={train_ds.jpeg_backend}",
+            f"| classes={num_classes} | top_k={train_ds.top_k} | crop_pct={args.crop_pct:.3f} "
+            f"| IO={'fast-RAM' if args.fast_io else 'hdd-lock'} | TrainAug={train_ds.jpeg_backend} | ValAug={val_ds.jpeg_backend}",
             flush=True,
         )
     else:
@@ -375,17 +417,19 @@ def main() -> None:
             data_root / "train",
             img_size=args.img_size,
             is_train=True,
-            crop_min_scale=args.crop_min_scale,
+            crop_min_scale=float(args.scale[0]),
             color_jitter=0.0,
             random_erase_prob=0.0,
-            return_uint8=True,
+            return_uint8=(not use_timm_aug),
+            transform=train_tf,
         )
         val_ds = ImageFolderDataset(
             data_root / "val",
             img_size=args.img_size,
             is_train=False,
-            eval_crop_pct=args.eval_crop_pct,
-            return_uint8=True,
+            eval_crop_pct=args.crop_pct,
+            return_uint8=(not use_timm_aug),
+            transform=val_tf,
         )
         num_classes = train_ds.num_classes
 
@@ -412,21 +456,25 @@ def main() -> None:
         num_batches = max(1, len(train_loader))
         num_val_batches = max(1, len(val_loader))
 
-    use_gpu_aug = args.dataset == "imagenet"
-    ra_ops_active = 0 if args.no_rand_augment else (args.ra_num_ops if args.rand_augment else 0)
-    gpu_aug = GPUImageNetAugmenter(
-        color_jitter=args.color_jitter,
-        three_aug_prob=args.three_aug_prob,
-        random_erase_prob=args.random_erase,
-        re_mode=args.re_mode,
-        re_count=args.re_count,
-        ra_num_ops=ra_ops_active,
-        ra_magnitude=args.ra_magnitude,
-        ra_mstd=args.ra_mstd,
-        ra_geo=(not args.ra_no_geo),
-        img_size=args.img_size,
-        crop_min_scale=args.crop_min_scale,
-    ).to(device)
+    use_gpu_aug = (args.dataset == "imagenet") and (not use_timm_aug)
+    gpu_aug: Optional[GPUImageNetAugmenter] = None
+    if use_gpu_aug:
+        aa_clean = "" if (not args.aa or args.aa.strip().lower() in ("none", "off", "false")) else args.aa.strip()
+        parsed_aa = _parse_timm_rand_augment_str(aa_clean) if (aa_clean and not args.no_aug) else None
+        ra_ops_active = 0 if (parsed_aa is None or args.three_augment) else int(round(parsed_aa["num_layers"]))
+        gpu_aug = GPUImageNetAugmenter(
+            color_jitter=0.0 if (args.no_aug or parsed_aa is not None) else args.color_jitter,
+            three_aug_prob=1.0 if (args.three_augment and not args.no_aug) else 0.0,
+            random_erase_prob=0.0 if args.no_aug else args.reprob,
+            re_mode=args.remode,
+            re_count=args.recount,
+            ra_num_ops=ra_ops_active,
+            ra_magnitude=float(parsed_aa["magnitude"]) if parsed_aa is not None else 9.0,
+            ra_mstd=float(parsed_aa["mstd"]) if parsed_aa is not None else 0.5,
+            ra_geo=True,
+            img_size=args.img_size,
+            crop_min_scale=float(args.scale[0]),
+        ).to(device)
 
     # Config & Resume
     resume_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
@@ -477,7 +525,18 @@ def main() -> None:
     use_ema = bool(args.model_ema) and (not args.no_ema)
     ema = ModelEMA(model, decay=args.ema_decay) if use_ema else None
 
-    eff_label_smoothing = max(0.0, float(args.label_smoothing))
+    eff_label_smoothing = max(0.0, float(args.smoothing))
+    mixup_fn = RepNeXtMixup(
+        mixup_alpha=args.mixup,
+        cutmix_alpha=args.cutmix,
+        cutmix_minmax=tuple(args.cutmix_minmax) if args.cutmix_minmax else None,
+        prob=args.mixup_prob,
+        switch_prob=args.mixup_switch_prob,
+        mode=args.mixup_mode,
+        correct_lam=True,
+        label_smoothing=eff_label_smoothing,
+        num_classes=num_classes,
+    )
     criterion = LagNetLoss(
         ts_weight=args.ts_weight,
         label_smoothing=eff_label_smoothing,
@@ -628,11 +687,7 @@ def main() -> None:
         tick_weights = None
     tick_rng = random.Random(42)
 
-    ra_tag = (
-        f"rand-m{args.ra_magnitude:g}-mstd{args.ra_mstd:g}-N{ra_ops_active}{'-nogeo' if args.ra_no_geo else ''}"
-        if ra_ops_active > 0
-        else "OFF"
-    )
+    aug_tag = train_tf_name if use_timm_aug else (f"gpu_rrc({args.aa})" if use_gpu_aug else "synthetic")
     ev_tag = (
         f"ON:P={args.baldwin_pop},N={args.baldwin_samples},every={args.baldwin_interval}<=Ep{args.baldwin_until_epoch}"
         if baldwin_evolver is not None
@@ -655,11 +710,11 @@ def main() -> None:
     param_tag = f"fused={inf_params:,d}" + (f" (train={tot_params:,d})" if tot_params != inf_params else "")
     hdr_msg = (
         f"Training LagNet v10.2 x RepNeXt ({cfg.tier.upper()}) | bb={model.backbone_parameter_count():,d} "
-        f"| {param_tag} | GFLOPs={init_gflops:.3f} | img={args.img_size} (crop_pct={args.eval_crop_pct}) "
+        f"| {param_tag} | GFLOPs={init_gflops:.3f} | img={args.img_size} (crop_pct={args.crop_pct}) "
         f"| bs={eff_bs} | ep={args.epochs}+{args.lr_cooldown_epochs} | lr={args.lr:.2e} (w={args.warmup_epochs},min={args.min_lr:.0e}) "
         f"| wd={args.weight_decay} | clip={clip_tag} | EMA={'ON:' + str(args.ema_decay) if use_ema else 'OFF'} "
-        f"| MixUp={args.mixup_alpha}/CutMix={args.cutmix_alpha}/p={args.mixup_prob} | RE={args.random_erase}:{args.re_mode} "
-        f"| RA={ra_tag} | Distill={dist_tag} | TrainT={rh_tag} | Baldwin={ev_tag} "
+        f"| Mixup={args.mixup}/{args.cutmix}/p={args.mixup_prob}/{args.mixup_mode} | RE={args.reprob}:{args.remode}:{args.recount} "
+        f"| Aug={aug_tag} | Distill={dist_tag} | TrainT={rh_tag} | Baldwin={ev_tag} "
         f"| Compile={'ON:modular' if use_compile else 'OFF'} | AMP={'ON:' + args.amp_dtype if use_amp else 'OFF'} "
         f"| {cfg.summary()}"
     )
@@ -685,16 +740,20 @@ def main() -> None:
         else:
             phase_name = "REPNEXT_MATURATION"
 
+        # Exact RepNeXt mixup_off_epoch mechanism (moganet_train.py:748-752)
+        mixup_fn.mixup_enabled = not (in_clean_cooldown or (args.mixup_off_epoch > 0 and epoch >= args.mixup_off_epoch))
+
         if in_clean_cooldown:
             if hasattr(train_ds, "set_augment"):
                 train_ds.set_augment(color_jitter=0.0, random_erase_prob=0.0, crop_min_scale=0.50)
-            gpu_aug.set_augment(
-                color_jitter=0.0,
-                three_aug_prob=0.0,
-                random_erase_prob=0.0,
-                ra_num_ops=0,
-                crop_min_scale=0.50,
-            )
+            if gpu_aug is not None:
+                gpu_aug.set_augment(
+                    color_jitter=0.0,
+                    three_aug_prob=0.0,
+                    random_erase_prob=0.0,
+                    ra_num_ops=0,
+                    crop_min_scale=0.50,
+                )
             if not cooldown_announced:
                 cooldown_announced = True
                 p_msg = f"  [CONSOLIDATION @ Ep {epoch:03d}] Clean augmentation enabled, T={cfg.num_ticks}"
@@ -719,7 +778,7 @@ def main() -> None:
             data_ms_sum += (t_got - t_iter) * 1000.0
 
             images = batch[0].to(device, non_blocking=pin)
-            if use_gpu_aug:
+            if gpu_aug is not None:
                 images = gpu_aug(images, is_train=True)
             if use_channels_last:
                 images = images.to(memory_format=torch.channels_last)
@@ -728,19 +787,7 @@ def main() -> None:
             t_idx = batch[2].to(device, non_blocking=pin) if len(batch) == 4 else None
             t_val = batch[3].to(device, non_blocking=pin) if len(batch) == 4 else None
 
-            mix_off = in_clean_cooldown or (args.mixup_off_epoch > 0 and epoch >= args.mixup_off_epoch)
-            mix_prob = 0.0 if mix_off else max(0.0, float(args.mixup_prob))
-            images_in, targets_in, used_mix, mix_lam, mix_perm = mixup_cutmix_batch(
-                images,
-                targets,
-                num_classes=num_classes,
-                mixup_alpha=args.mixup_alpha,
-                cutmix_alpha=args.cutmix_alpha,
-                prob=mix_prob,
-                switch_prob=args.mixup_switch_prob,
-                label_smoothing=eff_label_smoothing,
-                return_mix_params=True,
-            )
+            images_in, targets_in, used_mix, mix_lam, mix_perm = mixup_fn.apply(images, targets)
             if use_channels_last:
                 images_in = images_in.to(memory_format=torch.channels_last)
 
@@ -855,7 +902,7 @@ def main() -> None:
         with torch.no_grad():
             for vstep, batch in enumerate(val_loader, start=1):
                 images = batch[0].to(device, non_blocking=pin)
-                if use_gpu_aug:
+                if gpu_aug is not None:
                     images = gpu_aug(images, is_train=False)
                 if use_channels_last:
                     images = images.to(memory_format=torch.channels_last)
@@ -985,7 +1032,7 @@ def main() -> None:
             "lagnet_config": cfg.to_dict(),
             "num_classes": num_classes,
             "distillation_type": eff_distill_type,
-            "eval_crop_pct": args.eval_crop_pct,
+            "eval_crop_pct": args.crop_pct,
             "val_top1": val_top1,
             "val_top1_t1": val_top1_t1,
             "val_top5": val_top5,
