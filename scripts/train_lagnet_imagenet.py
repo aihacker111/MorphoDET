@@ -891,6 +891,7 @@ def main() -> None:
         running_ts_t = torch.zeros((), device=device, dtype=torch.float32)
         running_cert_t = torch.zeros((), device=device, dtype=torch.float32)
         log_interval = 20 if num_batches >= 100 else 1
+        opt_log_interval = max(1, log_interval // grad_accum)
 
         optimizer.zero_grad(set_to_none=True)
         t_iter = time.perf_counter()
@@ -974,9 +975,11 @@ def main() -> None:
                 loss_scaled.backward()
 
             accum_count += 1
+            did_opt_step = False
             if accum_count >= grad_accum:
                 _flush_optimizer_step(accum_count)
                 accum_count = 0
+                did_opt_step = True
 
             running_loss_t += loss_parts["loss_total"]
             running_ts_t += loss_parts["loss_ts"]
@@ -986,7 +989,10 @@ def main() -> None:
             gpu_ms_sum += (t_done - t_got) * 1000.0
             t_iter = t_done
 
-            is_log_point = (step == 1) or (step % log_interval == 0) or (step == num_batches)
+            if grad_accum > 1:
+                is_log_point = (did_opt_step and (opt_steps_epoch == 1 or opt_steps_epoch % opt_log_interval == 0 or opt_steps_epoch == opt_steps_total)) or (step == num_batches)
+            else:
+                is_log_point = (step == 1) or (step % log_interval == 0) or (step == num_batches)
             if is_log_point:
                 avg_l = float(running_loss_t.item()) / step
                 avg_ts = float(running_ts_t.item()) / step
@@ -994,24 +1000,25 @@ def main() -> None:
                 if not math.isfinite(avg_l):
                     raise RuntimeError(f"Non-finite loss at Ep {epoch} step {step}: loss={avg_l}")
                 elapsed = t_done - t0
-                rate = step / max(elapsed, 1e-6)
-                eta = max(0, num_batches - step) / max(rate, 1e-6)
-                d_ms = data_ms_sum / step
-                g_ms = gpu_ms_sum / step
+                disp_cur = opt_steps_epoch if grad_accum > 1 else step
+                disp_tot = opt_steps_total if grad_accum > 1 else num_batches
+                rate = max(disp_cur, 1) / max(elapsed, 1e-6)
+                eta = max(0, disp_tot - disp_cur) / max(rate, 1e-6)
+                d_ms = (data_ms_sum / step) * grad_accum
+                g_ms = (gpu_ms_sum / step) * grad_accum
                 cur_lr = optimizer.param_groups[0]["lr"]
-                opt_tag = f" opt={opt_steps_epoch}/{opt_steps_total}" if grad_accum > 1 else ""
                 if is_tty:
-                    bar = render_bar(step, num_batches, width=20)
+                    bar = render_bar(disp_cur, disp_tot, width=20)
                     print(
-                        f"\rEpoch {epoch:03d}/{total_epochs:03d} {bar}{opt_tag} {rate:.1f}it/s "
+                        f"\rEpoch {epoch:03d}/{total_epochs:03d} {bar} {rate:.1f}it/s "
                         f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
                         f"lr={cur_lr:.3e} loss={avg_l:.4f} ts={avg_ts:.3f} cert={avg_c:.2f}\033[K",
                         end="",
                         flush=True,
                     )
-                elif step == 1 or step % max(100, log_interval * 5) == 0 or step == num_batches:
+                elif disp_cur == 1 or disp_cur % max(25, opt_log_interval * 5) == 0 or disp_cur == disp_tot:
                     print(
-                        f"Epoch {epoch:03d}/{total_epochs:03d} [{step}/{num_batches}]{opt_tag} {rate:.1f}it/s "
+                        f"Epoch {epoch:03d}/{total_epochs:03d} [{disp_cur}/{disp_tot}] {rate:.1f}it/s "
                         f"(d={d_ms:.0f}ms g={g_ms:.0f}ms) eta={format_duration(eta)} "
                         f"loss={avg_l:.4f} ts={avg_ts:.3f} cert={avg_c:.2f}",
                         flush=True,
