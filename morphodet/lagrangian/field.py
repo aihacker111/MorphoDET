@@ -191,63 +191,67 @@ class _InvertedResSE(nn.Module):
 
 
 class _TopDownDynamicConvBlock(nn.Module):
-    """Reverse-Hierarchy Top-Down Dynamic Multi-Scale 2D Cortical Block (V4/V5 Focus, v10.2).
+    """Reverse-Hierarchy Top-Down Dynamic Multi-Scale 2D Cortical Block (V4/V5 Focus, LagNet v10.3).
 
-    Top-Down belief code ``td_code`` from the high-level brain dynamically shifts every channel's
-    2D spatial receptive field between fine texture (``k_fine=3``) and holistic part shape
-    (``k_wide=7/5``) with dedicated per-scale BatchNorm BEFORE convex blending (exact variance
-    alignment!), while modulating channel gain!
+    100% biologically unified V4/V5 Top-Down Dynamic Receptive Field Modulation (Moran & Desimone,
+    1985) + Dendritic Gain Modulation:
+      1. Top-Down belief code ``td_code`` dynamically blends fine (``k_fine=3``) and holistic
+         (``k_wide=5/7``) 2D depthwise receptive fields directly on the ``C``-channel sheet (with
+         scale-isolated BatchNorm BEFORE blending) and applies per-channel Top-Down gain!
+      2. Eliminates redundant bottom-up SE and narrow InvertedRes bottlenecks, freeing capacity
+         for 32-aligned wide cortical nonlinear expansion (``V4: 2.0x = 256``, ``V5: 1.625x = 416``)
+         with full-strength residual initialization (``bn3 = 1.0``) for rapid Ep 1-2 convergence!
     """
 
     def __init__(
         self,
         channels: int,
         td_code_dim: int,
-        expand: float = 1.75,
+        expand: float = 2.0,
         k_fine: int = 3,
         k_wide: int = 7,
-        se_reduction: int = 8,
     ) -> None:
         super().__init__()
-        hidden = int(round(channels * expand))
-        self.pw1 = nn.Conv2d(channels, hidden, kernel_size=1, bias=False)
-        self.bn1 = nn.BatchNorm2d(hidden)
+        # Align hidden width to multiple of 32 for peak BF16 Tensor Core utilization!
+        raw_hidden = int(round(channels * expand))
+        hidden = max(32, ((raw_hidden + 16) // 32) * 32)
         self.dw_fine = nn.Conv2d(
-            hidden,
-            hidden,
+            channels,
+            channels,
             kernel_size=k_fine,
             padding=k_fine // 2,
-            groups=hidden,
+            groups=channels,
             bias=False,
         )
-        self.bn_fine = nn.BatchNorm2d(hidden)
+        self.bn_fine = nn.BatchNorm2d(channels)
         self.dw_wide = nn.Conv2d(
-            hidden,
-            hidden,
+            channels,
+            channels,
             kernel_size=k_wide,
             padding=k_wide // 2,
-            groups=hidden,
+            groups=channels,
             bias=False,
         )
-        self.bn_wide = nn.BatchNorm2d(hidden)
-        self.td_mod = nn.Linear(td_code_dim, hidden * 2, bias=True)
+        self.bn_wide = nn.BatchNorm2d(channels)
+        self.td_mod = nn.Linear(td_code_dim, channels * 2, bias=True)
         nn.init.normal_(self.td_mod.weight, std=1e-2)
         nn.init.zeros_(self.td_mod.bias)
-        self.se = _SEBlock(hidden, reduction=se_reduction)
+
+        self.pw1 = nn.Conv2d(channels, hidden, kernel_size=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(hidden)
         self.pw2 = nn.Conv2d(hidden, channels, kernel_size=1, bias=False)
         self.bn3 = nn.BatchNorm2d(channels)
-        nn.init.constant_(self.bn3.weight, 0.5)
         self.act = nn.SiLU(inplace=True)
 
     def forward(self, x: torch.Tensor, td_code: torch.Tensor) -> torch.Tensor:
-        h = self.act(self.bn1(self.pw1(x)))
-        b_f = self.bn_fine(self.dw_fine(h))
-        b_w = self.bn_wide(self.dw_wide(h))
-        r_pi, r_gain = self.td_mod(td_code.to(dtype=h.dtype)).chunk(2, dim=-1)
+        b_f = self.bn_fine(self.dw_fine(x))
+        b_w = self.bn_wide(self.dw_wide(x))
+        r_pi, r_gain = self.td_mod(td_code.to(dtype=x.dtype)).chunk(2, dim=-1)
         pi = torch.sigmoid(r_pi).unsqueeze(-1).unsqueeze(-1)
-        gain = (1.0 + 0.5 * torch.tanh(r_gain.float())).to(dtype=h.dtype).unsqueeze(-1).unsqueeze(-1)
-        h_mix = self.act((1.0 - pi) * b_f + pi * b_w) * gain
-        return x + self.bn3(self.pw2(self.se(h_mix)))
+        gain = (1.0 + 0.5 * torch.tanh(r_gain.float())).to(dtype=x.dtype).unsqueeze(-1).unsqueeze(-1)
+        u = self.act((1.0 - pi) * b_f + pi * b_w) * gain
+        h = self.act(self.bn1(self.pw1(u)))
+        return x + self.bn3(self.pw2(h))
 
 
 class _TopDownGlobalMQABlock(nn.Module):
@@ -277,7 +281,7 @@ class _TopDownGlobalMQABlock(nn.Module):
         self.td_gate = nn.Linear(td_code_dim, channels, bias=True)
         nn.init.normal_(self.td_gate.weight, std=1e-2)
         nn.init.zeros_(self.td_gate.bias)
-        self.gamma = nn.Parameter(torch.full((1, channels, 1, 1), 0.5))
+        self.gamma = nn.Parameter(torch.full((1, channels, 1, 1), 0.75))
         self.register_buffer("rope_freqs", build_2d_rope_freqs(self.head_dim), persistent=False)
 
     def forward(self, x: torch.Tensor, td_code: torch.Tensor) -> torch.Tensor:
@@ -336,36 +340,36 @@ class TopDownFocusCortex(nn.Module):
             nn.Conv2d(self.v2_subpixel_dim, v4_dim, kernel_size=1, bias=False),
             nn.BatchNorm2d(v4_dim),
         )
+        self.v2_inject_gain = nn.Parameter(torch.full((1, v4_dim, 1, 1), 0.75))
         self.v4_in_norm = RMSNorm2d(v4_dim)
 
-        # Deep UNIQUE Top-Down Dynamic Multi-Scale V4 cortical stack @ 14x14
+        # Deep UNIQUE Top-Down Dynamic Multi-Scale V4 cortical stack @ 14x14 (wide 2.0x = 256!)
         self.focus_v4 = nn.ModuleList(
             [
                 _TopDownDynamicConvBlock(
                     v4_dim,
                     td_code_dim=td_code_dim,
-                    expand=1.50,
+                    expand=2.00,
                     k_fine=3,
                     k_wide=(5 if i == 0 else 7),
-                    se_reduction=8,
                 )
                 for i in range(max(1, focus_v4_blocks))
             ]
         )
         self.v4_focus_norm = RMSNorm2d(v4_dim)
 
-        # Downsample refined V4_focus -> V5_focus @ 7x7 with normalized residual anchor from V5_overview!
+        # Downsample refined V4_focus -> V5_focus @ 7x7 with learnable peripheral anchor (prioritizes V4_focus!)
         self.v5_ds = _SepDownsample(v4_dim, v5_dim, kernel_size=3)
+        self.v5_overview_mix = nn.Parameter(torch.full((1, v5_dim, 1, 1), 0.25))
         self.v5_in_norm = RMSNorm2d(v5_dim)
         self.focus_v5 = nn.ModuleList(
             [
                 _TopDownDynamicConvBlock(
                     v5_dim,
                     td_code_dim=td_code_dim,
-                    expand=1.30,
+                    expand=1.50,
                     k_fine=3,
                     k_wide=5,
-                    se_reduction=8,
                 )
                 for _ in range(max(1, focus_v5_blocks))
             ]
@@ -389,14 +393,14 @@ class TopDownFocusCortex(nn.Module):
         sal_up = F.interpolate(td_salience_2d.float(), size=(hf, wf), mode="bilinear", align_corners=False)
         sal_max = sal_up.flatten(2).amax(dim=-1, keepdim=True).unsqueeze(-1).clamp(min=1e-5)
         fov_gain = (0.50 + 0.50 * (sal_up / sal_max)).to(dtype=v4_base.dtype)
-        v4_f = self.v4_in_norm(v4_base + 0.50 * fov_gain * self.v2_sub_to_v4(v2_sub))
+        v4_f = self.v4_in_norm(v4_base + self.v2_inject_gain.to(dtype=v4_base.dtype) * fov_gain * self.v2_sub_to_v4(v2_sub))
 
         # 2. Deep UNIQUE Top-Down Dynamic V4 blocks @ 14x14
         for blk in self.focus_v4:
             v4_f = blk(v4_f, td_code)
 
         # 3. Deep UNIQUE Top-Down Dynamic V5 blocks + Global 2D-RoPE Mobile-MQA @ 7x7
-        v5_f = self.v5_in_norm(self.v5_ds(v4_f) + 0.50 * v5_overview)
+        v5_f = self.v5_in_norm(self.v5_ds(v4_f) + self.v5_overview_mix.to(dtype=v4_base.dtype) * v5_overview)
         for blk in self.focus_v5:
             v5_f = blk(v5_f, td_code)
         v5_f = self.v5_global_attn(v5_f, td_code)

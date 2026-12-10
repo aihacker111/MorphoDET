@@ -92,12 +92,11 @@ def render_bar(current: int, total: int, width: int = 20) -> str:
 
 
 class CosineEpochLRScheduler:
-    """Exact 1:1 implementation of ``timm.scheduler.CosineLRScheduler`` (``t_in_epochs=True``).
+    """Smooth step-wise linear warmup -> exact ``timm`` CosineLRScheduler + cooldown.
 
-    Matches ``create_scheduler(args, optimizer)`` bit-for-bit:
-      - Epoch ``t < warmup_epochs`` (0-indexed): linear ``warmup_lr + t * (base_lr - warmup_lr) / warmup_epochs``
-      - Epoch ``warmup_epochs <= t < epochs``: ``min_lr + 0.5 * (base_lr - min_lr) * (1 + cos(pi * t / epochs))``
-      - Epoch ``t >= epochs`` (cooldown): constant ``min_lr``
+    Eliminates the dead Ep-1 stall (where epoch-wise warmup sits flat at ``1e-6`` for an entire
+    epoch!) by ramping smoothly from ``warmup_lr_init`` -> peak LR across every optimizer step of
+    the warmup epochs, then following the exact ``timm`` cosine decay + ``min_lr`` cooldown!
     """
 
     def __init__(
@@ -130,20 +129,25 @@ class CosineEpochLRScheduler:
         for group, val in zip(self.optimizer.param_groups, values):
             group["lr"] = float(val)
 
-    def get_epoch_values(self, epoch: int) -> List[float]:
-        t = max(0, int(epoch))
-        if t < self.warmup_t:
+    def get_epoch_values(self, epoch: float) -> List[float]:
+        t = max(0.0, float(epoch))
+        if self.warmup_t > 0 and t < float(self.warmup_t):
             return [self.warmup_lr_init + t * s for s in self.warmup_steps]
         if self.warmup_prefix:
-            t = t - self.warmup_t
-        if t >= self.t_initial:
+            t = t - float(self.warmup_t)
+        if t >= float(self.t_initial):
             return [self.lr_min for _ in self.base_values]
-        cos_val = math.cos(math.pi * (float(t) ** self.k_decay) / (float(self.t_initial) ** self.k_decay))
+        cos_val = math.cos(math.pi * (t ** self.k_decay) / (float(self.t_initial) ** self.k_decay))
         return [self.lr_min + 0.5 * (v - self.lr_min) * (1.0 + cos_val) for v in self.base_values]
+
+    def step_update(self, continuous_epoch: float) -> None:
+        """Update LR smoothly on every optimizer step during warmup (zero wasted Epoch 1!)."""
+        if self.warmup_t > 0 and continuous_epoch <= float(self.warmup_t):
+            self._update_groups(self.get_epoch_values(continuous_epoch))
 
     def step(self, epoch: int) -> None:
         self.last_epoch = int(epoch)
-        self._update_groups(self.get_epoch_values(self.last_epoch))
+        self._update_groups(self.get_epoch_values(float(self.last_epoch)))
 
     def state_dict(self) -> Dict[str, Any]:
         return {
@@ -331,6 +335,8 @@ def build_param_groups(
             or "phase_" in name
             or "err_gate" in name
             or "sync_mix" in name
+            or "_gain" in name
+            or "_mix" in name
         )
         is_core = name.startswith("core.")
         if is_core:
@@ -380,8 +386,8 @@ def main() -> None:
     parser.add_argument("--min-lr", type=float, default=1e-5)
     parser.add_argument("--weight-decay", type=float, default=0.025)
     parser.add_argument("--drop-rate", type=float, default=-1.0, help="Classifier dropout (-1 = preset)")
-    parser.add_argument("--clip-mode", type=str, choices=["norm", "agc"], default="norm", help="Gradient clipping mode (norm | agc)")
-    parser.add_argument("--grad-clip", type=float, default=0.0, help="Grad clip threshold (0 = off; e.g. 5.0 norm or 0.02 agc)")
+    parser.add_argument("--clip-mode", type=str, choices=["norm", "agc"], default="norm", help="Gradient clipping mode (norm recommended for LagNet; agc clips small-init gates)")
+    parser.add_argument("--grad-clip", type=float, default=5.0, help="Grad clip threshold (default=5.0 norm; 0 = off)")
     parser.add_argument("--smoothing", "--label-smoothing", dest="smoothing", type=float, default=0.1, help="Label smoothing (default=0.1)")
 
     # Certainty-Driven Objective, Halting & Population-Based Baldwin Evolution
@@ -936,6 +942,10 @@ def main() -> None:
             optimizer.zero_grad(set_to_none=True)
             global_step += 1
             opt_steps_epoch += 1
+            # Smooth step-wise linear warmup during warmup_epochs (prevents dead Epoch 1 at 1e-6!)
+            if epoch <= args.warmup_epochs:
+                cont_ep = float(epoch - 1) + float(opt_steps_epoch) / float(max(1, opt_steps_total))
+                scheduler.step_update(cont_ep)
             if ema is not None:
                 ema.update(model)
 
